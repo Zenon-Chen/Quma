@@ -1,0 +1,18 @@
+# Build output
+engine/quma-cli.exe
+*.exe
+*.dll
+*.lib
+*.obj
+*.o
+
+# Editors and OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+
+# Logs and traces
+*.log
+*.bin

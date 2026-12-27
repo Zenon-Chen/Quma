@@ -1,0 +1,1527 @@
+#pragma once
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Quma — Native High-Precision Bare-Metal DFlash2 + Adaptive Tree-DFlash2 Speculative Drafter
+//   - Directly loads ANY of:
+//       1) Native BF16 Safetensors (model.safetensors -> W8A8_G32_SOA + FP16 conv/selector + exact BF16 CPU codebooks!)
+//       2) High-Precision Q8_0 GGUF (dflash-Qwen4-35B-A3B-Q8_0.gguf -> lossless W8A8_G32_SOA + Q8_0 CPU codebooks!)
+//       3) Compact Q4_0 GGUF       (dflash-Qwen4-35B-A3B-Q4_0.gguf -> lossless W4A8_G32_SOA + Q4_0 CPU codebooks!)
+//   - Fuses attn_q+k+v [2560,2048] (with zero-copy [512,2048] K+V slice for inject!) and ffn_gate+up [12288,2048]!
+//   - Zero-VRAM CPU mmap for selector_predecessor/successor (BF16 / Q8_0 / Q4_0 -> 0 GPU VRAM, ~0.04 ms!)
+//   - Zero-scratch-spill 2-Stage GPU Top-16 + Calibrated Adaptive Expected-Gain Tree Scheduler!
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include "quma_kernels.cuh"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
+// ============================================================================
+// 1. DFlash2 GPU Kernels (100% hipGraph-capturable, ZERO scratch spills!)
+// ============================================================================
+static __global__ void __launch_bounds__(256)
+k_df2_rmsnorm_quant_g32(
+        const float * __restrict__ X,
+        const float * __restrict__ W,
+        float       * __restrict__ Y,     // optional (may be nullptr)
+        uint4       * __restrict__ X_lo4,
+        uint4       * __restrict__ X_hi4,
+        float2      * __restrict__ X_ds,
+        float eps) {
+    const int tok  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_w[8];
+
+    const float * xp = X + (size_t) tok * 2048;
+    float r_v[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int gp = 0; gp < 8; ++gp) {
+        const int i = (wave * 8 + gp) * 32 + lane;
+        const float v = xp[i];
+        r_v[gp] = v;
+        ss += v * v;
+    }
+    ss = quma_warp_sum(ss);
+    if (lane == 0) s_w[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[w];
+        s_w[0] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+    const float inv = s_w[0];
+    float * yp = Y ? (Y + (size_t) tok * 2048) : nullptr;
+    #pragma unroll
+    for (int gp = 0; gp < 8; ++gp) {
+        const int g = wave * 8 + gp;
+        const int i = g * 32 + lane;
+        const float nv = r_v[gp] * inv * W[i];
+        if (yp) yp[i] = nv;
+        quma_wave_quant_split4_g32(nv, X_lo4, X_hi4, X_ds, (size_t) tok * 64 + g, lane);
+    }
+}
+
+// W8A8 variant: Fused RMSNorm + Zero-LDS Wave32 INT8 G32 Quant (also writes Y if non-null for FP16 conv_proj!)
+static __global__ void __launch_bounds__(256)
+k_df2_rmsnorm_quant_i8_g32(
+        const float * __restrict__ X,
+        const float * __restrict__ W,
+        float       * __restrict__ Y,
+        uint4       * __restrict__ X_q8,
+        float       * __restrict__ X_sc,
+        float eps) {
+    const int tok  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_w[8];
+
+    const float * xp = X + (size_t) tok * 2048;
+    float r_v[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int gp = 0; gp < 8; ++gp) {
+        const int i = (wave * 8 + gp) * 32 + lane;
+        const float v = xp[i];
+        r_v[gp] = v;
+        ss += v * v;
+    }
+    ss = quma_warp_sum(ss);
+    if (lane == 0) s_w[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[w];
+        s_w[0] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+    const float inv = s_w[0];
+    float * yp = Y ? (Y + (size_t) tok * 2048) : nullptr;
+    #pragma unroll
+    for (int gp = 0; gp < 8; ++gp) {
+        const int g = wave * 8 + gp;
+        const int i = g * 32 + lane;
+        const float nv = r_v[gp] * inv * W[i];
+        if (yp) yp[i] = nv;
+        if (X_q8) quma_wave_quant_i8_g32(nv, X_q8, X_sc, (size_t) tok * 64 + g, lane);
+    }
+}
+
+static __global__ void __launch_bounds__(256)
+k_df2_conv_in_quant_g32(
+        const float * __restrict__ hidden,
+        const float * __restrict__ dyn,
+        const float * __restrict__ base,
+        uint4       * __restrict__ X_lo4,
+        uint4       * __restrict__ X_hi4,
+        float2      * __restrict__ X_ds) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g    = blockIdx.x * 8 + wave;
+    const int d    = g * 32 + lane;
+    const int tok  = blockIdx.y;
+    const int cgrp = d >> 4;
+
+    const float w0 = dyn[(size_t) tok * 512 + 0 * 256 + 0 * 128 + cgrp] + base[0 * 4096 + 0 * 2048 + d];
+    const float w1 = dyn[(size_t) tok * 512 + 0 * 256 + 1 * 128 + cgrp] + base[0 * 4096 + 1 * 2048 + d];
+    const float v0 = hidden[(size_t) tok * 2048 + d];
+    const float v1 = (tok > 0) ? hidden[(size_t)(tok - 1) * 2048 + d] : 0.0f;
+    const float y  = w0 * v0 + w1 * v1;
+    quma_wave_quant_split4_g32(y, X_lo4, X_hi4, X_ds, (size_t) tok * 64 + g, lane);
+}
+
+static __global__ void __launch_bounds__(256)
+k_df2_conv_in_quant_i8_g32(
+        const float * __restrict__ hidden,
+        const float * __restrict__ dyn,
+        const float * __restrict__ base,
+        uint4       * __restrict__ X_q8,
+        float       * __restrict__ X_sc) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g    = blockIdx.x * 8 + wave;
+    const int d    = g * 32 + lane;
+    const int tok  = blockIdx.y;
+    const int cgrp = d >> 4;
+
+    const float w0 = dyn[(size_t) tok * 512 + 0 * 256 + 0 * 128 + cgrp] + base[0 * 4096 + 0 * 2048 + d];
+    const float w1 = dyn[(size_t) tok * 512 + 0 * 256 + 1 * 128 + cgrp] + base[0 * 4096 + 1 * 2048 + d];
+    const float v0 = hidden[(size_t) tok * 2048 + d];
+    const float v1 = (tok > 0) ? hidden[(size_t)(tok - 1) * 2048 + d] : 0.0f;
+    const float y  = w0 * v0 + w1 * v1;
+    quma_wave_quant_i8_g32(y, X_q8, X_sc, (size_t) tok * 64 + g, lane);
+}
+
+static __global__ void __launch_bounds__(256)
+k_df2_conv_out_res_add(
+        const float * __restrict__ hidden,
+        const float * __restrict__ dyn,
+        const float * __restrict__ base,
+        const float * __restrict__ resid,
+        float       * __restrict__ out) {
+    const int d    = blockIdx.x * 256 + threadIdx.x;
+    const int tok  = blockIdx.y;
+    const int cgrp = d >> 4;
+    const float w0 = dyn[(size_t) tok * 512 + 1 * 256 + 0 * 128 + cgrp] + base[1 * 4096 + 0 * 2048 + d];
+    const float w1 = dyn[(size_t) tok * 512 + 1 * 256 + 1 * 128 + cgrp] + base[1 * 4096 + 1 * 2048 + d];
+    const float v0 = hidden[(size_t) tok * 2048 + d];
+    const float v1 = (tok > 0) ? hidden[(size_t)(tok - 1) * 2048 + d] : 0.0f;
+    out[(size_t) tok * 2048 + d] = resid[(size_t) tok * 2048 + d] + (w0 * v0 + w1 * v1);
+}
+
+// Supports BOTH contiguous fused QKV [B, 2560] (q_stride=2560, k_off=2048, v_off=2304) AND fused KV [N, 512] (k_off=0, v_off=256)!
+static __global__ void __launch_bounds__(128)
+k_df2_qk_norm_rope_kv_fused(
+        const float   * __restrict__ qkv,       // [N, stride]
+        int                          stride,    // 2560 in draft mode, 512 in inject mode
+        int                          k_off,     // 2048 in draft mode, 0 in inject mode
+        int                          v_off,     // 2304 in draft mode, 256 in inject mode
+        const float   * __restrict__ w_qn,      // [128]
+        const float   * __restrict__ w_kn,      // [128]
+        const int32_t * __restrict__ d_kv_ctx,  // [1]
+        int                          kv_imm,    // >= 0 in inject mode
+        float         * __restrict__ q_out,     // [B, 16, 128] (nullptr in inject mode)
+        half          * __restrict__ k_cache,   // [max_ctx, 2, 128]
+        half          * __restrict__ v_cache,   // [max_ctx, 2, 128]
+        float eps, float rope_theta, int is_inject) {
+    const int b   = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int p   = ((kv_imm >= 0) ? kv_imm : d_kv_ctx[0]) + tok;
+
+    __shared__ float s_w[4];
+    __shared__ float s_x[128];
+
+    const bool is_q = (!is_inject) && (b < 16);
+    const int  h    = is_inject ? b : (is_q ? b : (b - 16));
+    const float * row = qkv + (size_t) tok * stride;
+    const float * src = is_q ? (row + h * 128) : (row + k_off + h * 128);
+    const float * wn  = is_q ? w_qn : w_kn;
+
+    const float v = src[tid];
+    float ss = quma_warp_sum(v * v);
+    if ((tid & 31) == 0) s_w[tid >> 5] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((s_w[0] + s_w[1] + s_w[2] + s_w[3]) * (1.0f / 128.0f) + eps);
+    s_x[tid] = v * inv * wn[tid];
+    __syncthreads();
+
+    const int pair = tid & 63;
+    const float freq = 1.0f / powf(rope_theta, (float)(pair * 2) * (1.0f / 128.0f));
+    const float ang  = (float) p * freq;
+    float sn, cs;
+    sincosf(ang, &sn, &cs);
+    const float xa = s_x[pair];
+    const float xb = s_x[pair + 64];
+    const float val = (tid < 64) ? (xa * cs - xb * sn) : (xa * sn + xb * cs);
+
+    if (is_q) {
+        q_out[((size_t) tok * 16 + h) * 128 + tid] = val;
+    } else {
+        const size_t slot = ((size_t) p * 2 + h) * 128 + tid;
+        k_cache[slot] = __float2half(val);
+        v_cache[slot] = __float2half(row[v_off + h * 128 + tid]);
+    }
+}
+
+// ZERO-BARRIER Wave32 Online-Softmax GQA Attention (16 Q / 2 KV, head_dim=128)
+//   1 Wave32 per head, 64-bit coalesced uint2 FP16 loads, 0 LDS, 0 __syncthreads()!
+//   grid = dim3(4, B), block = 128 (4 waves = 4 Q heads per block -> 16 Q heads total!)
+static __global__ void __launch_bounds__(128)
+k_df2_gqa_attn(
+        const float   * __restrict__ q_in,
+        const half    * __restrict__ k_cache,
+        const half    * __restrict__ v_cache,
+        const int32_t * __restrict__ d_kv_ctx,
+        float         * __restrict__ out,
+        int B, int swa, int causal) {
+    const int wave = threadIdx.x >> 5; // 0..3
+    const int lane = threadIdx.x & 31; // 0..31 (4 elems/lane!)
+    const int qh   = blockIdx.x * 4 + wave;
+    const int tok  = blockIdx.y;
+    const int kvh  = qh >> 3;
+    const int kv_ctx = d_kv_ctx[0];
+
+    const float4 qv = ((const float4 *)(q_in + ((size_t) tok * 16 + qh) * 128))[lane];
+    const float scale = 0.0883883476f;
+
+    const int q_pos    = kv_ctx + tok;
+    const int kp_start = (swa > 0 && q_pos >= swa) ? (q_pos - swa + 1) : 0;
+    const int kp_end   = causal ? (kv_ctx + tok + 1) : (kv_ctx + B);
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float4 o_acc = make_float4(0, 0, 0, 0);
+
+    for (int kp = kp_start; kp < kp_end; ++kp) {
+        const uint2 kv = ((const uint2 *)(k_cache + ((size_t) kp * 2 + kvh) * 128))[lane];
+        const float2 kf0 = __half22float2(*reinterpret_cast<const half2 *>(&kv.x));
+        const float2 kf1 = __half22float2(*reinterpret_cast<const half2 *>(&kv.y));
+        const float dot = qv.x * kf0.x + qv.y * kf0.y + qv.z * kf1.x + qv.w * kf1.y;
+        const float sc  = quma_warp_sum(dot) * scale;
+
+        const float m_new = fmaxf(m_max, sc);
+        const float alpha = expf(m_max - m_new);
+        const float p     = expf(sc - m_new);
+        const uint2 vv = ((const uint2 *)(v_cache + ((size_t) kp * 2 + kvh) * 128))[lane];
+        const float2 vf0 = __half22float2(*reinterpret_cast<const half2 *>(&vv.x));
+        const float2 vf1 = __half22float2(*reinterpret_cast<const half2 *>(&vv.y));
+        o_acc.x = o_acc.x * alpha + p * vf0.x;
+        o_acc.y = o_acc.y * alpha + p * vf0.y;
+        o_acc.z = o_acc.z * alpha + p * vf1.x;
+        o_acc.w = o_acc.w * alpha + p * vf1.y;
+        l_sum = l_sum * alpha + p;
+        m_max = m_new;
+    }
+    const float inv_l = 1.0f / fmaxf(l_sum, 1e-30f);
+    ((float4 *)(out + (size_t) tok * 2048 + qh * 128))[lane] =
+        make_float4(o_acc.x * inv_l, o_acc.y * inv_l, o_acc.z * inv_l, o_acc.w * inv_l);
+}
+
+// Fused SwiGLU over fused gate_up [B, 12288] (0..6143 = gate, 6144..12287 = up) -> Split4 G32 OR INT8 G32!
+static __global__ void __launch_bounds__(256)
+k_df2_swiglu_fused_quant_g32(
+        const float * __restrict__ gate_up, // [B, 12288]
+        uint4       * __restrict__ X_lo4,
+        uint4       * __restrict__ X_hi4,
+        float2      * __restrict__ X_ds) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g    = blockIdx.x * 8 + wave;
+    const int col  = g * 32 + lane;
+    const int tok  = blockIdx.y;
+    const float * row = gate_up + (size_t) tok * 12288;
+    const float v  = quma_silu(row[col]) * row[6144 + col];
+    quma_wave_quant_split4_g32(v, X_lo4, X_hi4, X_ds, (size_t) tok * 192 + g, lane);
+}
+
+static __global__ void __launch_bounds__(256)
+k_df2_swiglu_fused_quant_i8_g32(
+        const float * __restrict__ gate_up, // [B, 12288]
+        uint4       * __restrict__ X_q8,
+        float       * __restrict__ X_sc) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g    = blockIdx.x * 8 + wave;
+    const int col  = g * 32 + lane;
+    const int tok  = blockIdx.y;
+    const float * row = gate_up + (size_t) tok * 12288;
+    const float v  = quma_silu(row[col]) * row[6144 + col];
+    quma_wave_quant_i8_g32(v, X_q8, X_sc, (size_t) tok * 192 + g, lane);
+}
+
+// ZERO-SCRATCH-SPILL 2-Stage Parallel GPU Top-16 (uses 4 pure scalar register pairs instead of dynamic array lv[4]/li[4]!)
+static __global__ void __launch_bounds__(256)
+k_df2_topk16_stage1(
+        const float * __restrict__ logits,
+        int32_t     * __restrict__ part_ids,
+        float       * __restrict__ part_vals,
+        int V) {
+    const int chunk = blockIdx.x; // 0..15
+    const int tok   = blockIdx.y; // 0..A-1
+    const int tid   = threadIdx.x;
+    const int wave  = tid >> 5;
+    const int lane  = tid & 31;
+    __shared__ float   s_mv[8];
+    __shared__ int32_t s_mi[8];
+    __shared__ int32_t s_best_i;
+
+    const int c_len = (V + 15) / 16;
+    const int i0    = chunk * c_len;
+    const int i1    = (i0 + c_len < V) ? (i0 + c_len) : V;
+
+    float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
+    int   k0 = -1,     k1 = -1,     k2 = -1,     k3 = -1;
+    const float * row = logits + (size_t) tok * V;
+    for (int i = i0 + tid; i < i1; i += 256) {
+        const float v = row[i];
+        if (v > v3) {
+            if (v > v0) {
+                v3 = v2; k3 = k2; v2 = v1; k2 = k1; v1 = v0; k1 = k0; v0 = v; k0 = i;
+            } else if (v > v1) {
+                v3 = v2; k3 = k2; v2 = v1; k2 = k1; v1 = v; k1 = i;
+            } else if (v > v2) {
+                v3 = v2; k3 = k2; v2 = v; k2 = i;
+            } else {
+                v3 = v; k3 = i;
+            }
+        }
+    }
+
+    const size_t out_off = ((size_t) tok * 16 + chunk) * 16;
+    for (int k = 0; k < 16; ++k) {
+        float bv = v0;
+        int   bi = (k0 >= 0) ? k0 : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            int   oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_mv[wave] = bv; s_mi[wave] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = s_mv[0]; int fi = s_mi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (s_mv[w] > fv || (s_mv[w] == fv && s_mi[w] < fi)) { fv = s_mv[w]; fi = s_mi[w]; }
+            }
+            s_best_i = fi;
+            part_ids[out_off + k]  = fi;
+            part_vals[out_off + k] = fv;
+        }
+        __syncthreads();
+        if (k0 == s_best_i) {
+            v0 = v1; k0 = k1;
+            v1 = v2; k1 = k2;
+            v2 = v3; k2 = k3;
+            v3 = -1e30f; k3 = -1;
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(256)
+k_df2_topk16_merge(
+        const int32_t * __restrict__ part_ids,
+        const float   * __restrict__ part_vals,
+        int32_t       * __restrict__ out_ids,
+        float         * __restrict__ out_vals) {
+    const int tok  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float   s_mv[8];
+    __shared__ int32_t s_mi[8];
+    __shared__ int32_t s_best_id;
+
+    float   v  = part_vals[(size_t) tok * 256 + tid];
+    int32_t id = part_ids[(size_t) tok * 256 + tid];
+
+    for (int k = 0; k < 16; ++k) {
+        float bv = v; int bi = id;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            int   oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_mv[wave] = bv; s_mi[wave] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = s_mv[0]; int fi = s_mi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (s_mv[w] > fv || (s_mv[w] == fv && s_mi[w] < fi)) { fv = s_mv[w]; fi = s_mi[w]; }
+            }
+            s_best_id = fi;
+            out_ids[(size_t) tok * 16 + k]  = fi;
+            out_vals[(size_t) tok * 16 + k] = fv;
+        }
+        __syncthreads();
+        if (id == s_best_id) v = -1e30f;
+    }
+}
+
+static __global__ void __launch_bounds__(256)
+k_df2_gather_tap_rows(
+        const float   * __restrict__ tap_src,
+        const int32_t * __restrict__ path,
+        float         * __restrict__ tap_dst) {
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    const int k   = blockIdx.y;
+    const int src = path[k];
+    tap_dst[(size_t) k * 10240 + col] = tap_src[(size_t) src * 10240 + col];
+}
+
+// ============================================================================
+// 2. Tree / Chain Draft Output Descriptor
+// ============================================================================
+struct QumaDraftTree {
+    int N = 1;
+    int32_t  tokens[16] = {};
+    int32_t  parent[16] = {};
+    int32_t  depth[16]  = {};
+    uint64_t mask[16]   = {};
+    int32_t  dfs_n_ops = 0;
+    int32_t  dfs_ops[32] = {};
+    int32_t  max_stack_used = 0; // 0 for Chain, <= 1 for N <= 6, <= 2 for N <= 14!
+
+    void build_derived() {
+        depth[0] = 0;
+        mask[0]  = 1ULL;
+        for (int u = 1; u < N; ++u) {
+            int p = parent[u];
+            depth[u] = depth[p] + 1;
+            mask[u]  = mask[p] | (1ULL << u);
+        }
+        int children[16][16];
+        int n_ch[16] = {};
+        int sub_sz[16] = {};
+        for (int u = 0; u < N; ++u) sub_sz[u] = 1;
+        for (int u = N - 1; u >= 1; --u) {
+            children[parent[u]][n_ch[parent[u]]++] = u;
+            sub_sz[parent[u]] += sub_sz[u];
+        }
+        for (int u = 0; u < N; ++u) {
+            std::sort(children[u], children[u] + n_ch[u], [&](int a, int b) { return sub_sz[a] < sub_sz[b]; });
+        }
+        dfs_n_ops = 0;
+        max_stack_used = 0;
+        int next_slot = 0;
+        auto dfs = [&](auto & self, int u) -> void {
+            dfs_ops[dfs_n_ops++] = u;
+            int nc = n_ch[u];
+            if (nc == 0) return;
+            if (nc == 1) {
+                self(self, children[u][0]);
+                return;
+            }
+            int slot = next_slot++;
+            if (next_slot > max_stack_used) max_stack_used = next_slot;
+            dfs_ops[dfs_n_ops++] = -(slot + 1); // PUSH(slot)
+            for (int c = 0; c < nc - 1; ++c) {
+                if (c > 0) dfs_ops[dfs_n_ops++] = -(slot + 11); // POP(slot)
+                self(self, children[u][c]);
+            }
+            dfs_ops[dfs_n_ops++] = -(slot + 11); // POP(slot)
+            --next_slot;
+            self(self, children[u][nc - 1]);
+        };
+        dfs(dfs, 0);
+    }
+};
+
+// ============================================================================
+// 3. QumaDFlash2 High-Precision Runtime Class (BF16 Safetensors / Q8_0 / Q4_0)
+// ============================================================================
+struct QumaDFlash2 {
+    enum SelFmt { SEL_Q4_0 = 0, SEL_Q8_0 = 1, SEL_BF16 = 2 };
+    struct WMat { const void * ptr = nullptr; uint64_t sc_off = 0; };
+    struct Layer {
+        const float * attn_norm = nullptr;
+        const float * attn_conv_base = nullptr; // [2, 2, 2048]
+        WMat          attn_conv_proj{};         // [512, 2048] (FP16 in W8 mode, W4 in Q4 mode)
+        const half  * attn_conv_proj_f16 = nullptr;
+        WMat          attn_qkv{};               // FUSED [2560, 2048] (rows 0..2047=Q, 2048..2303=K, 2304..2559=V!)
+        WMat          attn_o{};                 // [2048, 2048]
+        const float * attn_q_norm = nullptr;
+        const float * attn_k_norm = nullptr;
+        const float * ffn_norm = nullptr;
+        const float * ffn_conv_base = nullptr;  // [2, 2, 2048]
+        WMat          ffn_conv_proj{};          // [512, 2048]
+        const half  * ffn_conv_proj_f16 = nullptr;
+        WMat          ffn_gu{};                 // FUSED [12288, 2048] (rows 0..6143=gate, 6144..12287=up!)
+        WMat          ffn_down{};               // [2048, 6144]
+    };
+
+    bool is_w8 = false;       // true for BF16 safetensors & Q8_0 GGUF!
+    bool use_f16_small = false;
+    SelFmt sel_fmt = SEL_Q4_0;
+
+    int n_layer = 5;
+    int dim     = 2048;
+    int ffn_dim = 6144;
+    int n_head  = 16;
+    int n_kv    = 2;
+    int head_dim = 128;
+    int swa     = 2048;
+    int block_size = 8;
+    int top_k   = 16;
+    int rank    = 256;
+    int causal  = 1;
+    int32_t mask_token_id = 248077;
+    int32_t target_layers[5] = { 20, 24, 28, 32, 36 };
+    float rms_eps    = 1e-6f;
+    float rope_theta = 1e7f;
+    int max_ctx = 4096;
+    int kv_ctx  = 0;
+
+    // Adaptive tree/length state (decayed mean accepted tokens tracker)
+    bool  adapt_enabled = true;
+    float ema_acc = 4.2f;
+    float adapt_acc = 8.2f;
+    float adapt_try = 10.0f;
+    int   adapt_last_depth = 0;
+
+    // Memory-mapped file for zero-VRAM CPU selector tables
+    HANDLE h_file = INVALID_HANDLE_VALUE;
+    HANDLE h_map  = nullptr;
+    const uint8_t * mmap_base = nullptr;
+    size_t          file_size = 0;
+    const uint8_t * sel_prev_ptr = nullptr;
+    const uint8_t * sel_next_ptr = nullptr;
+
+    // Static GPU arenas (split into <=128 MiB slabs to avoid ROCm/PAL 256->512 MiB power-of-2 VRAM rounding!)
+    void * d_weight_slabs[3] = {};
+    void * d_kv      = nullptr;
+    void * d_scratch = nullptr;
+
+    const float * enc_output_norm = nullptr;
+    WMat          fc{};
+    const float * output_norm = nullptr;
+    WMat          sel_hidden{};
+    const half  * sel_hidden_f16 = nullptr;
+    Layer         layers[5];
+
+    half * d_kv_k[5] = {};
+    half * d_kv_v[5] = {};
+
+    // Scratch pointers
+    float   * d_tap_gather = nullptr; // [16, 10240]
+    float   * d_inj_h      = nullptr; // [16, 2048]
+    float   * d_cur        = nullptr; // [8, 2048]
+    float   * d_norm       = nullptr; // [16, 2048]
+    float   * d_dyn        = nullptr; // [8, 512]
+    float   * d_qkv        = nullptr; // [16, 2560] (holds fused QKV [8, 2560] OR inject KV [16, 512]!)
+    float   * d_q_rope     = nullptr; // [8, 2048]
+    float   * d_attn_o     = nullptr; // [8, 2048]
+    float   * d_proj_o     = nullptr; // [8, 2048]
+    float   * d_ffn_gu     = nullptr; // [8, 12288] (fused gate+up!)
+    float   * d_gate       = nullptr; // [7, 256]
+    uint4   * d_xlo4       = nullptr; // [16, 320] (also used as d_xq8 [16, 320, 2] when sized 16*640!)
+    uint4   * d_xhi4       = nullptr; // [16, 320]
+    float2  * d_xds        = nullptr; // [16, 320] (also used as float d_xsc!)
+    int32_t * d_kv_ctx     = nullptr; // [1]
+    int32_t * d_path       = nullptr; // [16]
+    int32_t * d_part_ids   = nullptr; // [7, 256]
+    float   * d_part_vals  = nullptr; // [7, 256]
+    int32_t * d_top_ids    = nullptr; // [7, 16]
+    float   * d_top_vals   = nullptr; // [7, 16]
+
+    // Pinned host staging
+    float   * h_embd_pin  = nullptr;
+    int32_t * h_kv_pin    = nullptr;
+    int32_t * h_path_pin  = nullptr;
+    int32_t * h_ids_pin   = nullptr;
+    float   * h_vals_pin  = nullptr;
+    float   * h_gate_pin  = nullptr;
+
+    // Cache one static hipGraph PER active depth A in [1..7] so adaptive depth never rebuilds hipGraphs!
+    hipGraphExec_t draft_graphs[8] = {};
+    const void * cached_lm_ptr = nullptr;
+    uint64_t     cached_lm_sc  = 0;
+    float      * cached_logits = nullptr;
+    int          cached_vocab  = 0;
+
+    static inline float fp16_to_f32_u16(uint16_t h) {
+        uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x3FFu;
+        uint32_t out;
+        if (e == 0) {
+            if (m == 0) out = s;
+            else { e = 1; while ((m & 0x400u) == 0) { m <<= 1; e--; } m &= 0x3FFu; out = s | ((e + 112) << 23) | (m << 13); }
+        } else if (e == 31) out = s | 0x7F800000u | (m << 13);
+        else out = s | ((e + 112) << 23) | (m << 13);
+        float f; std::memcpy(&f, &out, 4); return f;
+    }
+
+    static inline uint16_t f32_to_fp16_u16(float f) {
+        uint32_t x; std::memcpy(&x, &f, 4);
+        uint32_t sign = (x >> 16) & 0x8000u;
+        int exp = (int)((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = x & 0x7FFFFFu;
+        if (exp <= 0) {
+            if (exp < -10) return (uint16_t) sign;
+            mant = (mant | 0x800000u) >> (1 - exp);
+            return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+        } else if (exp >= 31) {
+            return (uint16_t)(sign | 0x7C00u);
+        }
+        uint32_t r = mant + 0xFFFU + ((mant >> 13) & 1u);
+        if (r & 0x800000u) { r = 0; ++exp; if (exp >= 31) return (uint16_t)(sign | 0x7C00u); }
+        return (uint16_t)(sign | ((uint32_t) exp << 10) | (r >> 13));
+    }
+
+    static inline float bf16_to_f32_u16(uint16_t b) {
+        uint32_t u = ((uint32_t) b) << 16;
+        float f; std::memcpy(&f, &u, 4); return f;
+    }
+
+    // Pack Q4_0 rows [row_off .. row_off + M_src - 1] into destination slice of a [M_tot, K] W4A8_G32_SOA matrix!
+    static void pack_q4_0_rows_to_g32_soa(
+            const uint8_t * src, int M_src, int K,
+            uint8_t * dst_base, int M_tot, int row_dst_off, uint64_t & out_sc_off) {
+        const int K_g = K >> 5;
+        const size_t qs_b = (size_t) M_tot * K / 2;
+        out_sc_off = qs_b;
+        uint4    * dst_qs = (uint4 *) dst_base;
+        uint16_t * dst_sc = (uint16_t *)(dst_base + qs_b);
+        for (int r = 0; r < M_src; ++r) {
+            const int rd   = row_dst_off + r;
+            const int blk  = rd >> 5;
+            const int lane = rd & 31;
+            const uint8_t * row_src = src + (size_t) r * K_g * 18;
+            for (int g = 0; g < K_g; ++g) {
+                const uint8_t * bp = row_src + (size_t) g * 18;
+                const size_t idx = ((size_t) blk * K_g + g) * 32 + lane;
+                dst_sc[idx] = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
+                const uint8_t * qs = bp + 2;
+                uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+                for (int b = 0; b < 8; ++b) {
+                    w0 |= ((uint32_t)(qs[b]      & 0x0Fu)) << (b * 4);
+                    w1 |= ((uint32_t)(qs[b + 8]  & 0x0Fu)) << (b * 4);
+                    w2 |= ((uint32_t)(qs[b]      >> 4   )) << (b * 4);
+                    w3 |= ((uint32_t)(qs[b + 8]  >> 4   )) << (b * 4);
+                }
+                dst_qs[idx] = make_uint4(w0, w1, w2, w3);
+            }
+        }
+    }
+
+    // Lossless bit-exact Q8_0 rows -> [M_tot, K] W8A8_G32_SOA!
+    static void pack_q8_0_rows_to_w8a8_soa(
+            const uint8_t * src, int M_src, int K,
+            uint8_t * dst_base, int M_tot, int row_dst_off, uint64_t & out_sc_off) {
+        const int K_g = K >> 5;
+        const size_t qs_b = (size_t) M_tot * K;
+        out_sc_off = qs_b;
+        uint4    * dst_qs = (uint4 *) dst_base;
+        uint16_t * dst_sc = (uint16_t *)(dst_base + qs_b);
+        for (int r = 0; r < M_src; ++r) {
+            const int rd   = row_dst_off + r;
+            const int blk  = rd >> 5;
+            const int lane = rd & 31;
+            const uint8_t * row_src = src + (size_t) r * K_g * 34;
+            for (int g = 0; g < K_g; ++g) {
+                const uint8_t * bp = row_src + (size_t) g * 34;
+                dst_sc[((size_t) blk * K_g + g) * 32 + lane] = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
+                uint32_t w[8];
+                std::memcpy(w, bp + 2, 32);
+                const size_t qidx = ((size_t) blk * K_g + g) * 64 + lane;
+                dst_qs[qidx + 0 ] = make_uint4(w[0], w[1], w[2], w[3]);
+                dst_qs[qidx + 32] = make_uint4(w[4], w[5], w[6], w[7]);
+            }
+        }
+    }
+
+    // Direct Native BF16 rows -> [M_tot, K] W8A8_G32_SOA (45.4 dB SQNR, 8-thread parallel pack!)
+    static void pack_bf16_rows_to_w8a8_soa(
+            const uint16_t * src, int M_src, int K,
+            uint8_t * dst_base, int M_tot, int row_dst_off, uint64_t & out_sc_off) {
+        const int K_g = K >> 5;
+        const size_t qs_b = (size_t) M_tot * K;
+        out_sc_off = qs_b;
+        uint4    * dst_qs = (uint4 *) dst_base;
+        uint16_t * dst_sc = (uint16_t *)(dst_base + qs_b);
+        auto worker = [&](int r0, int r1) {
+            for (int r = r0; r < r1; ++r) {
+                const int rd   = row_dst_off + r;
+                const int blk  = rd >> 5;
+                const int lane = rd & 31;
+                const uint16_t * row_src = src + (size_t) r * K;
+                for (int g = 0; g < K_g; ++g) {
+                    float fv[32];
+                    float amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        float v = bf16_to_f32_u16(row_src[g * 32 + j]);
+                        fv[j] = v;
+                        float av = std::fabs(v);
+                        if (av > amax) amax = av;
+                    }
+                    const uint16_t dh = f32_to_fp16_u16(amax / 127.0f);
+                    const float d_eff = fp16_to_f32_u16(dh);
+                    const float isc   = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+                    dst_sc[((size_t) blk * K_g + g) * 32 + lane] = dh;
+                    uint8_t q8[32];
+                    for (int j = 0; j < 32; ++j) {
+                        int qi = (int) std::nearbyintf(fv[j] * isc);
+                        if (qi < -127) qi = -127;
+                        if (qi >  127) qi =  127;
+                        q8[j] = (uint8_t)(int8_t) qi;
+                    }
+                    uint32_t w[8];
+                    std::memcpy(w, q8, 32);
+                    const size_t qidx = ((size_t) blk * K_g + g) * 64 + lane;
+                    dst_qs[qidx + 0 ] = make_uint4(w[0], w[1], w[2], w[3]);
+                    dst_qs[qidx + 32] = make_uint4(w[4], w[5], w[6], w[7]);
+                }
+            }
+        };
+        const int n_thr = (M_src >= 1024) ? 8 : 1;
+        if (n_thr == 1) { worker(0, M_src); return; }
+        std::thread th[8];
+        const int chunk = (M_src + n_thr - 1) / n_thr;
+        for (int t = 0; t < n_thr; ++t) {
+            int r0 = t * chunk, r1 = std::min(M_src, r0 + chunk);
+            if (r0 < r1) th[t] = std::thread(worker, r0, r1);
+        }
+        for (int t = 0; t < n_thr; ++t) if (th[t].joinable()) th[t].join();
+    }
+
+    static void convert_bf16_to_f32(const uint16_t * src, size_t n, float * dst) {
+        for (size_t i = 0; i < n; ++i) dst[i] = bf16_to_f32_u16(src[i]);
+    }
+    static void convert_bf16_to_fp16(const uint16_t * src, size_t n, uint16_t * dst) {
+        for (size_t i = 0; i < n; ++i) dst[i] = f32_to_fp16_u16(bf16_to_f32_u16(src[i]));
+    }
+    static void dequant_q8_0_to_fp16(const uint8_t * src, int M, int K, uint16_t * dst) {
+        const int K_g = K >> 5;
+        for (int r = 0; r < M; ++r) {
+            for (int g = 0; g < K_g; ++g) {
+                const uint8_t * bp = src + ((size_t) r * K_g + g) * 34;
+                const float d = fp16_to_f32_u16((uint16_t) bp[0] | ((uint16_t) bp[1] << 8));
+                const int8_t * qs = (const int8_t *)(bp + 2);
+                for (int j = 0; j < 32; ++j) dst[(size_t) r * K + g * 32 + j] = f32_to_fp16_u16(d * (float) qs[j]);
+            }
+        }
+    }
+
+    inline void dequant_selector_row_256(const uint8_t * base, int32_t tok_id, float * out_256) const {
+        if (sel_fmt == SEL_BF16) {
+            const uint16_t * row = (const uint16_t *)(base + (size_t) tok_id * 512ULL);
+            for (int i = 0; i < 256; ++i) out_256[i] = bf16_to_f32_u16(row[i]);
+        } else if (sel_fmt == SEL_Q8_0) {
+            const uint8_t * row_ptr = base + (size_t) tok_id * 272ULL;
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t * bp = row_ptr + b * 34;
+                const float d = fp16_to_f32_u16((uint16_t) bp[0] | ((uint16_t) bp[1] << 8));
+                const int8_t * qs = (const int8_t *)(bp + 2);
+                float * dst = out_256 + b * 32;
+                for (int j = 0; j < 32; ++j) dst[j] = d * (float) qs[j];
+            }
+        } else {
+            const uint8_t * row_ptr = base + (size_t) tok_id * 144ULL;
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t * bp = row_ptr + b * 18;
+                const float d = fp16_to_f32_u16((uint16_t) bp[0] | ((uint16_t) bp[1] << 8));
+                const uint8_t * qs = bp + 2;
+                float * dst = out_256 + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    dst[j]      = d * (float)((int)(qs[j] & 0x0F) - 8);
+                    dst[j + 16] = d * (float)((int)(qs[j] >> 4)   - 8);
+                }
+            }
+        }
+    }
+
+    bool init_safetensors_bf16(const char * st_path, size_t data_base_off, const std::string & json_hdr, double t0_ms_ref);
+
+    bool init(const char * path, int ctx_len = 2304) {
+        // Note: DFlash2 uses SWA=2048; ctx_len >= 2304 covers full window (4096 = 20 MiB, 2304 = 11.25 MiB)
+        max_ctx = ctx_len;
+        auto t0 = std::chrono::steady_clock::now();
+
+        h_file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h_file == INVALID_HANDLE_VALUE) { std::fprintf(stderr, "[DFlash2] Cannot open %s\n", path); return false; }
+        LARGE_INTEGER fsz{};
+        GetFileSizeEx(h_file, &fsz);
+        file_size = (size_t) fsz.QuadPart;
+        h_map = CreateFileMappingA(h_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!h_map) { std::fprintf(stderr, "[DFlash2] CreateFileMapping failed\n"); return false; }
+        mmap_base = (const uint8_t *) MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0);
+        if (!mmap_base) { std::fprintf(stderr, "[DFlash2] MapViewOfFile failed\n"); return false; }
+
+        bool is_gguf = (file_size >= 16 && std::memcmp(mmap_base, "GGUF", 4) == 0);
+        std::vector<uint8_t> h_arena;
+        std::unordered_map<std::string, std::pair<size_t, uint64_t>> gpu_offs;
+
+        if (!is_gguf) {
+            // Parse HuggingFace .safetensors BF16 header directly!
+            uint64_t hlen = 0;
+            std::memcpy(&hlen, mmap_base, 8);
+            if (hlen == 0 || 8ULL + hlen >= file_size) {
+                std::fprintf(stderr, "[DFlash2] Invalid safetensors header in %s\n", path);
+                return false;
+            }
+            std::string jstr((const char *)(mmap_base + 8), (size_t) hlen);
+            const size_t st_data = 8 + (size_t) hlen;
+
+            auto find_offsets = [&](const std::string & tname, size_t & off0, size_t & off1) -> bool {
+                std::string key = "\"" + tname + "\"";
+                size_t p = jstr.find(key);
+                if (p == std::string::npos) return false;
+                size_t dob = jstr.find("\"data_offsets\"", p);
+                if (dob == std::string::npos) return false;
+                size_t lb = jstr.find('[', dob);
+                size_t cm = jstr.find(',', lb);
+                size_t rb = jstr.find(']', cm);
+                if (lb == std::string::npos || cm == std::string::npos || rb == std::string::npos) return false;
+                off0 = (size_t) std::strtoull(jstr.c_str() + lb + 1, nullptr, 10);
+                off1 = (size_t) std::strtoull(jstr.c_str() + cm + 1, nullptr, 10);
+                return true;
+            };
+            auto st_bf16 = [&](const std::string & tname) -> const uint16_t * {
+                size_t o0 = 0, o1 = 0;
+                if (!find_offsets(tname, o0, o1)) {
+                    std::fprintf(stderr, "[DFlash2] Missing safetensors key: %s\n", tname.c_str());
+                    std::exit(1);
+                }
+                return (const uint16_t *)(mmap_base + st_data + o0);
+            };
+
+            is_w8 = true;
+            use_f16_small = true;
+            sel_fmt = SEL_BF16;
+            sel_prev_ptr = (const uint8_t *) st_bf16("candidate_selector.predecessor_codebook");
+            sel_next_ptr = (const uint8_t *) st_bf16("candidate_selector.successor_codebook");
+
+            auto align256 = [](size_t x) { return (x + 255ULL) & ~255ULL; };
+            auto w8_bytes = [&](int M, int K) { return align256((size_t) M * (K / 32) * 34ULL); };
+            size_t total_b = 0;
+            total_b += align256(2048 * 4);        // enc.output_norm
+            total_b += w8_bytes(2048, 10240);     // fc
+            total_b += align256(2048 * 4);        // output_norm
+            total_b += align256(256 * 2048 * 2);  // sel_hidden (FP16!)
+            for (int L = 0; L < 5; ++L) {
+                total_b += align256(2048 * 4) * 2;        // attn_norm, ffn_norm
+                total_b += align256(2 * 2 * 2048 * 4) * 2;// attn_conv_base, ffn_conv_base
+                total_b += align256(128 * 4) * 2;         // q_norm, k_norm
+                total_b += align256(512 * 2048 * 2) * 2;  // attn_conv_proj, ffn_conv_proj (FP16!)
+                total_b += w8_bytes(2560, 2048);          // fused attn_qkv
+                total_b += w8_bytes(2048, 2048);          // attn_o
+                total_b += w8_bytes(12288, 2048);         // fused ffn_gu
+                total_b += w8_bytes(2048, 6144);          // ffn_down
+            }
+            h_arena.assign(total_b, 0);
+            size_t cur = 0;
+            auto push_f32 = [&](const std::string & tag, const uint16_t * src, size_t n) {
+                convert_bf16_to_f32(src, n, (float *)(h_arena.data() + cur));
+                gpu_offs[tag] = { cur, 0 };
+                cur += align256(n * 4);
+            };
+            auto push_f16 = [&](const std::string & tag, const uint16_t * src, size_t n) {
+                convert_bf16_to_fp16(src, n, (uint16_t *)(h_arena.data() + cur));
+                gpu_offs[tag] = { cur, 0 };
+                cur += align256(n * 2);
+            };
+            auto push_w8 = [&](const std::string & tag, const uint16_t * src, int M, int K) {
+                uint64_t sc = 0;
+                pack_bf16_rows_to_w8a8_soa(src, M, K, h_arena.data() + cur, M, 0, sc);
+                gpu_offs[tag] = { cur, sc };
+                cur += w8_bytes(M, K);
+            };
+
+            push_f32("enc.output_norm", st_bf16("hidden_norm.weight"), 2048);
+            push_w8 ("fc",              st_bf16("fc.weight"), 2048, 10240);
+            push_f32("output_norm",     st_bf16("norm.weight"), 2048);
+            push_f16("sel_hidden",      st_bf16("candidate_selector.hidden_projection.weight"), 256ULL * 2048);
+
+            for (int L = 0; L < 5; ++L) {
+                std::string sp = "layers." + std::to_string(L) + ".";
+                std::string dp = "L" + std::to_string(L) + ".";
+                push_f32(dp + "attn_norm",      st_bf16(sp + "input_layernorm.weight"), 2048);
+                push_f32(dp + "attn_conv_base", st_bf16(sp + "attention_conv.base_kernel"), 2 * 2 * 2048);
+                push_f16(dp + "attn_conv_proj", st_bf16(sp + "attention_conv.kernel_projection.weight"), 512ULL * 2048);
+                push_f32(dp + "attn_q_norm",    st_bf16(sp + "self_attn.q_norm.weight"), 128);
+                push_f32(dp + "attn_k_norm",    st_bf16(sp + "self_attn.k_norm.weight"), 128);
+
+                uint64_t sc_qkv = 0;
+                pack_bf16_rows_to_w8a8_soa(st_bf16(sp + "self_attn.q_proj.weight"), 2048, 2048, h_arena.data() + cur, 2560, 0,    sc_qkv);
+                pack_bf16_rows_to_w8a8_soa(st_bf16(sp + "self_attn.k_proj.weight"), 256,  2048, h_arena.data() + cur, 2560, 2048, sc_qkv);
+                pack_bf16_rows_to_w8a8_soa(st_bf16(sp + "self_attn.v_proj.weight"), 256,  2048, h_arena.data() + cur, 2560, 2304, sc_qkv);
+                gpu_offs[dp + "attn_qkv"] = { cur, sc_qkv };
+                cur += w8_bytes(2560, 2048);
+
+                push_w8 (dp + "attn_o",         st_bf16(sp + "self_attn.o_proj.weight"), 2048, 2048);
+                push_f32(dp + "ffn_norm",       st_bf16(sp + "post_attention_layernorm.weight"), 2048);
+                push_f32(dp + "ffn_conv_base",  st_bf16(sp + "mlp_conv.base_kernel"), 2 * 2 * 2048);
+                push_f16(dp + "ffn_conv_proj",  st_bf16(sp + "mlp_conv.kernel_projection.weight"), 512ULL * 2048);
+
+                uint64_t sc_gu = 0;
+                pack_bf16_rows_to_w8a8_soa(st_bf16(sp + "mlp.gate_proj.weight"), 6144, 2048, h_arena.data() + cur, 12288, 0,    sc_gu);
+                pack_bf16_rows_to_w8a8_soa(st_bf16(sp + "mlp.up_proj.weight"),   6144, 2048, h_arena.data() + cur, 12288, 6144, sc_gu);
+                gpu_offs[dp + "ffn_gu"] = { cur, sc_gu };
+                cur += w8_bytes(12288, 2048);
+
+                push_w8 (dp + "ffn_down",       st_bf16(sp + "mlp.down_proj.weight"), 2048, 6144);
+            }
+        } else {
+            // Parse GGUF (supports BOTH Q8_0 type=8 AND Q4_0 type=2!)
+            size_t pos = 4;
+            auto rd = [&](void * dst, size_t n) { std::memcpy(dst, mmap_base + pos, n); pos += n; };
+            uint32_t ver = 0; uint64_t nt = 0, nkv = 0;
+            rd(&ver, 4); rd(&nt, 8); rd(&nkv, 8);
+            auto rd_str = [&]() -> std::string {
+                uint64_t l = 0; rd(&l, 8);
+                std::string s((const char *)(mmap_base + pos), (size_t) l);
+                pos += (size_t) l;
+                return s;
+            };
+            auto skip_val = [&](auto & self, uint32_t vt) -> void {
+                static const int sz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+                if (vt == 8) { uint64_t l = 0; rd(&l, 8); pos += (size_t) l; return; }
+                if (vt == 9) {
+                    uint32_t et = 0; uint64_t n = 0; rd(&et, 4); rd(&n, 8);
+                    if (et < 13 && sz[et] > 0) pos += (size_t)(n * (uint64_t) sz[et]);
+                    else for (uint64_t i = 0; i < n; ++i) self(self, et);
+                    return;
+                }
+                if (vt < 13) pos += sz[vt];
+            };
+            for (uint64_t i = 0; i < nkv; ++i) {
+                std::string k = rd_str();
+                uint32_t vt = 0; rd(&vt, 4);
+                if (k == "dflash.attention.causal" && vt == 7) { uint8_t b = 1; rd(&b, 1); causal = b ? 1 : 0; }
+                else if (k == "dflash.attention.sliding_window" && vt == 4) { uint32_t v = 2048; rd(&v, 4); swa = (int) v; }
+                else if (k == "dflash.rope.freq_base" && vt == 6) { rd(&rope_theta, 4); }
+                else if (k == "dflash.attention.layer_norm_rms_epsilon" && vt == 6) { rd(&rms_eps, 4); }
+                else if (k == "tokenizer.ggml.mask_token_id" && vt == 4) { uint32_t v = 248077; rd(&v, 4); mask_token_id = (int32_t) v; }
+                else if (k == "dflash.target_layers" && vt == 9) {
+                    uint32_t et = 0; uint64_t n = 0; rd(&et, 4); rd(&n, 8);
+                    for (uint64_t j = 0; j < n; ++j) {
+                        int32_t lid = 0; rd(&lid, 4);
+                        if (j < 5) target_layers[j] = lid;
+                    }
+                } else skip_val(skip_val, vt);
+            }
+            struct TInfo { uint64_t d0, d1, d2; uint32_t tt; uint64_t off; };
+            std::unordered_map<std::string, TInfo> tmap;
+            for (uint64_t i = 0; i < nt; ++i) {
+                std::string nm = rd_str();
+                uint32_t nd = 0; rd(&nd, 4);
+                uint64_t dims[4] = {1,1,1,1};
+                for (uint32_t d = 0; d < nd; ++d) rd(&dims[d], 8);
+                uint32_t tt = 0; uint64_t off = 0; rd(&tt, 4); rd(&off, 8);
+                tmap[nm] = { dims[0], dims[1], dims[2], tt, off };
+            }
+            const size_t data_start = (pos + 31ULL) & ~31ULL;
+            auto tsrc = [&](const std::string & nm) -> const uint8_t * { return mmap_base + data_start + tmap.at(nm).off; };
+
+            const uint32_t main_tt = tmap.at("fc.weight").tt;
+            if (main_tt != 2 && main_tt != 8) {
+                std::fprintf(stderr, "[DFlash2] Unsupported GGUF weight type %u (expected Q4_0=2 or Q8_0=8)\n", main_tt);
+                return false;
+            }
+            is_w8 = (main_tt == 8);
+            use_f16_small = is_w8;
+            sel_fmt = (tmap.at("selector_predecessor.weight").tt == 8) ? SEL_Q8_0 : SEL_Q4_0;
+            sel_prev_ptr = tsrc("selector_predecessor.weight");
+            sel_next_ptr = tsrc("selector_successor.weight");
+
+            auto align256 = [](size_t x) { return (x + 255ULL) & ~255ULL; };
+            auto w_bytes = [&](int M, int K) { return align256((size_t) M * (K / 32) * (is_w8 ? 34ULL : 18ULL)); };
+
+            size_t total_b = 0;
+            total_b += align256(2048 * 4) * 2; // enc.output_norm, output_norm
+            total_b += w_bytes(2048, 10240);   // fc
+            total_b += use_f16_small ? align256(256 * 2048 * 2) : w_bytes(256, 2048); // sel_hidden
+            for (int L = 0; L < 5; ++L) {
+                total_b += align256(2048 * 4) * 2 + align256(2 * 2 * 2048 * 4) * 2 + align256(128 * 4) * 2;
+                total_b += (use_f16_small ? align256(512 * 2048 * 2) : w_bytes(512, 2048)) * 2;
+                total_b += w_bytes(2560, 2048) + w_bytes(2048, 2048) + w_bytes(12288, 2048) + w_bytes(2048, 6144);
+            }
+            h_arena.assign(total_b, 0);
+            size_t cur = 0;
+            auto copy_f32 = [&](const std::string & tag, const std::string & gnm, size_t n) {
+                std::memcpy(h_arena.data() + cur, tsrc(gnm), n * 4);
+                gpu_offs[tag] = { cur, 0 };
+                cur += align256(n * 4);
+            };
+            auto pack_mat = [&](const std::string & tag, const std::string & gnm, int M, int K, bool small_f16) {
+                if (small_f16) {
+                    dequant_q8_0_to_fp16(tsrc(gnm), M, K, (uint16_t *)(h_arena.data() + cur));
+                    gpu_offs[tag] = { cur, 0 };
+                    cur += align256((size_t) M * K * 2);
+                } else {
+                    uint64_t sc = 0;
+                    if (is_w8) pack_q8_0_rows_to_w8a8_soa(tsrc(gnm), M, K, h_arena.data() + cur, M, 0, sc);
+                    else       pack_q4_0_rows_to_g32_soa (tsrc(gnm), M, K, h_arena.data() + cur, M, 0, sc);
+                    gpu_offs[tag] = { cur, sc };
+                    cur += w_bytes(M, K);
+                }
+            };
+
+            copy_f32("enc.output_norm", "enc.output_norm.weight", 2048);
+            pack_mat("fc",              "fc.weight", 2048, 10240, false);
+            copy_f32("output_norm",     "output_norm.weight", 2048);
+            pack_mat("sel_hidden",      "selector_hidden.weight", 256, 2048, use_f16_small);
+
+            for (int L = 0; L < 5; ++L) {
+                std::string gp = "blk." + std::to_string(L) + ".";
+                std::string dp = "L" + std::to_string(L) + ".";
+                copy_f32(dp + "attn_norm",      gp + "attn_norm.weight", 2048);
+                copy_f32(dp + "attn_conv_base", gp + "attn_conv_base", 2 * 2 * 2048);
+                pack_mat(dp + "attn_conv_proj", gp + "attn_conv_proj.weight", 512, 2048, use_f16_small);
+                copy_f32(dp + "attn_q_norm",    gp + "attn_q_norm.weight", 128);
+                copy_f32(dp + "attn_k_norm",    gp + "attn_k_norm.weight", 128);
+
+                uint64_t sc_qkv = 0;
+                if (is_w8) {
+                    pack_q8_0_rows_to_w8a8_soa(tsrc(gp + "attn_q.weight"), 2048, 2048, h_arena.data() + cur, 2560, 0,    sc_qkv);
+                    pack_q8_0_rows_to_w8a8_soa(tsrc(gp + "attn_k.weight"), 256,  2048, h_arena.data() + cur, 2560, 2048, sc_qkv);
+                    pack_q8_0_rows_to_w8a8_soa(tsrc(gp + "attn_v.weight"), 256,  2048, h_arena.data() + cur, 2560, 2304, sc_qkv);
+                } else {
+                    pack_q4_0_rows_to_g32_soa (tsrc(gp + "attn_q.weight"), 2048, 2048, h_arena.data() + cur, 2560, 0,    sc_qkv);
+                    pack_q4_0_rows_to_g32_soa (tsrc(gp + "attn_k.weight"), 256,  2048, h_arena.data() + cur, 2560, 2048, sc_qkv);
+                    pack_q4_0_rows_to_g32_soa (tsrc(gp + "attn_v.weight"), 256,  2048, h_arena.data() + cur, 2560, 2304, sc_qkv);
+                }
+                gpu_offs[dp + "attn_qkv"] = { cur, sc_qkv };
+                cur += w_bytes(2560, 2048);
+
+                pack_mat(dp + "attn_o",         gp + "attn_output.weight", 2048, 2048, false);
+                copy_f32(dp + "ffn_norm",       gp + "ffn_norm.weight", 2048);
+                copy_f32(dp + "ffn_conv_base",  gp + "ffn_conv_base", 2 * 2 * 2048);
+                pack_mat(dp + "ffn_conv_proj",  gp + "ffn_conv_proj.weight", 512, 2048, use_f16_small);
+
+                uint64_t sc_gu = 0;
+                if (is_w8) {
+                    pack_q8_0_rows_to_w8a8_soa(tsrc(gp + "ffn_gate.weight"), 6144, 2048, h_arena.data() + cur, 12288, 0,    sc_gu);
+                    pack_q8_0_rows_to_w8a8_soa(tsrc(gp + "ffn_up.weight"),   6144, 2048, h_arena.data() + cur, 12288, 6144, sc_gu);
+                } else {
+                    pack_q4_0_rows_to_g32_soa (tsrc(gp + "ffn_gate.weight"), 6144, 2048, h_arena.data() + cur, 12288, 0,    sc_gu);
+                    pack_q4_0_rows_to_g32_soa (tsrc(gp + "ffn_up.weight"),   6144, 2048, h_arena.data() + cur, 12288, 6144, sc_gu);
+                }
+                gpu_offs[dp + "ffn_gu"] = { cur, sc_gu };
+                cur += w_bytes(12288, 2048);
+
+                pack_mat(dp + "ffn_down",       gp + "ffn_down.weight", 2048, 6144, false);
+            }
+        }
+
+        const size_t total_gpu_b = h_arena.size();
+        // Split GPU weight arena at layer boundaries so EVERY slab is <= 128 MiB (avoids 282->512 MiB WDDM/PAL cliff!)
+        const size_t cut1 = gpu_offs.at("L2.attn_norm").first;
+        const size_t cut2 = gpu_offs.at("L4.attn_norm").first;
+        const size_t slab_starts[3] = { 0, cut1, cut2 };
+        const size_t slab_sizes[3]  = { cut1, cut2 - cut1, total_gpu_b - cut2 };
+        for (int s = 0; s < 3; ++s) {
+            if (hipMalloc(&d_weight_slabs[s], slab_sizes[s]) != hipSuccess) {
+                std::fprintf(stderr, "[DFlash2] hipMalloc weight slab %d (%.1f MiB) failed\n", s, slab_sizes[s] / 1048576.0);
+                return false;
+            }
+            if (hipMemcpy(d_weight_slabs[s], h_arena.data() + slab_starts[s], slab_sizes[s], hipMemcpyHostToDevice) != hipSuccess) return false;
+        }
+        std::vector<uint8_t>().swap(h_arena); // immediately release 282 MiB host RAM back to 16 GB UMA pool!
+
+        auto slab_ptr = [&](size_t off) -> const uint8_t * {
+            if (off < cut1) return (const uint8_t *) d_weight_slabs[0] + off;
+            if (off < cut2) return (const uint8_t *) d_weight_slabs[1] + (off - cut1);
+            return (const uint8_t *) d_weight_slabs[2] + (off - cut2);
+        };
+        auto gp = [&](const std::string & nm) -> const float * {
+            return (const float *) slab_ptr(gpu_offs.at(nm).first);
+        };
+        auto gh = [&](const std::string & nm) -> const half * {
+            return (const half *) slab_ptr(gpu_offs.at(nm).first);
+        };
+        auto gw = [&](const std::string & nm) -> WMat {
+            auto pr = gpu_offs.at(nm);
+            return { slab_ptr(pr.first), pr.second };
+        };
+
+        enc_output_norm = gp("enc.output_norm");
+        fc              = gw("fc");
+        output_norm     = gp("output_norm");
+        if (use_f16_small) sel_hidden_f16 = gh("sel_hidden");
+        else               sel_hidden     = gw("sel_hidden");
+
+        for (int L = 0; L < 5; ++L) {
+            std::string dp = "L" + std::to_string(L) + ".";
+            auto & lw = layers[L];
+            lw.attn_norm      = gp(dp + "attn_norm");
+            lw.attn_conv_base = gp(dp + "attn_conv_base");
+            if (use_f16_small) lw.attn_conv_proj_f16 = gh(dp + "attn_conv_proj");
+            else               lw.attn_conv_proj     = gw(dp + "attn_conv_proj");
+            lw.attn_qkv       = gw(dp + "attn_qkv");
+            lw.attn_o         = gw(dp + "attn_o");
+            lw.attn_q_norm    = gp(dp + "attn_q_norm");
+            lw.attn_k_norm    = gp(dp + "attn_k_norm");
+            lw.ffn_norm       = gp(dp + "ffn_norm");
+            lw.ffn_conv_base  = gp(dp + "ffn_conv_base");
+            if (use_f16_small) lw.ffn_conv_proj_f16 = gh(dp + "ffn_conv_proj");
+            else               lw.ffn_conv_proj     = gw(dp + "ffn_conv_proj");
+            lw.ffn_gu         = gw(dp + "ffn_gu");
+            lw.ffn_down       = gw(dp + "ffn_down");
+        }
+
+        const size_t kv_one = (size_t) max_ctx * 2 * 128 * 2;
+        const size_t kv_tot = 5ULL * 2 * kv_one + 4096;
+        if (hipMalloc(&d_kv, kv_tot) != hipSuccess) return false;
+        (void) hipMemset(d_kv, 0, kv_tot);
+        uint8_t * kvp = (uint8_t *) d_kv;
+        for (int L = 0; L < 5; ++L) { d_kv_k[L] = (half *) kvp; kvp += kv_one; d_kv_v[L] = (half *) kvp; kvp += kv_one; }
+
+        const size_t sc_tot = 3ULL * 1024 * 1024;
+        if (hipMalloc(&d_scratch, sc_tot) != hipSuccess) return false;
+        uint8_t * sp = (uint8_t *) d_scratch;
+        auto alloc_s = [&](size_t nb) -> void * { void * r = sp; sp += (nb + 255ULL) & ~255ULL; return r; };
+        d_tap_gather = (float *) alloc_s(16ULL * 10240 * 4);
+        d_inj_h      = (float *) alloc_s(16ULL * 2048 * 4);
+        d_cur        = (float *) alloc_s(8ULL  * 2048 * 4);
+        d_norm       = (float *) alloc_s(16ULL * 2048 * 4);
+        d_dyn        = (float *) alloc_s(8ULL  * 512  * 4);
+        d_qkv        = (float *) alloc_s(16ULL * 2560 * 4);
+        d_q_rope     = (float *) alloc_s(8ULL  * 2048 * 4);
+        d_attn_o     = (float *) alloc_s(8ULL  * 2048 * 4);
+        d_proj_o     = (float *) alloc_s(8ULL  * 2048 * 4);
+        d_ffn_gu     = (float *) alloc_s(8ULL  * 12288 * 4);
+        d_gate       = (float *) alloc_s(7ULL  * 256  * 4);
+        d_xlo4       = (uint4 *) alloc_s(16ULL * 640  * 16); // doubles as d_xq8 [16, 320, 2]!
+        d_xhi4       = (uint4 *) alloc_s(16ULL * 320  * 16);
+        d_xds        = (float2 *)alloc_s(16ULL * 320  * 8);  // doubles as float d_xsc [16, 320]!
+        d_kv_ctx     = (int32_t *)alloc_s(16);
+        d_path       = (int32_t *)alloc_s(64);
+        d_part_ids   = (int32_t *)alloc_s(7ULL * 256 * 4);
+        d_part_vals  = (float   *)alloc_s(7ULL * 256 * 4);
+        d_top_ids    = (int32_t *)alloc_s(7ULL * 16 * 4);
+        d_top_vals   = (float   *)alloc_s(7ULL * 16 * 4);
+
+        (void) hipHostMalloc(&h_embd_pin, 8ULL * 2048 * 4, hipHostMallocDefault);
+        (void) hipHostMalloc(&h_kv_pin,   16,              hipHostMallocDefault);
+        (void) hipHostMalloc(&h_path_pin, 64,              hipHostMallocDefault);
+        (void) hipHostMalloc(&h_ids_pin,  7ULL * 16 * 4,   hipHostMallocDefault);
+        (void) hipHostMalloc(&h_vals_pin, 7ULL * 16 * 4,   hipHostMallocDefault);
+        (void) hipHostMalloc(&h_gate_pin, 7ULL * 256 * 4,  hipHostMallocDefault);
+
+        double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        size_t free_b = 0, tot_b = 0; (void) hipMemGetInfo(&free_b, &tot_b);
+        const char * mode_str = (sel_fmt == SEL_BF16) ? "BF16->W8A8+FP16+BF16_SEL"
+                              : (is_w8 ? "Q8_0->W8A8+FP16+Q8_SEL" : "Q4_0->W4A8+Q4_SEL");
+        std::printf("[DFlash2] Loaded %s (%s) in %.1f ms | GPU=%.1f MiB (W=%.1f, KV=%.1f, Scr=%.1f) | VRAM Free: %.2f GiB\n",
+                    path, mode_str, load_ms, (total_gpu_b + kv_tot + sc_tot) / 1048576.0,
+                    total_gpu_b / 1048576.0, kv_tot / 1048576.0, sc_tot / 1048576.0, free_b / 1073741824.0);
+        return true;
+    }
+
+    void reset() {
+        kv_ctx = 0;
+        ema_acc = 4.2f;
+        adapt_acc = 8.2f;
+        adapt_try = 10.0f;
+        adapt_last_depth = 0;
+    }
+
+    void record_acceptance(int n_accepted_draft) {
+        ema_acc = ema_acc * 0.80f + (float)(n_accepted_draft + 1) * 0.20f;
+        if (adapt_last_depth <= 0) return;
+        const float decay = 0.88f;
+        const int acc_d = std::min(n_accepted_draft, adapt_last_depth);
+        const int try_d = acc_d + (acc_d < adapt_last_depth ? 1 : 0);
+        adapt_acc = adapt_acc * decay + (float) acc_d;
+        adapt_try = adapt_try * decay + (float) std::max(1, try_d);
+        adapt_last_depth = 0;
+    }
+
+    void inject_features(hipStream_t stream, const float * d_tap_feats, const int32_t * h_path, int n_acc) {
+        if (n_acc <= 0) return;
+        const float * feat_src = d_tap_feats;
+        if (h_path) {
+            std::memcpy(h_path_pin, h_path, (size_t) n_acc * 4);
+            (void) hipMemcpyAsync(d_path, h_path_pin, (size_t) n_acc * 4, hipMemcpyHostToDevice, stream);
+            k_df2_gather_tap_rows<<<dim3(40, n_acc), 256, 0, stream>>>(d_tap_feats, d_path, d_tap_gather);
+            feat_src = d_tap_gather;
+        }
+        const int base_pos = kv_ctx;
+        float * d_xsc = (float *) d_xds;
+
+        if (is_w8) {
+            k_quma_quant_i8_g32<<<dim3(10240 / 256, n_acc), 256, 0, stream>>>(feat_src, d_xlo4, d_xsc, 10240);
+            quma_launch_dense_w8a8(stream, fc.ptr, fc.sc_off, d_xlo4, d_xsc, d_inj_h, 2048, 10240, n_acc, true);
+            k_df2_rmsnorm_quant_i8_g32<<<n_acc, 256, 0, stream>>>(d_inj_h, enc_output_norm, nullptr, d_xlo4, d_xsc, rms_eps);
+            for (int L = 0; L < 5; ++L) {
+                const auto & lw = layers[L];
+                // Zero-copy [512, 2048] K+V sub-slice at row_off = 2048 of fused attn_qkv (1 launch instead of 2!)
+                quma_launch_dense_w8a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xsc, d_qkv, 512, 2048, n_acc, false, 2048);
+                k_df2_qk_norm_rope_kv_fused<<<dim3(2, n_acc), 128, 0, stream>>>(
+                    d_qkv, 512, 0, 256, nullptr, lw.attn_k_norm, d_kv_ctx, base_pos, nullptr,
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1);
+            }
+        } else {
+            const int K_g = 2048 >> 5;
+            const size_t kv_qs_off = (size_t)(2048 >> 5) * K_g * 32 * sizeof(uint4);
+            const size_t kv_sc_off = (size_t)(2048 >> 5) * K_g * 32 * sizeof(uint16_t);
+            k_quma_quant_split4_g32<<<dim3(10240 / 256, n_acc), 256, 0, stream>>>(feat_src, d_xlo4, d_xhi4, d_xds, 10240);
+            quma_launch_dense_w4a8(stream, fc.ptr, fc.sc_off, d_xlo4, d_xhi4, d_xds, d_inj_h, 2048, 10240, n_acc, true);
+            k_df2_rmsnorm_quant_g32<<<n_acc, 256, 0, stream>>>(d_inj_h, enc_output_norm, nullptr, d_xlo4, d_xhi4, d_xds, rms_eps);
+            for (int L = 0; L < 5; ++L) {
+                const auto & lw = layers[L];
+                const uint8_t * kv_qs = (const uint8_t *) lw.attn_qkv.ptr + kv_qs_off;
+                const uint64_t  kv_sc = (lw.attn_qkv.sc_off - kv_qs_off) + kv_sc_off;
+                quma_launch_dense_w4a8(stream, kv_qs, kv_sc, d_xlo4, d_xhi4, d_xds, d_qkv, 512, 2048, n_acc, false);
+                k_df2_qk_norm_rope_kv_fused<<<dim3(2, n_acc), 128, 0, stream>>>(
+                    d_qkv, 512, 0, 256, nullptr, lw.attn_k_norm, d_kv_ctx, base_pos, nullptr,
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1);
+            }
+        }
+        kv_ctx += n_acc;
+    }
+
+    void enqueue_draft_block_body(
+            hipStream_t stream,
+            const void * lm_head_ptr, uint64_t lm_head_sc_off,
+            float * d_shared_logits, int draft_vocab, int n_active) {
+        const int A = n_active;
+        const int B_run = causal ? (A + 1) : block_size;
+        float * d_xsc = (float *) d_xds;
+
+        if (is_w8) {
+            for (int L = 0; L < 5; ++L) {
+                const auto & lw = layers[L];
+                // Attention block (FP16 exact conv_proj + fused W8A8 attn_qkv!)
+                k_df2_rmsnorm_quant_i8_g32<<<B_run, 256, 0, stream>>>(d_cur, lw.attn_norm, d_norm, nullptr, nullptr, rms_eps);
+                quma_launch_matvec_f16(stream, lw.attn_conv_proj_f16, d_norm, d_dyn, 512, 2048, B_run);
+                k_df2_conv_in_quant_i8_g32<<<dim3(8, B_run), 256, 0, stream>>>(d_norm, d_dyn, lw.attn_conv_base, d_xlo4, d_xsc);
+
+                quma_launch_dense_w8a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xsc, d_qkv, 2560, 2048, B_run, true);
+                k_df2_qk_norm_rope_kv_fused<<<dim3(18, B_run), 128, 0, stream>>>(
+                    d_qkv, 2560, 2048, 2304, lw.attn_q_norm, lw.attn_k_norm, d_kv_ctx, -1, d_q_rope,
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 0);
+                k_df2_gqa_attn<<<dim3(4, B_run), 128, 0, stream>>>(
+                    d_q_rope, d_kv_k[L], d_kv_v[L], d_kv_ctx, d_attn_o, B_run, swa, causal);
+                k_quma_quant_i8_g32<<<dim3(8, B_run), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xsc, 2048);
+                quma_launch_dense_w8a8(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xsc, d_proj_o, 2048, 2048, B_run, true);
+                k_df2_conv_out_res_add<<<dim3(8, B_run), 256, 0, stream>>>(d_proj_o, d_dyn, lw.attn_conv_base, d_cur, d_cur);
+
+                // FFN block (FP16 exact conv_proj + fused W8A8 ffn_gu [12288, 2048]!)
+                k_df2_rmsnorm_quant_i8_g32<<<B_run, 256, 0, stream>>>(d_cur, lw.ffn_norm, d_norm, nullptr, nullptr, rms_eps);
+                quma_launch_matvec_f16(stream, lw.ffn_conv_proj_f16, d_norm, d_dyn, 512, 2048, B_run);
+                k_df2_conv_in_quant_i8_g32<<<dim3(8, B_run), 256, 0, stream>>>(d_norm, d_dyn, lw.ffn_conv_base, d_xlo4, d_xsc);
+
+                quma_launch_dense_w8a8(stream, lw.ffn_gu.ptr, lw.ffn_gu.sc_off, d_xlo4, d_xsc, d_ffn_gu, 12288, 2048, B_run, true);
+                k_df2_swiglu_fused_quant_i8_g32<<<dim3(24, B_run), 256, 0, stream>>>(d_ffn_gu, d_xlo4, d_xsc);
+                quma_launch_dense_w8a8(stream, lw.ffn_down.ptr, lw.ffn_down.sc_off, d_xlo4, d_xsc, d_proj_o, 2048, 6144, B_run, true);
+                k_df2_conv_out_res_add<<<dim3(8, B_run), 256, 0, stream>>>(d_proj_o, d_dyn, lw.ffn_conv_base, d_cur, d_cur);
+            }
+            // Output norm writes BOTH d_norm (for exact FP16 sel_hidden!) AND Split-4 G32 (for shared Target W4A8 lm_head!)
+            k_df2_rmsnorm_quant_g32<<<A, 256, 0, stream>>>(d_cur + 2048, output_norm, d_norm, d_xlo4, d_xhi4, d_xds, rms_eps);
+            quma_launch_dense_w4a8(stream, lm_head_ptr, lm_head_sc_off, d_xlo4, d_xhi4, d_xds, d_shared_logits, draft_vocab, 2048, A, true);
+            k_df2_topk16_stage1<<<dim3(16, A), 256, 0, stream>>>(d_shared_logits, d_part_ids, d_part_vals, draft_vocab);
+            k_df2_topk16_merge<<<A, 256, 0, stream>>>(d_part_ids, d_part_vals, d_top_ids, d_top_vals);
+            quma_launch_matvec_f16(stream, sel_hidden_f16, d_norm, d_gate, 256, 2048, A);
+        } else {
+            for (int L = 0; L < 5; ++L) {
+                const auto & lw = layers[L];
+                k_df2_rmsnorm_quant_g32<<<B_run, 256, 0, stream>>>(d_cur, lw.attn_norm, d_norm, d_xlo4, d_xhi4, d_xds, rms_eps);
+                quma_launch_dense_w4a8(stream, lw.attn_conv_proj.ptr, lw.attn_conv_proj.sc_off, d_xlo4, d_xhi4, d_xds, d_dyn, 512, 2048, B_run, false);
+                k_df2_conv_in_quant_g32<<<dim3(8, B_run), 256, 0, stream>>>(d_norm, d_dyn, lw.attn_conv_base, d_xlo4, d_xhi4, d_xds);
+
+                quma_launch_dense_w4a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkv, 2560, 2048, B_run, true);
+                k_df2_qk_norm_rope_kv_fused<<<dim3(18, B_run), 128, 0, stream>>>(
+                    d_qkv, 2560, 2048, 2304, lw.attn_q_norm, lw.attn_k_norm, d_kv_ctx, -1, d_q_rope,
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 0);
+                k_df2_gqa_attn<<<dim3(4, B_run), 128, 0, stream>>>(
+                    d_q_rope, d_kv_k[L], d_kv_v[L], d_kv_ctx, d_attn_o, B_run, swa, causal);
+                k_quma_quant_split4_g32<<<dim3(8, B_run), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 2048);
+                quma_launch_dense_w4a8(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_proj_o, 2048, 2048, B_run, true);
+                k_df2_conv_out_res_add<<<dim3(8, B_run), 256, 0, stream>>>(d_proj_o, d_dyn, lw.attn_conv_base, d_cur, d_cur);
+
+                k_df2_rmsnorm_quant_g32<<<B_run, 256, 0, stream>>>(d_cur, lw.ffn_norm, d_norm, d_xlo4, d_xhi4, d_xds, rms_eps);
+                quma_launch_dense_w4a8(stream, lw.ffn_conv_proj.ptr, lw.ffn_conv_proj.sc_off, d_xlo4, d_xhi4, d_xds, d_dyn, 512, 2048, B_run, false);
+                k_df2_conv_in_quant_g32<<<dim3(8, B_run), 256, 0, stream>>>(d_norm, d_dyn, lw.ffn_conv_base, d_xlo4, d_xhi4, d_xds);
+
+                quma_launch_dense_w4a8(stream, lw.ffn_gu.ptr, lw.ffn_gu.sc_off, d_xlo4, d_xhi4, d_xds, d_ffn_gu, 12288, 2048, B_run, true);
+                k_df2_swiglu_fused_quant_g32<<<dim3(24, B_run), 256, 0, stream>>>(d_ffn_gu, d_xlo4, d_xhi4, d_xds);
+                quma_launch_dense_w4a8(stream, lw.ffn_down.ptr, lw.ffn_down.sc_off, d_xlo4, d_xhi4, d_xds, d_proj_o, 2048, 6144, B_run, true);
+                k_df2_conv_out_res_add<<<dim3(8, B_run), 256, 0, stream>>>(d_proj_o, d_dyn, lw.ffn_conv_base, d_cur, d_cur);
+            }
+            k_df2_rmsnorm_quant_g32<<<A, 256, 0, stream>>>(d_cur + 2048, output_norm, nullptr, d_xlo4, d_xhi4, d_xds, rms_eps);
+            quma_launch_dense_w4a8(stream, lm_head_ptr, lm_head_sc_off, d_xlo4, d_xhi4, d_xds, d_shared_logits, draft_vocab, 2048, A, true);
+            k_df2_topk16_stage1<<<dim3(16, A), 256, 0, stream>>>(d_shared_logits, d_part_ids, d_part_vals, draft_vocab);
+            k_df2_topk16_merge<<<A, 256, 0, stream>>>(d_part_ids, d_part_vals, d_top_ids, d_top_vals);
+            quma_launch_dense_w4a8(stream, sel_hidden.ptr, sel_hidden.sc_off, d_xlo4, d_xhi4, d_xds, d_gate, 256, 2048, A, false);
+        }
+    }
+
+    template<typename ReadEmbdFn, typename OverlapCpuFn>
+    void draft_tree(
+            hipStream_t stream,
+            int32_t anchor_tok,
+            int target_n_nodes,   // max verify nodes N (e.g. 6 or 8; node 0 = anchor!)
+            bool use_tree,
+            float tree_temp,
+            ReadEmbdFn && read_embd_fn,
+            OverlapCpuFn && overlap_cpu_fn,
+            const void * lm_head_ptr, uint64_t lm_head_sc_off,
+            float * d_shared_logits, int draft_vocab,
+            QumaDraftTree & out_tree,
+            double * out_draft_ms = nullptr) {
+        auto t0 = std::chrono::steady_clock::now();
+
+        // Adaptive Expected-Gain Depth & Verify Budget Selection (zero hipGraph rebuilds — graphs cached per A=1..7!)
+        int eff_n_nodes = target_n_nodes;
+        int A = std::min(block_size - 1, eff_n_nodes - 1);
+        const float p_hat = adapt_acc / std::max(1.0f, adapt_try);
+        if (adapt_enabled && target_n_nodes >= 5) {
+            if (!use_tree) {
+                // Chain mode: choose depth in [3, target_n_nodes-1] maximizing E[len] / (1 + 0.14 * d)
+                int best_d = A;
+                float best_sc = -1.0f;
+                for (int d = 3; d <= std::min(7, target_n_nodes - 1); ++d) {
+                    float e = 1.0f, pk = 1.0f;
+                    for (int k = 1; k <= d; ++k) { pk *= p_hat; e += pk; }
+                    float sc = e / (1.0f + 0.14f * (float) d);
+                    if (sc > best_sc) { best_sc = sc; best_d = d; }
+                }
+                A = best_d;
+                eff_n_nodes = A + 1;
+            } else {
+                // Tree mode: dynamically shrink BOTH verify nodes N AND draft depth A when ema_acc is low (e.g. Chinese prose)!
+                if (ema_acc < 2.65f) {
+                    A = std::min(3, A);
+                    eff_n_nodes = std::min(5, target_n_nodes);
+                } else if (ema_acc < 3.70f) {
+                    A = std::min(5, A);
+                    eff_n_nodes = std::min(6, target_n_nodes);
+                }
+            }
+        }
+        const int B_run = causal ? (A + 1) : block_size;
+
+        read_embd_fn(anchor_tok, h_embd_pin);
+        read_embd_fn(mask_token_id, h_embd_pin + 2048);
+        for (int i = 2; i < B_run; ++i) std::memcpy(h_embd_pin + (size_t) i * 2048, h_embd_pin + 2048, 2048 * 4);
+        *h_kv_pin = kv_ctx;
+
+        (void) hipMemcpyAsync(d_cur, h_embd_pin, (size_t) B_run * 2048 * 4, hipMemcpyHostToDevice, stream);
+        (void) hipMemcpyAsync(d_kv_ctx, h_kv_pin, 4, hipMemcpyHostToDevice, stream);
+
+        if (cached_lm_ptr != lm_head_ptr || cached_lm_sc != lm_head_sc_off ||
+            cached_logits != d_shared_logits || cached_vocab != draft_vocab) {
+            for (int a = 1; a <= 7; ++a) {
+                if (draft_graphs[a]) { (void) hipGraphExecDestroy(draft_graphs[a]); draft_graphs[a] = nullptr; }
+            }
+            cached_lm_ptr = lm_head_ptr; cached_lm_sc = lm_head_sc_off;
+            cached_logits = d_shared_logits; cached_vocab = draft_vocab;
+        }
+        if (!draft_graphs[A]) {
+            hipGraph_t g = nullptr;
+            (void) hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal);
+            enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A);
+            (void) hipStreamEndCapture(stream, &g);
+            (void) hipGraphInstantiate(&draft_graphs[A], g, nullptr, nullptr, 0);
+            (void) hipGraphDestroy(g);
+        }
+        (void) hipGraphLaunch(draft_graphs[A], stream);
+
+        (void) hipMemcpyAsync(h_ids_pin,  d_top_ids,  (size_t) A * 16 * 4,  hipMemcpyDeviceToHost, stream);
+        (void) hipMemcpyAsync(h_vals_pin, d_top_vals, (size_t) A * 16 * 4,  hipMemcpyDeviceToHost, stream);
+        (void) hipMemcpyAsync(h_gate_pin, d_gate,     (size_t) A * 256 * 4, hipMemcpyDeviceToHost, stream);
+        // Overlap CPU anchor_tok PLE NVMe read behind GPU commit + inject + draft execution (0.00 ms wall cost!)
+        overlap_cpu_fn();
+        (void) hipStreamSynchronize(stream);
+
+        // CPU Zero-VRAM Selector Lattice Evaluation (exact BF16 / Q8_0 / Q4_0!)
+        const int max_depth = A;
+        float scores[7][16][16];
+        float succ_buf[16][256];
+        float prev_buf[256];
+        float cond_buf[256];
+
+        for (int p = 0; p < max_depth; ++p) {
+            const int32_t * cids = h_ids_pin  + p * 16;
+            const float   * uval = h_vals_pin + p * 16;
+            const float   * gvec = h_gate_pin + p * 256;
+            for (int j = 0; j < 16; ++j) {
+                dequant_selector_row_256(sel_next_ptr, cids[j], succ_buf[j]);
+            }
+            const int n_pred = (p == 0) ? 1 : 16;
+            for (int i = 0; i < n_pred; ++i) {
+                const int32_t pid = (p == 0) ? anchor_tok : h_ids_pin[(p - 1) * 16 + i];
+                dequant_selector_row_256(sel_prev_ptr, pid, prev_buf);
+                for (int r = 0; r < 256; ++r) cond_buf[r] = prev_buf[r] * gvec[r];
+                for (int j = 0; j < 16; ++j) {
+                    float dot = 0.0f;
+                    const float * sv = succ_buf[j];
+                    for (int r = 0; r < 256; ++r) dot += sv[r] * cond_buf[r];
+                    scores[p][i][j] = dot + uval[j];
+                }
+            }
+        }
+
+        out_tree.N = 1;
+        out_tree.tokens[0] = anchor_tok;
+        out_tree.parent[0] = -1;
+
+        if (!use_tree) {
+            int prev_idx = 0;
+            for (int p = 0; p < max_depth; ++p) {
+                const float * row = scores[p][p == 0 ? 0 : prev_idx];
+                int best_j = 0;
+                for (int j = 1; j < 16; ++j) if (row[j] > row[best_j]) best_j = j;
+                prev_idx = best_j;
+                int u = out_tree.N++;
+                out_tree.tokens[u] = h_ids_pin[p * 16 + best_j];
+                out_tree.parent[u] = u - 1;
+            }
+            adapt_last_depth = max_depth;
+        } else {
+            // Calibrated Expected-Acceptance Tree Builder:
+            //   scores[p] sums two logits (lm_head + bilinear selector), so raw scores are ~2x sharper than calibrated probs,
+            //   and conditional continuations (e.g. 'RD' -> 'NA' -> '3') have ~0 conditional entropy even when root 'RD' vs ' RD' is 50/50!
+            //   Applying calibrated temperature + a mild depth hazard penalty prevents deep tail steps of an uncertain root
+            //   from starving high-value Top-2 / Top-3 root hedges!
+            const float inv_t = 1.0f / (tree_temp > 0.05f ? tree_temp : 2.0f);
+            const float depth_pen = (ema_acc < 2.8f) ? 0.28f : 0.10f;
+            float logp[7][16][16];
+            for (int p = 0; p < max_depth; ++p) {
+                const int n_pred = (p == 0) ? 1 : 16;
+                for (int i = 0; i < n_pred; ++i) {
+                    const float * row = scores[p][i];
+                    float mx = row[0];
+                    for (int j = 1; j < 16; ++j) if (row[j] > mx) mx = row[j];
+                    float sm = 0.0f;
+                    for (int j = 0; j < 16; ++j) sm += expf((row[j] - mx) * inv_t);
+                    const float lse = mx * inv_t + logf(sm);
+                    for (int j = 0; j < 16; ++j) logp[p][i][j] = (row[j] * inv_t - lse) - (p > 0 ? depth_pen : 0.0f);
+                }
+            }
+            struct Cand { int par_u; int p_depth; int cand_j; float joint_lp; };
+            float node_lp[16] = {};
+            int   node_cj[16] = {};
+            int   node_dp[16] = {};
+            bool  used[16][16] = {};
+            node_lp[0] = 0.0f; node_cj[0] = 0; node_dp[0] = 0;
+
+            while (out_tree.N < eff_n_nodes) {
+                Cand best = { -1, 0, 0, -1e30f };
+                for (int u = 0; u < out_tree.N; ++u) {
+                    const int p = node_dp[u];
+                    if (p >= max_depth) continue;
+                    const int pi = (p == 0) ? 0 : node_cj[u];
+                    for (int j = 0; j < 16; ++j) {
+                        if (used[u][j]) continue;
+                        float jlp = node_lp[u] + logp[p][pi][j];
+                        if (jlp > best.joint_lp) best = { u, p, j, jlp };
+                    }
+                }
+                if (best.par_u < 0) break;
+                used[best.par_u][best.cand_j] = true;
+                int nu = out_tree.N++;
+                out_tree.tokens[nu] = h_ids_pin[best.p_depth * 16 + best.cand_j];
+                out_tree.parent[nu] = best.par_u;
+                node_lp[nu] = best.joint_lp;
+                node_cj[nu] = best.cand_j;
+                node_dp[nu] = best.p_depth + 1;
+            }
+            int mx_d = 1;
+            for (int u = 1; u < out_tree.N; ++u) if (node_dp[u] > mx_d) mx_d = node_dp[u];
+            adapt_last_depth = mx_d;
+        }
+        out_tree.build_derived();
+        if (out_draft_ms) *out_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    ~QumaDFlash2() {
+        for (int a = 0; a < 8; ++a) if (draft_graphs[a]) (void) hipGraphExecDestroy(draft_graphs[a]);
+        if (h_embd_pin) (void) hipHostFree(h_embd_pin);
+        if (h_kv_pin)   (void) hipHostFree(h_kv_pin);
+        if (h_path_pin) (void) hipHostFree(h_path_pin);
+        if (h_ids_pin)  (void) hipHostFree(h_ids_pin);
+        if (h_vals_pin) (void) hipHostFree(h_vals_pin);
+        if (h_gate_pin) (void) hipHostFree(h_gate_pin);
+        for (int s = 0; s < 3; ++s) if (d_weight_slabs[s]) (void) hipFree(d_weight_slabs[s]);
+        if (d_kv)       (void) hipFree(d_kv);
+        if (d_scratch)  (void) hipFree(d_scratch);
+        if (mmap_base)  UnmapViewOfFile(mmap_base);
+        if (h_map)      CloseHandle(h_map);
+        if (h_file != INVALID_HANDLE_VALUE) CloseHandle(h_file);
+    }
+};
