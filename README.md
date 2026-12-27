@@ -31,8 +31,10 @@
 ```text
 请帮我在本机部署 Quma —— 一个面向桌面端 UMA 架构平台、在 AMD 核显（RDNA 3 / RDNA 3.5 APU）上运行的 AI 推理引擎，并完成一次成功的推理。
 
-仓库地址：<填写 GitHub 仓库地址>
-权重下载地址：<填写 Hugging Face 或 ModelScope 仓库地址>
+仓库地址：https://github.com/Zenon-Chen/Quma
+权重下载地址（任选其一）：
+  - Hugging Face：https://huggingface.co/TurmpC/Quma
+  - ModelScope：https://www.modelscope.cn/models/ZenonChen/Quma
 安装目录：由你自己选择（见第二步）
 
 一、先检查环境，不满足就停下来告诉我
@@ -46,10 +48,11 @@
 二、下载
 1. 安装目录由你自己决定：选剩余空间最多、且满足上面 30 GB 要求的那个盘，路径里不要有空格或中文。定好后把路径告诉我。
 2. 把仓库克隆到 <安装目录>\Quma。
-3. 下载权重到 <安装目录>\weights，下载后核对文件大小：
-   - qwen4-35b-a3b-gfx11.quma：约 10.56 GiB（主模型权重）
-   - Qwen4-35B-A3B-engram-IQ4_NL.gguf_file：约 10.73 GiB（PLE 表，Unsloth 发布的原版文件）
-   - dflash-Qwen4-35B-A3B-Q8_0.gguf：约 411 MiB（投机解码草稿模型）
+3. 从上面的权重仓库下载到 <安装目录>\weights，保持仓库里的三个子文件夹结构，下载后核对文件大小：
+   - Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma：约 10.56 GiB（主模型权重）
+   - Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file：约 10.73 GiB（PLE 表）
+   - Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf：约 411 MiB（投机解码草稿模型）
+   也可以用 hf download TurmpC/Quma --include "Qwen4-35B-A3B-gfx11/*" "Qwen4-35B-A3B-DFlash2/dflash-*Q8_0.gguf" "Qwen4-35B-A3B-engram-IQ4_NL/*" --local-dir <安装目录>\weights 只下载必需的三个文件。
 
 三、编译
 1. 打开命令行，设置环境变量 ROCM_PATH 为我的 ROCm 安装路径，例如：set ROCM_PATH=C:\path\to\rocm
@@ -58,14 +61,14 @@
 四、校验
 在 <安装目录>\Quma 目录下运行下面的命令，把 <安装目录> 换成你选定的路径：
 
-engine\quma-cli.exe -m <安装目录>\weights\qwen4-35b-a3b-gfx11.quma --ple <安装目录>\weights\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <安装目录>\weights\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
+engine\quma-cli.exe -m <安装目录>\weights\qwen4-35b-a3b-gfx11.quma --ple <安装目录>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <安装目录>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
 
 确认输出中出现 first_diff = -1，说明投机解码的结果与逐 token 解码逐位一致。
 
 五、运行
 运行下面的命令生成 256 个 token，并把生成的 token 解码成文字给我看：
 
-engine\quma-cli.exe -m <安装目录>\weights\qwen4-35b-a3b-gfx11.quma --ple <安装目录>\weights\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <安装目录>\weights\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 256
+engine\quma-cli.exe -m <安装目录>\weights\qwen4-35b-a3b-gfx11.quma --ple <安装目录>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <安装目录>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 256
 
 注意：
 - 这个程序只用显卡内存，同一时间不要运行别的占用显存的程序。
@@ -98,9 +101,19 @@ engine\quma-cli.exe -m <安装目录>\weights\qwen4-35b-a3b-gfx11.quma --ple <�
 
 ## 权重
 
-> **待补充**：权重获取方式（Hugging Face / ModelScope 链接）稍后加入。
+权重仓库（任选其一，内容相同）：
 
-模型权重以 Apache 2.0 许可发布。PLE 表使用 Unsloth 发布的 `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` 原版文件，无需改名。
+- Hugging Face：https://huggingface.co/TurmpC/Quma
+- ModelScope：https://www.modelscope.cn/models/ZenonChen/Quma
+
+| 目录 | 文件 | 大小 | 说明 |
+| :--- | :--- | ---: | :--- |
+| `Qwen4-35B-A3B-gfx11/` | `qwen4-35b-a3b-gfx11.quma` | 10.56 GiB | 主模型，`.quma` 格式 |
+| `Qwen4-35B-A3B-DFlash2/` | `dflash-Qwen4-35B-A3B-Q8_0.gguf` | 411 MiB | 投机解码草稿模型，`Q8_0` GGUF |
+| `Qwen4-35B-A3B-DFlash2/` | `model.safetensors` | 754 MiB | 同一个草稿模型的原生 BF16 |
+| `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE（n-gram embedding）表 |
+
+模型权重以 Apache 2.0 许可发布。PLE 表原样转载自 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/engram)，DFlash2 草稿模型转载自 [incoai/Qwen4-35B-A3B-DFlash2](https://www.modelscope.cn/models/incoai/Qwen4-35B-A3B-DFlash2)，两处均可直接下载到同样的文件。
 
 ## 快速开始
 
@@ -117,13 +130,13 @@ build.bat
 
 ```cmd
 REM 纯 batch 1 解码
-engine\quma-cli.exe -m path\to\qwen4-35b-a3b-gfx11.quma --ple path\to\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file -n 256
+engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file -n 256
 
 REM 使用 DFlash2 草稿模型做自适应树投机解码（Q4_0 GGUF、Q8_0 GGUF 或 BF16 .safetensors）
-engine\quma-cli.exe -m path\to\qwen4-35b-a3b-gfx11.quma --ple path\to\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft path\to\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 300
+engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 300
 
 REM 检查投机解码输出与 batch 1 逐位一致
-engine\quma-cli.exe -m path\to\qwen4-35b-a3b-gfx11.quma --ple path\to\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft path\to\model.safetensors --verify-spec -n 200
+engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft weights\Qwen4-35B-A3B-DFlash2\model.safetensors --verify-spec -n 200
 ```
 
 ## CLI 参数
@@ -164,7 +177,7 @@ engine\quma-cli.exe -m path\to\qwen4-35b-a3b-gfx11.quma --ple path\to\Qwen4-35B-
 | [快速部署](#快速部署) | [Quick Deploy](README.en.md#quick-deploy) | 把一段提示词交给 Agent，一次性完成本地部署 |
 | [性能基准](#性能基准) | [Benchmarks](README.en.md#benchmarks) | 测试平台与端到端对比数据 |
 | [环境要求](#环境要求) | [Prerequisites](README.en.md#prerequisites) | 系统、硬件与 ROCm 工具链 |
-| [权重](#权重) | [Weights](README.en.md#weights) | 权重获取方式与许可（链接待补充） |
+| [权重](#权重) | [Weights](README.en.md#weights) | 权重仓库链接、文件清单与许可 |
 | [快速开始](#快速开始) | [Quick Start](README.en.md#quick-start) | 构建与运行示例 |
 | [CLI 参数](#cli-参数) | [CLI Reference](README.en.md#cli-reference) | 全部命令行参数 |
 | [已知限制](#已知限制) | [Known Limitations](README.en.md#known-limitations) | 已知限制 |

@@ -31,8 +31,10 @@ Copy the prompt below and hand it to your agent. It takes care of the whole loca
 ```text
 Please deploy Quma on this machine and get one successful inference run. Quma is an AI inference engine for desktop UMA platforms, running on AMD integrated graphics (RDNA 3 / RDNA 3.5 APUs).
 
-Repository URL: <GitHub repository URL>
-Weight download URL: <Hugging Face or ModelScope repository URL>
+Repository URL: https://github.com/Zenon-Chen/Quma
+Weight download URL (either one):
+  - Hugging Face: https://huggingface.co/TurmpC/Quma
+  - ModelScope: https://www.modelscope.cn/models/ZenonChen/Quma
 Install directory: pick it yourself (see step 2)
 
 1. Check the environment first. If any item fails, stop and tell me.
@@ -46,10 +48,11 @@ Install directory: pick it yourself (see step 2)
 2. Download
 1) Pick an install directory yourself: choose the drive with the most free space that meets the 30 GB requirement above, and use a path without spaces or non-ASCII characters. Tell me the path you chose.
 2) Clone the repository into <install directory>\Quma.
-3) Download the weights into <install directory>\weights and check the file sizes:
-   - qwen4-35b-a3b-gfx11.quma: about 10.56 GiB (target-model weights)
-   - Qwen4-35B-A3B-engram-IQ4_NL.gguf_file: about 10.73 GiB (PLE table, the original file published by Unsloth)
-   - dflash-Qwen4-35B-A3B-Q8_0.gguf: about 411 MiB (speculative-decoding drafter)
+3) Download the weights from the repository above into <install directory>\weights, keeping the three subfolders, and check the file sizes:
+   - Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma: about 10.56 GiB (target-model weights)
+   - Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file: about 10.73 GiB (PLE table)
+   - Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf: about 411 MiB (speculative-decoding drafter)
+   Alternatively, hf download TurmpC/Quma --include "Qwen4-35B-A3B-gfx11/*" "Qwen4-35B-A3B-DFlash2/dflash-*Q8_0.gguf" "Qwen4-35B-A3B-engram-IQ4_NL/*" --local-dir <install directory>\weights fetches only the three required files.
 
 3. Build
 1) Open a command prompt and set ROCM_PATH to my ROCm install path, for example: set ROCM_PATH=C:\path\to\rocm
@@ -58,14 +61,14 @@ Install directory: pick it yourself (see step 2)
 4. Verify
 Run the following from <install directory>\Quma, replacing <install directory> with the path you chose:
 
-engine\quma-cli.exe -m <install directory>\weights\qwen4-35b-a3b-gfx11.quma --ple <install directory>\weights\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <install directory>\weights\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
+engine\quma-cli.exe -m <install directory>\weights\qwen4-35b-a3b-gfx11.quma --ple <install directory>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <install directory>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
 
 Confirm that the output contains first_diff = -1, which means speculative decoding matches token-by-token decoding bit for bit.
 
 5. Run
 Generate 256 tokens with the command below, then decode the generated token IDs into text and show it to me:
 
-engine\quma-cli.exe -m <install directory>\weights\qwen4-35b-a3b-gfx11.quma --ple <install directory>\weights\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <install directory>\weights\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 256
+engine\quma-cli.exe -m <install directory>\weights\qwen4-35b-a3b-gfx11.quma --ple <install directory>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <install directory>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 256
 
 Notes:
 - The engine uses graphics memory only. Do not run anything else that uses the GPU at the same time.
@@ -98,9 +101,19 @@ Test platform: Ryzen 7 PRO 7840U / Radeon 780M 12 CU / 16 GB LPDDR5X / 8G UMA / 
 
 ## Weights
 
-> **TODO:** download links (Hugging Face / ModelScope) to be added.
+Weight repository (either one, same content):
 
-The model weights are released under the Apache 2.0 license. The PLE table is used as the original `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` published by Unsloth, with no renaming needed.
+- Hugging Face: https://huggingface.co/TurmpC/Quma
+- ModelScope: https://www.modelscope.cn/models/ZenonChen/Quma
+
+| Folder | File | Size | What it is |
+| :--- | :--- | ---: | :--- |
+| `Qwen4-35B-A3B-gfx11/` | `qwen4-35b-a3b-gfx11.quma` | 10.56 GiB | Target model, `.quma` format |
+| `Qwen4-35B-A3B-DFlash2/` | `dflash-Qwen4-35B-A3B-Q8_0.gguf` | 411 MiB | Speculative-decoding drafter, `Q8_0` GGUF |
+| `Qwen4-35B-A3B-DFlash2/` | `model.safetensors` | 754 MiB | The same drafter in native BF16 |
+| `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE (n-gram embedding) table |
+
+The model weights are released under the Apache 2.0 license. The PLE table is reproduced from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/engram) and the DFlash2 drafter from [incoai/Qwen4-35B-A3B-DFlash2](https://www.modelscope.cn/models/incoai/Qwen4-35B-A3B-DFlash2); both can be downloaded from either place.
 
 ## Quick Start
 
@@ -117,13 +130,13 @@ build.bat
 
 ```cmd
 REM Pure batch-1 decoding
-engine\quma-cli.exe -m path\to\qwen4-35b-a3b-gfx11.quma --ple path\to\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file -n 256
+engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file -n 256
 
 REM Adaptive tree speculative decoding with a DFlash2 drafter (Q4_0 GGUF, Q8_0 GGUF, or BF16 .safetensors)
-engine\quma-cli.exe -m path\to\qwen4-35b-a3b-gfx11.quma --ple path\to\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft path\to\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 300
+engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 300
 
 REM Check that speculative output is bit-identical to batch-1 decoding
-engine\quma-cli.exe -m path\to\qwen4-35b-a3b-gfx11.quma --ple path\to\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft path\to\model.safetensors --verify-spec -n 200
+engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft weights\Qwen4-35B-A3B-DFlash2\model.safetensors --verify-spec -n 200
 ```
 
 ## CLI Reference
@@ -164,7 +177,7 @@ engine\quma-cli.exe -m path\to\qwen4-35b-a3b-gfx11.quma --ple path\to\Qwen4-35B-
 | [快速部署](README.md#快速部署) | [Quick Deploy](#quick-deploy) | Hand one prompt to an agent and finish the local deployment in one go |
 | [性能基准](README.md#性能基准) | [Benchmarks](#benchmarks) | Test platform and end-to-end comparison data |
 | [环境要求](README.md#环境要求) | [Prerequisites](#prerequisites) | System, hardware, and ROCm toolchain |
-| [权重](README.md#权重) | [Weights](#weights) | Where to get the weights and their license (links to be added) |
+| [权重](README.md#权重) | [Weights](#weights) | Weight repository links, file list, and license |
 | [快速开始](README.md#快速开始) | [Quick Start](#quick-start) | Build and run examples |
 | [CLI 参数](README.md#cli-参数) | [CLI Reference](#cli-reference) | All command-line flags |
 | [已知限制](README.md#已知限制) | [Known Limitations](#known-limitations) | Known limitations |
