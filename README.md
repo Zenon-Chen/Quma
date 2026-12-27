@@ -209,3 +209,7 @@ Quma/
 ## 致谢
 
 感谢 [llama.cpp](https://github.com/ggml-org/llama.cpp) 与 [Unsloth](https://unsloth.ai) 两个项目。如果没有他们极其优秀的工作，就没有这个项目。
+
+特别特别感谢 BeatSeat 老师，为本项目提供了巨大的帮助。
+
+感谢 frankandleaf 与 emikeliu 提供灵感与不懈支持。

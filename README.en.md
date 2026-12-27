@@ -209,3 +209,7 @@ The code in this project is released under the MITNC-1.0 license; see [LICENSE](
 ## Acknowledgments
 
 Thanks to [llama.cpp](https://github.com/ggml-org/llama.cpp) and [Unsloth](https://unsloth.ai). Without their exceptionally outstanding work, this project would not exist.
+
+Our very special thanks go to BeatSeat, who provided tremendous help to this project.
+
+Thanks to frankandleaf and emikeliu for the inspiration and unstinting support.
