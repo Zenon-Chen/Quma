@@ -22,7 +22,7 @@
 - **一个架构、一个策略**：专门编写高效的推理内核，将硬件效率发挥到极致，避免带宽的浪费。
 - **从零编写的裸金属程序**：消除所有冗余的负载，简洁高效，完全不浪费用户的内存与存储空间。
 
-> 项目目前基于 Ryzen 7 7840U 的 780M 核显平台开发，支持所有 RDNA 3 与 RDNA 3.5 架构（代号 GFX1103、GFX1150、GFX1152、GFX1153）的 AMD APU。我们将很快提供对 Xe-LP 架构（11、12、13 代酷睿 H45 平台）与 GCN 5.1（4000 系与 5000 系锐龙 H45 平台）的支持，并将提供更多尺寸的封装权重，支持更多模型。欢迎向我们提出 issue 与 PR。我们还在开发拥有更丰富功能的桌面版，敬请期待。
+> 项目目前基于 Ryzen 7 7840U 的 780M 核显平台开发，支持所有 RDNA 3 与 RDNA 3.5 架构（代号 GFX1103、GFX1150、GFX1151、GFX1152）的 AMD APU。我们将很快提供对 Xe-LP 架构（11、12、13 代酷睿 H45 平台）与 GCN 5.1（4000 系与 5000 系锐龙 H45 平台）的支持，并将提供更多尺寸的封装权重，支持更多模型。欢迎向我们提出 issue 与 PR。我们还在开发拥有更丰富功能的桌面版，敬请期待。
 
 ## 快速部署
 
@@ -59,16 +59,16 @@
 2. 运行 build.bat，确认生成 engine\quma-cli.exe。脚本会自动探测已安装的 Windows SDK 版本；如果它报错找不到 ROCm 或 SDK，把完整的报错贴给我。
 
 四、校验
-在 <安装目录>\Quma 目录下运行下面的命令，把 <安装目录> 换成你选定的路径：
+在 <安装目录>\Quma 目录下运行下面的命令（确保 %ROCM_PATH%\bin 已加入 PATH），把 <安装目录> 换成你选定的路径：
 
-engine\quma-cli.exe -m <安装目录>\weights\qwen4-35b-a3b-gfx11.quma --ple <安装目录>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <安装目录>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
+engine\quma-cli.exe -m <安装目录>\weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple <安装目录>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <安装目录>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
 
 确认输出中出现 first_diff = -1，说明投机解码的结果与逐 token 解码逐位一致。
 
 五、运行
 运行下面的命令生成 256 个 token，并把生成的 token 解码成文字给我看：
 
-engine\quma-cli.exe -m <安装目录>\weights\qwen4-35b-a3b-gfx11.quma --ple <安装目录>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <安装目录>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 256
+engine\quma-cli.exe -m <安装目录>\weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple <安装目录>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <安装目录>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 256
 
 注意：
 - 这个程序只用显卡内存，同一时间不要运行别的占用显存的程序。

@@ -4,7 +4,7 @@
 // Targets: AMD RDNA 3 / RDNA 3.5 APUs (gfx1103 / gfx1150 / gfx1151 / gfx1152)
 #include <stdint.h>
 
-static constexpr uint64_t QUMA_MAGIC   = 0x003156344E455A51ULL; // "QUMAV1\0"
+static constexpr uint64_t QUMA_MAGIC   = 0x003156344E455A51ULL; // "QZEN4V1\0" (kept for binary compatibility with published .quma weights)
 static constexpr uint32_t QUMA_VERSION = 1;
 static constexpr uint64_t QUMA_ALIGN   = 256;
 

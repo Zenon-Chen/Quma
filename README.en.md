@@ -22,7 +22,7 @@ Most general-purpose inference engines are optimized for CPUs or discrete GPUs. 
 - **One architecture, one strategy**: inference kernels are written by hand for this hardware, squeezing the most out of it instead of wasting memory bandwidth.
 - **Bare-metal, written from scratch**: no redundant baggage. Lean and efficient, wasting none of the user's memory or storage.
 
-> The project is currently developed on the Ryzen 7 7840U with its Radeon 780M iGPU, and supports all AMD APUs on the RDNA 3 and RDNA 3.5 architectures (codenames GFX1103, GFX1150, GFX1152, and GFX1153). Support for Xe-LP (11th/12th/13th-gen Core H45 platforms) and GCN 5.1 (Ryzen 4000 and 5000 H45 platforms) is coming soon, along with packaged weights in more sizes and support for more models. Issues and PRs are welcome. A desktop release with richer features is also in development. Stay tuned.
+> The project is currently developed on the Ryzen 7 7840U with its Radeon 780M iGPU, and supports all AMD APUs on the RDNA 3 and RDNA 3.5 architectures (codenames GFX1103, GFX1150, GFX1151, and GFX1152). Support for Xe-LP (11th/12th/13th-gen Core H45 platforms) and GCN 5.1 (Ryzen 4000 and 5000 H45 platforms) is coming soon, along with packaged weights in more sizes and support for more models. Issues and PRs are welcome. A desktop release with richer features is also in development. Stay tuned.
 
 ## Quick Deploy
 
@@ -59,16 +59,16 @@ Install directory: pick it yourself (see step 2)
 2) Run build.bat and confirm that engine\quma-cli.exe exists. The script detects the installed Windows SDK version automatically. If it reports that ROCm or the SDK cannot be found, paste the full error output to me.
 
 4. Verify
-Run the following from <install directory>\Quma, replacing <install directory> with the path you chose:
+Run the following from <install directory>\Quma (make sure %ROCM_PATH%\bin is on PATH), replacing <install directory> with the path you chose:
 
-engine\quma-cli.exe -m <install directory>\weights\qwen4-35b-a3b-gfx11.quma --ple <install directory>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <install directory>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
+engine\quma-cli.exe -m <install directory>\weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple <install directory>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <install directory>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
 
 Confirm that the output contains first_diff = -1, which means speculative decoding matches token-by-token decoding bit for bit.
 
 5. Run
 Generate 256 tokens with the command below, then decode the generated token IDs into text and show it to me:
 
-engine\quma-cli.exe -m <install directory>\weights\qwen4-35b-a3b-gfx11.quma --ple <install directory>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <install directory>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 256
+engine\quma-cli.exe -m <install directory>\weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple <install directory>\weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft <install directory>\weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 256
 
 Notes:
 - The engine uses graphics memory only. Do not run anything else that uses the GPU at the same time.
