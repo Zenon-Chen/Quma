@@ -82,7 +82,6 @@ PLE 表原样转载自 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unslo
 | :--- | :--- | ---: | :--- |
 | `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-sens_w4.quma` | 10.36 GiB | 主模型 Medium 均衡版，`.quma`（运行峰值 `<= 10.0 GiB`） |
 | `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-4a_bm.quma` | 9.94 GiB | 主模型 Medium 极速版，`.quma`（运行峰值 `<= 9.5 GiB`） |
-| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-large-w4g64.quma` | 18.57 GiB | 主模型 Large 归档版，`.quma`（`16G UMA + GTT`，含 `blk.40` MTP） |
 | `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w4g32.qdf` | 402 MiB | DFlash2 草稿模型，`W4G32`（`181 MiB` VRAM，推荐） |
 | `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w8g32.qdf` | 524 MiB | DFlash2 草稿模型，`W8G32`（`304 MiB` VRAM） |
 | `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE（n-gram embedding）表（复用同仓文件，亦支持 `Q5_1`） |

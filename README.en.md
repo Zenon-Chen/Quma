@@ -82,7 +82,6 @@ The PLE table is reproduced from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingfac
 | :--- | :--- | ---: | :--- |
 | `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-sens_w4.quma` | 10.36 GiB | Target model Medium balanced, `.quma` (`<= 10.0 GiB` peak) |
 | `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-4a_bm.quma` | 9.94 GiB | Target model Medium fast, `.quma` (`<= 9.5 GiB` peak) |
-| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-large-w4g64.quma` | 18.57 GiB | Target model Large archive, `.quma` (`16G UMA + GTT`, w/ `blk.40` MTP) |
 | `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w4g32.qdf` | 402 MiB | DFlash2 drafter, `W4G32` (`181 MiB` VRAM, recommended) |
 | `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w8g32.qdf` | 524 MiB | DFlash2 drafter, `W8G32` (`304 MiB` VRAM) |
 | `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE (n-gram embedding) table (reused; `Q5_1` also supported) |
