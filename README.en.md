@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://github.com/Zenon-Chen/Quma/releases/latest"><img src="https://img.shields.io/github/v/release/Zenon-Chen/Quma?label=release&color=orange" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License"></a>
-  <a href="#hardware"><img src="https://img.shields.io/badge/Platform-Windows%2011-0078D4.svg?logo=windows&logoColor=white" alt="Platform"></a>
+  <a href="#hardware"><img src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Linux-0078D4.svg" alt="Platform"></a>
   <a href="#compatible-clients"><img src="https://img.shields.io/badge/OpenAI%20API-Compatible-10A37F.svg" alt="OpenAI API Compatible"></a>
   <a href="https://github.com/Zenon-Chen/Quma/stargazers"><img src="https://img.shields.io/github/stars/Zenon-Chen/Quma?style=flat&color=1f6feb" alt="GitHub Stars"></a>
 </p>
@@ -38,7 +38,7 @@
 | :--- | :--- | :---: |
 | **AMD RDNA 3 / 3.5 (`GFX11xx`)** | Ryzen 7040 / 8040 / AI 300 / AI Max (Phoenix Point, Hawk Point, Strix Point, Strix Halo) | ✅ Supported |
 | **Intel Xe-LP** | 11th / 12th / 13th-gen Core H45 platforms (e.g., i7-12700H) | 🚧 Coming soon |
-| **AMD GCN 5.1 (Vega)** | Ryzen 4000 / 5000 H45 platforms (e.g., R7-5800H) | 🚧 Coming soon |
+| **AMD GCN 5.1 (Vega, `GFX90C`)** | Ryzen 4000 / 5000 H45 platforms (e.g., R7-5800H, Linux `/dev/kfd`) | ✅ Supported |
 
 > Not sure which iGPU architecture your machine has? Download and run `quma.exe probe` for a 3-second hardware and driver check that automatically matches the optimal build for your platform. We are continuously expanding architecture and model coverage — issues and PRs are welcome.
 
@@ -70,7 +70,30 @@ The PLE table is reproduced from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingfac
 
 </details>
 
-<!-- Add upcoming architectures (Xe-LP, GCN 5.1, etc.) as sibling collapsible sections below -->
+<details>
+<summary><b>GFX90C</b> (GCN 5.1 / Vega iGPU platforms, e.g., R7-5800H, Linux <code>/dev/kfd</code>)</summary>
+
+<blockquote>
+
+<details>
+<summary><b>Qwen4-35B-A3B</b></summary>
+
+| Folder | File | Size | What it is |
+| :--- | :--- | ---: | :--- |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-sens_w4.quma` | 10.36 GiB | Target model Medium balanced, `.quma` (`<= 10.0 GiB` peak) |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-4a_bm.quma` | 9.94 GiB | Target model Medium fast, `.quma` (`<= 9.5 GiB` peak) |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-large-w4g64.quma` | 18.57 GiB | Target model Large archive, `.quma` (`16G UMA + GTT`, w/ `blk.40` MTP) |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w4g32.qdf` | 402 MiB | DFlash2 drafter, `W4G32` (`181 MiB` VRAM, recommended) |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w8g32.qdf` | 524 MiB | DFlash2 drafter, `W8G32` (`304 MiB` VRAM) |
+| `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE (n-gram embedding) table (reused; `Q5_1` also supported) |
+
+</details>
+
+</blockquote>
+
+</details>
+
+<!-- Add upcoming architectures (Xe-LP, etc.) as sibling collapsible sections below -->
 
 Weight repository (either one, same content):
 
@@ -173,6 +196,13 @@ REM Outputs: shell\target\release\quma.exe and shell\target\release\quma-server.
 
 `build.bat` locates ROCm in this order: `ROCM_PATH`, `ROCM_ROOT`, then the script default, and auto-detects the installed Windows SDK version.
 
+```bash
+# Linux AMD GFX90C (GCN 5.1 / Vega 8) zero-dependency /dev/kfd engine (no ROCm / Vulkan runtime required)
+cmake -S engine/gfx90c -B engine/gfx90c/build -DCMAKE_BUILD_TYPE=Release
+cmake --build engine/gfx90c/build -j
+# Output: engine/gfx90c/build/quma-cli (embeds 107 zero-spill gfx90c HSACO kernels)
+```
+
 </details>
 
 <details>
@@ -203,8 +233,9 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 ### Platform-Specific Notes
 
 - **AMD `GFX11xx` (RDNA 3 / 3.5 — `gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`)**: BIOS UMA frame buffer of 8 GiB or more; modern AMD Adrenalin drivers already include WHQL HIP 7 in `System32` (0 MiB extra runtime download), and older drivers work out of the box with the ~48 MiB Fallback HIP Runtime ZIP attached to GitHub Releases.
+- **AMD `GFX90C` (GCN 5.1 / Vega 8, Linux `/dev/kfd`)**: Linux 6.12+ with read/write access to `/dev/kfd` and `/dev/dri/renderD*`, 32 GiB RAM and 16 GiB BIOS UMA recommended; zero ROCm / HIP / Vulkan runtime dependency.
 
-<!-- Add platform-specific notes for upcoming Intel Xe-LP / AMD GCN 5.1 backends here -->
+<!-- Add platform-specific notes for upcoming Intel Xe-LP backends here -->
 
 <details>
 <summary><b>Build From Source (Developers)</b></summary>
@@ -213,6 +244,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 - Windows 10/11 SDK + MSVC Build Tools
 - Rust stable toolchain (`cargo` / `rustc`, required only when building `shell/`)
 - **AMD `GFX11xx` engine backend**: ROCm for Windows with HIP and `clang++` (tested with ROCm 10.2.0 and AMD clang 24.0.0)
+- **AMD `GFX90C` engine backend (Linux)**: GCC 14+ / Clang (C++20) and CMake 3.20+ (107-kernel HSACO is pre-embedded; ROCm Clang is only needed to rebuild `.hip` kernels)
 
 </details>
 
@@ -228,7 +260,17 @@ Test platform: Ryzen 7 PRO 7840U / Radeon 780M 12 CU / 16 GB LPDDR5X / 8G UMA / 
 | **MergeSort + BinarySearch (300t)** | 31.89 tok/s | 46.76 tok/s (`acc=4.11`) | 33.63 tok/s | **94.30 tok/s** E2E / **102.54 tok/s** decode | 89.99–94.17 tok/s (`acc=6.36`) | 86.30 tok/s (`acc=5.88`) | **`+92% ~ +119%` (`2.0×–2.2×`)** |
 | **Chinese RDNA3 Tech Q&A (180t)** | 31.84 tok/s | 18.83 tok/s (`acc=1.65`) | 33.85 tok/s | **40.61 tok/s** (`acc=2.19`) | 39.38 tok/s | 40.01 tok/s (`acc=2.30`) | **`+109% ~ +116%` (`2.16×`)** |
 
-<!-- Add upcoming Intel Xe-LP / AMD GCN 5.1 benchmark subsections below -->
+### GFX90C · Radeon Vega 8 (Qwen4-35B-A3B, Linux `/dev/kfd`)
+
+Test platform: Ryzen 7 5800H / Radeon Vega 8 (`gfx90c`, 8 CU) / 32 GB DDR4-3200 / 16G UMA / Debian 13 Linux 6.12, bare-metal `/dev/kfd` with zero ROCm/Vulkan dependencies. All measurements are full end-to-end greedy generation on identical prompts (`-n 128`, total footprint `<= 10.0 GiB`, bit-exact under `--verify-spec`), never run concurrently.
+
+| Task | `llama.cpp` Vulkan B=1 (`APEX-I-Mini`) | `llama.cpp` Vulkan + `MTP1` | `Quma` Pure B=1 | **`Quma` `4a_bm` + `W4` Tree** | **`Quma` `4a_exact` + `W4` Tree** | **`Quma` `sens_w4` + `W4` Tree** | Speedup vs `llama.cpp` Vulkan B=1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **English Code (128t)** | 14.60 tok/s | 16.9 tok/s | 22.5–22.8 tok/s | **56.62 tok/s** (`K=6`, `acc=5.52`) | **52.76 tok/s** (`K=6`, `acc=5.29`) | 46.24 tok/s (`K=6`, `acc=4.70`) | **`3.17×–3.88×`** |
+| **Algorithm (128t)** | 14.60 tok/s | 16.2 tok/s | 22.5–22.8 tok/s | 33.48 tok/s (`K=4`, `acc=2.82`) | 30.08 tok/s (`K=4`, `acc=2.57`) | **39.14 tok/s** (`K=4`, `acc=3.41`) | **`2.06×–2.68×`** |
+| **Chinese Q&A (128t)** | 14.60 tok/s | 16.3 tok/s | 22.5–22.8 tok/s | **25.91 tok/s** (`Chain K=2`, `acc=1.76`) | 25.28 tok/s (`K=4`, `acc=2.12`) | 24.55 tok/s (`K=4`, `acc=2.10`) | **`1.68×–1.77×`** |
+
+<!-- Add upcoming Intel Xe-LP benchmark subsections below -->
 
 ## CLI Reference
 
@@ -276,6 +318,7 @@ Test platform: Ryzen 7 PRO 7840U / Radeon 780M 12 CU / 16 GB LPDDR5X / 8G UMA / 
 ## Known Limitations
 
 - **`GFX11xx` (RDNA 3 / 3.5)**: The APU must expose at least 8 GiB of BIOS UMA frame buffer (~7.91 GiB in DXGI), with `>= 16 GB` physical RAM recommended; under 8 GiB UMA, inference runs strictly single-flight — avoid running other heavy GPU workloads concurrently.
+- **`GFX90C` (GCN 5.1 / Vega 8)**: `0.2.1` provides the Linux `/dev/kfd` source-built CLI engine and converters (`engine/gfx90c/`); the Windows launcher, OpenAI service shell, and pre-built bundles remain `GFX11xx`-only.
 - **Speculative decoding**: DFlash2 tree speculative decoding applies to greedy decoding (`temperature = 0`); `temperature > 0` falls back to pure batch-1 sampling.
 
 ## Directory Layout
@@ -298,7 +341,8 @@ Quma/
 │   ├── quma_format.h                     .quma weight format definition
 │   ├── quma_kernels.cuh                  HIP kernels for the target model and speculative verify path
 │   ├── quma_dflash2.cuh                  CLI DFlash2 drafter and adaptive tree scheduler
-│   └── quma_engine.cu                    CLI entry point, PLE reader, and hipGraph orchestration
+│   ├── quma_engine.cu                    CLI entry point, PLE reader, and hipGraph orchestration
+│   └── gfx90c/                           AMD GCN 5.1 (Vega 8) zero-dep Linux /dev/kfd engine, 107-kernel HSACO, converters & tests
 ├── shell/                                Zero-dependency Rust Launcher & Service Shell (+crt-static)
 │   ├── Cargo.toml                        Cargo workspace manifest
 │   ├── .cargo/config.toml                Windows MSVC static CRT config

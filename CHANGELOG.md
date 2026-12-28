@@ -2,6 +2,28 @@
 
 本文件记录 Quma 的版本发布与变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.2.1] - 2026-12-29
+
+新增 AMD GCN 5.1 / Vega 8（`gfx90c`）零依赖 Linux `/dev/kfd` 裸金属推理引擎（`engine/gfx90c/`）。
+
+### 中文
+
+- **AMD `gfx90c`（GCN 5.1 / Vega 8）零依赖 Linux `/dev/kfd` 裸金属后端（`engine/gfx90c/`）**：
+  - 通过原生 Linux `/dev/kfd` + `/dev/dri/renderD*` ioctl、用户态 AQL 环形队列与 AMDHSA Code Object v5 实现端到端 GPU 推理，运行时**零 ROCm / HIP / Vulkan 依赖**；内嵌统一编译的 107 个 Wave64 `gfx90c` 内核（`include/quma_kernels_hsaco.h`，零寄存器溢出、零 scratch、零原子操作）。
+  - 针对 Vega 8 `v_pk_fma_f16` / `v_perm_b32` 与 16 GiB UMA 带宽定制 Wave64 SoA 量化内核：`W4A16_G32_SOA` 稠密层、0-LDS `4A-Exact` / `4A-Bitmask` 与 `Base-5` 异构 MoE（`M1`–`M4` 均控制在 `<= 10.0 GiB`）、4-Wave 协同 KV-Tiled GQA 与 `AMDGPU_WAIT_CS` 绝对 `CLOCK_MONOTONIC` 超时处理。
+  - 新增零依赖宿主机组件：流式双堆（UMA + GTT）加载器、惰性 `pread` 词嵌入与持久化休眠冷 PLE 线程池（支持 `IQ4_NL` / `Q5_1` engram 与跨 2048 滑动窗口）、内置 Qwen4 BPE 分词器，以及 `W4G32` / `W8G32` / `f16_attn_w8_mlp` / 原生 `F16` 四档 DFlash2 树投机解码（`--verify-spec` 全量逐位一致）。
+  - 随附离线流式权重转换器（`converter/quma_convert.py`、`converter/quma_dflash_convert.py`）、内核重编脚本与单元测试（`test_host_core`、`test_engine_mock`）；既有 RDNA 3 / 3.5（`GFX11xx`）Windows 引擎、启动器、服务壳层与推理包清单保持零改动兼容。
+  - 实测（Ryzen 7 5800H / Vega 8 8 CU / 32 GB DDR4-3200 / Debian 13 Linux 6.12，Qwen4-35B-A3B `<= 10.0 GiB`）：纯 B=1 解码 `22.5–22.8 tok/s`，配合 DFlash2 树投机解码英文代码最高 **`56.62 tok/s`**（`3.88×` `llama.cpp` Vulkan B=1）、算法题最高 **`39.14 tok/s`**（`2.68×`）、中文技术问答 **`25.91 tok/s`**（`1.77×`）。
+
+### English
+
+- **Zero-Dependency Linux `/dev/kfd` Bare-Metal Engine for AMD `gfx90c` / GCN 5.1 Vega 8 (`engine/gfx90c/`)**:
+  - Direct Linux `/dev/kfd` + `/dev/dri/renderD*` ioctl, user-mode AQL ring queue, and AMDHSA Code Object v5 loader with **zero ROCm / HIP / Vulkan runtime dependencies**; embeds a unified 107-kernel Wave64 `gfx90c` HSACO (`include/quma_kernels_hsaco.h`, zero register spills, zero scratch, zero atomics).
+  - Purpose-built Wave64 SoA kernels targeting `v_pk_fma_f16` / `v_perm_b32`: `W4A16_G32_SOA` dense matvec, zero-LDS `4A-Exact` / `4A-Bitmask` and `Base-5` heterogeneous MoE (`<= 10.0 GiB` total footprint), 4-wave cooperative KV-tiled GQA, and absolute `CLOCK_MONOTONIC` `AMDGPU_WAIT_CS` timeout handling.
+  - Added zero-dependency host runtime: streaming dual-heap (UMA + GTT) loader, lazy `pread` token embeddings, persistent sleeping cold-PLE worker pool (`IQ4_NL` / `Q5_1` engram, verified past `pos=2048` SWA), built-in Qwen4 BPE tokenizer, and 4-tier (`W4G32` / `W8G32` / `f16_attn_w8_mlp` / native `F16`) DFlash2 tree speculative decoding (bit-exact under `--verify-spec`).
+  - Includes streaming weight converters (`converter/quma_convert.py`, `converter/quma_dflash_convert.py`), HSACO rebuild scripts, and unit tests (`test_host_core`, `test_engine_mock`); all existing Windows RDNA 3 / 3.5 (`GFX11xx`) engine, shell, and bundle files remain untouched.
+  - Benchmarks (Ryzen 7 5800H / Vega 8 8 CU / 32 GB DDR4-3200 / Debian 13 Linux 6.12, Qwen4-35B-A3B `<= 10.0 GiB`): pure B=1 `22.5–22.8 tok/s`; with DFlash2 tree decoding, up to **`56.62 tok/s`** on English code (`3.88×` `llama.cpp` Vulkan B=1), **`39.14 tok/s`** on algorithm tasks (`2.68×`), and **`25.91 tok/s`** on Chinese Q&A (`1.77×`).
+
 ## [0.2.0] - 2026-12-28
 
 三层开箱即用分发架构（启动器 + OpenAI 服务壳层 + 纯引擎 C ABI DLL），零 ROCm SDK 部署。

@@ -1,5 +1,6 @@
 # Build output
 engine/quma-cli.exe
+engine/gfx90c/build/
 shell/target/
 *.exe
 *.dll
@@ -8,6 +9,10 @@ shell/target/
 *.o
 *.pdb
 *.exp
+*.hsaco
+*.bc
+__pycache__/
+*.pyc
 
 # Editors and OS
 .vs/

@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://github.com/Zenon-Chen/Quma/releases/latest"><img src="https://img.shields.io/github/v/release/Zenon-Chen/Quma?label=release&color=orange" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License"></a>
-  <a href="#硬件支持"><img src="https://img.shields.io/badge/Platform-Windows%2011-0078D4.svg?logo=windows&logoColor=white" alt="Platform"></a>
+  <a href="#硬件支持"><img src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Linux-0078D4.svg" alt="Platform"></a>
   <a href="#兼容客户端"><img src="https://img.shields.io/badge/OpenAI%20API-Compatible-10A37F.svg" alt="OpenAI API Compatible"></a>
   <a href="https://github.com/Zenon-Chen/Quma/stargazers"><img src="https://img.shields.io/github/stars/Zenon-Chen/Quma?style=flat&color=1f6feb" alt="GitHub Stars"></a>
 </p>
@@ -38,7 +38,7 @@
 | :--- | :--- | :---: |
 | **AMD RDNA 3 / 3.5（`GFX11xx`）** | Ryzen 7040 / 8040 / AI 300 / AI Max（Phoenix Point、Hawk Point、Strix Point、Strix Halo） | ✅ 已支持 |
 | **Intel Xe-LP** | 11 / 12 / 13 代酷睿 H45 平台（如 i7-12700H 等） | 🚧 即将支持 |
-| **AMD GCN 5.1（Vega）** | 锐龙 4000 / 5000 H45 平台（如 R7-5800H 等） | 🚧 即将支持 |
+| **AMD GCN 5.1（Vega，`GFX90C`）** | 锐龙 4000 / 5000 H45 平台（如 R7-5800H 等，Linux `/dev/kfd`） | ✅ 已支持 |
 
 > 分不清自己电脑是什么核显架构？直接下载运行 `quma.exe probe`，3 秒帮你体检硬件与驱动环境，并自动匹配对应平台的最优版本。我们将持续适配更多核显架构、模型与尺寸的封装权重，欢迎提交 Issue 与 PR。
 
@@ -70,7 +70,30 @@ PLE 表原样转载自 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unslo
 
 </details>
 
-<!-- 后续新增 Xe-LP / GCN 5.1 等架构平台时，直接在此并列追加折叠块 -->
+<details>
+<summary><b>GFX90C</b>（GCN 5.1 / Vega 架构核显平台，如 R7-5800H，Linux <code>/dev/kfd</code>）</summary>
+
+<blockquote>
+
+<details>
+<summary><b>Qwen4-35B-A3B</b></summary>
+
+| 目录 | 文件 | 大小 | 说明 |
+| :--- | :--- | ---: | :--- |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-sens_w4.quma` | 10.36 GiB | 主模型 Medium 均衡版，`.quma`（运行峰值 `<= 10.0 GiB`） |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-4a_bm.quma` | 9.94 GiB | 主模型 Medium 极速版，`.quma`（运行峰值 `<= 9.5 GiB`） |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-large-w4g64.quma` | 18.57 GiB | 主模型 Large 归档版，`.quma`（`16G UMA + GTT`，含 `blk.40` MTP） |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w4g32.qdf` | 402 MiB | DFlash2 草稿模型，`W4G32`（`181 MiB` VRAM，推荐） |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w8g32.qdf` | 524 MiB | DFlash2 草稿模型，`W8G32`（`304 MiB` VRAM） |
+| `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE（n-gram embedding）表（复用同仓文件，亦支持 `Q5_1`） |
+
+</details>
+
+</blockquote>
+
+</details>
+
+<!-- 后续新增 Xe-LP 等架构平台时，直接在此并列追加折叠块 -->
 
 权重仓库（任选其一，内容相同）：
 
@@ -174,6 +197,13 @@ REM 产物：shell\target\release\quma.exe 与 shell\target\release\quma-server.
 
 `build.bat` 按以下顺序确定 ROCm 位置：环境变量 `ROCM_PATH`、环境变量 `ROCM_ROOT`、脚本内的默认值，并自动探测 Windows SDK 版本。
 
+```bash
+# Linux AMD GFX90C（GCN 5.1 / Vega 8）零依赖 /dev/kfd 引擎（无需安装 ROCm / Vulkan 运行时）
+cmake -S engine/gfx90c -B engine/gfx90c/build -DCMAKE_BUILD_TYPE=Release
+cmake --build engine/gfx90c/build -j
+# 产物：engine/gfx90c/build/quma-cli（内嵌 107 个零溢出 gfx90c HSACO 内核）
+```
+
 </details>
 
 <details>
@@ -204,8 +234,9 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 ### 平台专属说明
 
 - **AMD `GFX11xx`（RDNA 3 / 3.5，`gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`）**：BIOS UMA 帧缓冲不少于 8 GiB；现代 AMD Adrenalin 驱动已内置 WHQL HIP 7 运行时（0 MiB 额外下载），旧版驱动可直接使用 GitHub Release 附带的 Fallback HIP Runtime ZIP（~48 MiB）。
+- **AMD `GFX90C`（GCN 5.1 / Vega 8，Linux `/dev/kfd`）**：Linux 6.12+（当前用户需具备 `/dev/kfd` 与 `/dev/dri/renderD*` 读写权限），推荐 32 GiB 物理内存与 16 GiB BIOS UMA；运行时零 ROCm / HIP / Vulkan 依赖。
 
-<!-- 后续新增 Intel Xe-LP / AMD GCN 5.1 等平台说明在此追加 -->
+<!-- 后续新增 Intel Xe-LP 等平台说明在此追加 -->
 
 <details>
 <summary><b>从源码构建（开发者）</b></summary>
@@ -214,6 +245,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 - Windows 10/11 SDK + MSVC Build Tools
 - Rust stable 工具链（`cargo` / `rustc`，仅编译 `shell/` 时需要）
 - **AMD `GFX11xx` 引擎后端**：带 HIP 与 `clang++` 的 Windows 版 ROCm（实测 ROCm 10.2.0 / AMD clang 24.0.0）
+- **AMD `GFX90C` 引擎后端（Linux）**：GCC 14+ / Clang（C++20）与 CMake 3.20+（已内嵌 107 核 HSACO；仅重编 `.hip` 内核时需要 ROCm Clang）
 
 </details>
 
@@ -229,7 +261,17 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 | **MergeSort + BinarySearch (300t)** | 31.89 tok/s | 46.76 tok/s (`acc=4.11`) | 33.63 tok/s | **94.30 tok/s** 端到端 / **102.54 tok/s** 解码 | 89.99–94.17 tok/s (`acc=6.36`) | 86.30 tok/s (`acc=5.88`) | **`+92% ~ +119%` (`2.0×–2.2×`)** |
 | **中文 RDNA3 技术问答 (180t)** | 31.84 tok/s | 18.83 tok/s (`acc=1.65`) | 33.85 tok/s | **40.61 tok/s** (`acc=2.19`) | 39.38 tok/s | 40.01 tok/s (`acc=2.30`) | **`+109% ~ +116%` (`2.16×`)** |
 
-<!-- 后续新增 Intel Xe-LP / AMD GCN 5.1 基准测试小节直接在此并列追加 -->
+### GFX90C · Radeon Vega 8（Qwen4-35B-A3B，Linux `/dev/kfd`）
+
+测试平台：Ryzen 7 5800H / Radeon Vega 8（`gfx90c`，8 CU）/ 32 GB DDR4-3200 / 16G UMA / Debian 13 Linux 6.12，零 ROCm/Vulkan 依赖裸金属 `/dev/kfd`。以下全部为同提示词端到端贪心实测（`-n 128`，显存/内存全程 `<= 10.0 GiB`，`--verify-spec` 逐位一致），从不并发运行。
+
+| 任务 | `llama.cpp` Vulkan B=1 (`APEX-I-Mini`) | `llama.cpp` Vulkan + `MTP1` | `Quma` 纯 B=1 | **`Quma` `4a_bm` + `W4` 树** | **`Quma` `4a_exact` + `W4` 树** | **`Quma` `sens_w4` + `W4` 树** | 相对 `llama.cpp` Vulkan B=1 的加速 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **英文代码生成 (128t)** | 14.60 tok/s | 16.9 tok/s | 22.5–22.8 tok/s | **56.62 tok/s** (`K=6`, `acc=5.52`) | **52.76 tok/s** (`K=6`, `acc=5.29`) | 46.24 tok/s (`K=6`, `acc=4.70`) | **`3.17×–3.88×`** |
+| **算法题生成 (128t)** | 14.60 tok/s | 16.2 tok/s | 22.5–22.8 tok/s | 33.48 tok/s (`K=4`, `acc=2.82`) | 30.08 tok/s (`K=4`, `acc=2.57`) | **39.14 tok/s** (`K=4`, `acc=3.41`) | **`2.06×–2.68×`** |
+| **中文技术问答 (128t)** | 14.60 tok/s | 16.3 tok/s | 22.5–22.8 tok/s | **25.91 tok/s** (`Chain K=2`, `acc=1.76`) | 25.28 tok/s (`K=4`, `acc=2.12`) | 24.55 tok/s (`K=4`, `acc=2.10`) | **`1.68×–1.77×`** |
+
+<!-- 后续新增 Intel Xe-LP 基准测试小节直接在此并列追加 -->
 
 ## CLI 参数
 
@@ -277,6 +319,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 ## 已知限制
 
 - **`GFX11xx`（RDNA 3 / 3.5）**：APU 必须提供至少 8 GiB 的 BIOS UMA 帧缓冲（DXGI 实测约 7.91 GiB），物理内存建议 16 GB 及以上；8 GiB UMA 下默认单并发队列执行，同一时间请勿运行其他重显存占用程序。
+- **`GFX90C`（GCN 5.1 / Vega 8）**：`0.2.1` 仅提供 Linux `/dev/kfd` 源码 CLI 引擎与转换器（`engine/gfx90c/`）；Windows 启动器、OpenAI 服务壳层与预编译推理包目前仍仅面向 `GFX11xx`。
 - **投机解码**：DFlash2 树投机解码仅在贪心解码（`temperature = 0`）时启用；传入 `temperature > 0` 会自动回退到纯 Batch=1 采样。
 
 ## 目录结构
@@ -299,7 +342,8 @@ Quma/
 │   ├── quma_format.h                     .quma 权重格式定义
 │   ├── quma_kernels.cuh                  目标模型与投机验证的 HIP kernel
 │   ├── quma_dflash2.cuh                  CLI 版 DFlash2 草稿模型与自适应树调度
-│   └── quma_engine.cu                    CLI 入口、PLE 读取器与 hipGraph 编排
+│   ├── quma_engine.cu                    CLI 入口、PLE 读取器与 hipGraph 编排
+│   └── gfx90c/                           AMD GCN 5.1 (Vega 8) 零依赖 Linux /dev/kfd 引擎、107 核 HSACO、转换器与单测
 ├── shell/                                Rust 零依赖启动器与服务壳层（+crt-static）
 │   ├── Cargo.toml                        Cargo 工作区定义
 │   ├── .cargo/config.toml                Windows MSVC 静态 CRT 配置

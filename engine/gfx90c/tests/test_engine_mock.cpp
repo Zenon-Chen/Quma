@@ -1,0 +1,1223 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Quma-5800H — Complete Backend-Agnostic Engine Verification Suite (MockBackend)
+// Verifies:
+//   1. Full 878-tensor Qwen4-35B-A3B + blk.40 MTP synthetic .quma load (require_all_trunk=true)
+//   2. State + scratch VRAM budgets (< 0.5 GiB @ 4K and 16K ctx)
+//   3. Static graph construction for ALL NT = 1..8 (incl. NT = 3), both seq & tree modes:
+//      exact dispatch counts, zero null VAs, Wave64 bx%64==0, 512B LDS quantum, kernargs <= 128B
+//   4. MoE quantization mode routing (ALL_W4G64 zero-FWHT vs MIXED_4ABM_BASE5 FWHT-256)
+//   5. Direct immediate-dispatch prefill (ZERO graph captures/leaks) + MTP KV-only prompt mirror
+//   6. Fast-MTP speculative accept / partial-accept / full-reject / adaptive EMA bypass + verify_speculative_parity
+//   7. Non-contiguous tree branch commit (2-launch 30L GDN commit + 10L QSA KV compaction)
+//   8. 2x greedy determinism + BATCH vs SEQ prefill parity + X-Ray profile + 0 leaks on shutdown
+#include "quma_engine.hpp"
+#include "quma_mock_backend.hpp"
+#include "quma_tokenizer.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace quma;
+
+static int g_failures = 0;
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg); \
+        ++g_failures; \
+    } \
+} while (0)
+
+// ============================================================================
+// Synthetic Full-878-Tensor .quma Generator (40 Trunk Layers + L1 PLE + blk.40 MTP)
+// Uses vocab_size=256 (multiple of 64) so entire synthetic file is < 2 MiB while
+// exercising 100% of require_all_trunk=true, dual-heap UMA+GTT split, and mmap tok_embd!
+// ============================================================================
+static bool write_full_synth_quma(const char * path, uint32_t moe_mode, bool with_mtp,
+                                  int per_layer_variant = 0) {
+    constexpr uint32_t VOCAB = 256; // exact multiple of 64!
+    std::vector<QumaTensorDesc> descs;
+    uint64_t uma_off = 0;
+    uint64_t gtt_off = 0;
+
+    auto add_tensor = [&](const std::string & name, uint32_t dtype, uint32_t flags,
+                          uint64_t nbytes, uint64_t sc_off = 0, uint32_t stride = 0,
+                          uint32_t layer = 0xFFFFFFFFu) {
+        QumaTensorDesc d{};
+        std::strncpy(d.name, name.c_str(), sizeof(d.name) - 1);
+        d.dtype        = dtype;
+        d.flags        = flags;
+        d.ndim         = 2;
+        d.nbytes       = nbytes;
+        d.scales_off   = sc_off;
+        d.layer_idx    = layer;
+        d.stride_bytes = stride;
+        if (flags & QUMA_FLAG_ON_CPU) {
+            d.offset = 0;
+        } else if (flags & QUMA_FLAG_GTT_OK) {
+            d.offset = gtt_off; // shifted by uma_arena_bytes below
+            gtt_off  = (gtt_off + nbytes + QUMA_ALIGN - 1ULL) & ~(QUMA_ALIGN - 1ULL);
+        } else {
+            d.offset = uma_off;
+            uma_off  = (uma_off + nbytes + QUMA_ALIGN - 1ULL) & ~(QUMA_ALIGN - 1ULL);
+        }
+        descs.push_back(d);
+    };
+
+    const uint32_t gu_dt = (moe_mode == QUMA_MOE_ALL_W4G64) ? QUMA_W4A16_G64_SOA
+                         : (moe_mode == QUMA_MOE_ALL_BASE5) ? QUMA_BASE5_F16_G256_SOA
+                         : (moe_mode == QUMA_MOE_ALL_4A_EXACT) ? QUMA_4A_EXACT_F16_SOA
+                                                               : QUMA_4A_BITMASK_F16_SOA;
+    const uint32_t dn_dt = (moe_mode == QUMA_MOE_ALL_W4G64) ? QUMA_W4A16_G64_SOA
+                         : (moe_mode == QUMA_MOE_ALL_4ABM)  ? QUMA_4A_BITMASK_F16_SOA
+                         : (moe_mode == QUMA_MOE_ALL_4A_EXACT) ? QUMA_4A_EXACT_F16_SOA
+                                                               : QUMA_BASE5_F16_G256_SOA;
+
+    // Global head + lm_head (in UMA; lm_head has real W4A16_G32_SOA dimensions for byte-exact slice tests!)
+    constexpr uint64_t LM_QS_BYTES = (VOCAB / 64ULL) * 64ULL * 64ULL * 16ULL; // 262144 B
+    constexpr uint64_t LM_SC_BYTES = (VOCAB / 64ULL) * 64ULL * 64ULL * 2ULL;  //  32768 B
+    add_tensor("head.hc_norm", QUMA_F32,          QUMA_FLAG_NONE, 256);
+    add_tensor("head.hc_down", QUMA_W4A16_G32_SOA, QUMA_FLAG_NONE, 512, 256);
+    add_tensor("head.hc_up",   QUMA_W4A16_G32_SOA, QUMA_FLAG_NONE, 512, 256);
+    const uint64_t lm_uma_off = uma_off;
+    add_tensor("lm_head",      QUMA_W4A16_G32_SOA, QUMA_FLAG_NONE, LM_QS_BYTES + LM_SC_BYTES, LM_QS_BYTES);
+
+    auto add_layer = [&](int L, bool is_full, bool has_ple, bool is_mtp) {
+        const std::string p = "L" + std::to_string(L) + ".";
+        const uint32_t base_fl = is_mtp ? QUMA_FLAG_MTP_LAYER : QUMA_FLAG_NONE;
+        const uint32_t moe_fl  = (L >= 36 && !is_mtp) ? (base_fl | QUMA_FLAG_GTT_OK) : base_fl;
+
+        add_tensor(p + "hc_attn_norm",   QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+        add_tensor(p + "hc_attn_down",   QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+        add_tensor(p + "hc_attn_up",     QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+        add_tensor(p + "hc_attn_inject", QUMA_F16,           base_fl, 256, 0, 0, (uint32_t) L);
+        add_tensor(p + "hc_ffn_norm",    QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+        add_tensor(p + "hc_ffn_down",    QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+        add_tensor(p + "hc_ffn_up",      QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+        add_tensor(p + "hc_ffn_inject",  QUMA_F16,           base_fl, 256, 0, 0, (uint32_t) L);
+
+        if (!is_full) {
+            add_tensor(p + "gdn_qkvz",    QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+            add_tensor(p + "gdn_ba",      QUMA_F16,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "gdn_conv1d",  QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "gdn_a",       QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "gdn_dt_bias", QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "gdn_norm",    QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "gdn_out",     QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+        } else {
+            add_tensor(p + "attn_qkv",    QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+            add_tensor(p + "attn_q_norm", QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "attn_k_norm", QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "attn_o",      QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+            add_tensor(p + "idx_qk",      QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+            add_tensor(p + "idx_q_norm",  QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "idx_k_norm",  QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+        }
+        if (has_ple) {
+            add_tensor(p + "ple_key",        QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+            add_tensor(p + "ple_value",      QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+            add_tensor(p + "ple_norm_key",   QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "ple_norm_query", QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "ple_norm_conv",  QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+            add_tensor(p + "ple_conv1d",     QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+        }
+        add_tensor(p + "router",     QUMA_F16,           base_fl, 256, 0, 0, (uint32_t) L);
+        add_tensor(p + "shexp_gu",   QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+        add_tensor(p + "shexp_dn",   QUMA_W4A16_G32_SOA, base_fl, 512, 256, 0, (uint32_t) L);
+        add_tensor(p + "shexp_gate", QUMA_F32,           base_fl, 256, 0, 0, (uint32_t) L);
+        uint32_t l_gu = gu_dt;
+        uint32_t l_dn = dn_dt;
+        if (moe_mode == QUMA_MOE_PER_LAYER_MIX && !is_mtp) {
+            if (per_layer_variant == 0) {
+                // M3 hybrid_b5: 4A-Exact GU + Base-5 DN on 28 sensitive layers
+                static const bool b5_dn[40] = {
+                    1,1,1,1,1,1,1,1,1,1, 0,1,0,0,0,1,0,0,0,1,
+                    1,0,0,1,1,0,0,1,1,0, 1,1,1,1,1,1,1,1,1,1
+                };
+                l_gu = QUMA_4A_EXACT_F16_SOA;
+                l_dn = b5_dn[L] ? QUMA_BASE5_F16_G256_SOA : QUMA_4A_EXACT_F16_SOA;
+            } else {
+                // M4 sens_w4: W4G64 on L0 GU+DN, L1 DN, L39 DN + Base-5 DN on L2,3,36,37,38
+                l_gu = (L == 0) ? QUMA_W4A16_G64_SOA : QUMA_4A_EXACT_F16_SOA;
+                l_dn = (L == 0 || L == 1 || L == 39) ? QUMA_W4A16_G64_SOA
+                     : (L == 2 || L == 3 || L == 36 || L == 37 || L == 38) ? QUMA_BASE5_F16_G256_SOA
+                                                                           : QUMA_4A_EXACT_F16_SOA;
+            }
+        }
+        add_tensor(p + "moe_gu",     l_gu,               moe_fl,  1024, 512, 1024, (uint32_t) L);
+        add_tensor(p + "moe_dn",     l_dn,               moe_fl,  1024, 512, 1024, (uint32_t) L);
+    };
+
+    for (int L = 0; L < 40; ++L) add_layer(L, ((L + 1) % 4 == 0), (L == 1), false);
+    if (with_mtp) {
+        add_tensor("L40.nextn_enorm",   QUMA_F32,           QUMA_FLAG_MTP_LAYER, 256, 0, 0, 40);
+        add_tensor("L40.nextn_hnorm",   QUMA_F32,           QUMA_FLAG_MTP_LAYER, 256, 0, 0, 40);
+        add_tensor("L40.nextn_eh_proj", QUMA_W4A16_G32_SOA, QUMA_FLAG_MTP_LAYER, 512, 256, 0, 40);
+        add_tensor("L40.nextn_hc_norm", QUMA_F32,           QUMA_FLAG_MTP_LAYER, 256, 0, 0, 40);
+        add_tensor("L40.nextn_hc_down", QUMA_W4A16_G32_SOA, QUMA_FLAG_MTP_LAYER, 512, 256, 0, 40);
+        add_tensor("L40.nextn_hc_up",   QUMA_W4A16_G32_SOA, QUMA_FLAG_MTP_LAYER, 512, 256, 0, 40);
+        add_layer(40, true, false, true);
+    }
+
+    const uint64_t cpu_bytes = (uint64_t) VOCAB * 2048ULL * sizeof(uint16_t);
+    add_tensor("tok_embd", QUMA_F16, QUMA_FLAG_ON_CPU, cpu_bytes);
+
+    // Shift all GTT descriptors to start at uma_off (non-straddling!)
+    for (auto & d : descs) {
+        if (d.flags & QUMA_FLAG_GTT_OK) d.offset += uma_off;
+    }
+
+    QumaHeader hdr{};
+    hdr.magic            = QUMA_MAGIC;
+    hdr.version          = QUMA_VERSION;
+    hdr.n_tensors        = (uint32_t) descs.size();
+    hdr.moe_mode         = moe_mode;
+    hdr.has_mtp          = with_mtp ? 1u : 0u;
+    hdr.n_layers         = 40;
+    hdr.d_model          = 2048;
+    hdr.vocab_size       = VOCAB;
+    hdr.n_experts        = 256;
+    hdr.top_k            = 8;
+    hdr.moe_inter        = 512;
+    hdr.shexp_inter      = 512;
+    hdr.hc_count         = 4;
+    hdr.hc_lowrank       = 256;
+    hdr.n_q_heads        = 16;
+    hdr.n_kv_heads       = 2;
+    hdr.head_dim         = 256;
+    hdr.rope_dims        = 64;
+    hdr.gdn_k_heads      = 16;
+    hdr.gdn_v_heads      = 32;
+    hdr.gdn_head_dim     = 128;
+    hdr.conv_k           = 4;
+    hdr.ple_layer        = 1;
+    hdr.ple_eos_id       = 254;
+    hdr.eos_id           = 255;
+    hdr.fwht_seed_in     = 2026;
+    hdr.fwht_seed_mid    = 2027;
+    hdr.rms_eps          = 1e-6f;
+    hdr.rope_theta       = 1e7f;
+    hdr.moe_gu_vp_scale  = 1.063f;
+    hdr.moe_dn_vp_scale  = 1.042f;
+    hdr.dir_off          = sizeof(QumaHeader);
+    hdr.gpu_arena_off    = (sizeof(QumaHeader) + descs.size() * sizeof(QumaTensorDesc) + QUMA_ALIGN - 1ULL) & ~(QUMA_ALIGN - 1ULL);
+    hdr.uma_arena_bytes  = uma_off;
+    hdr.gpu_arena_bytes  = uma_off + gtt_off;
+    hdr.cpu_arena_off    = hdr.gpu_arena_off + hdr.gpu_arena_bytes;
+    hdr.cpu_arena_bytes  = cpu_bytes;
+
+    FILE * fp = std::fopen(path, "wb");
+    if (!fp) return false;
+    std::fwrite(&hdr, sizeof(hdr), 1, fp);
+    std::fwrite(descs.data(), sizeof(QumaTensorDesc), descs.size(), fp);
+    const long pos = std::ftell(fp);
+    if ((uint64_t) pos < hdr.gpu_arena_off) {
+        std::vector<uint8_t> pad((size_t)(hdr.gpu_arena_off - (uint64_t) pos), 0);
+        std::fwrite(pad.data(), 1, pad.size(), fp);
+    }
+    std::vector<uint8_t> gpu_zeros((size_t) hdr.gpu_arena_bytes, 0x11);
+    // Tag every lm_head W4A16_G32_SOA row/group/lane with deterministic unique bytes for slice verification!
+    for (uint32_t r = 0; r < VOCAB; ++r) {
+        const uint32_t blk  = r >> 6;
+        const uint32_t lane = r & 63u;
+        for (uint32_t g = 0; g < 64u; ++g) {
+            const size_t qoff = (size_t) lm_uma_off + ((size_t) blk * 64u * 64u + (size_t) g * 64u + lane) * 16u;
+            for (uint32_t b = 0; b < 16u; ++b) {
+                gpu_zeros[qoff + b] = (uint8_t)((r * 37u + g * 13u + b * 7u + 3u) & 0xFFu);
+            }
+            const size_t soff = (size_t) lm_uma_off + (size_t) LM_QS_BYTES +
+                                ((size_t) blk * 64u * 64u + (size_t) g * 64u + lane) * 2u;
+            gpu_zeros[soff + 0] = (uint8_t)(r & 0xFFu);
+            gpu_zeros[soff + 1] = (uint8_t)((g ^ 0xA5u) & 0xFFu);
+        }
+    }
+    std::fwrite(gpu_zeros.data(), 1, gpu_zeros.size(), fp);
+    std::vector<uint8_t> cpu_zeros((size_t) cpu_bytes, 0x00);
+    std::fwrite(cpu_zeros.data(), 1, cpu_zeros.size(), fp);
+    std::fclose(fp);
+    return true;
+}
+
+// ============================================================================
+// Synthetic 66-Tensor DFlash2 .qdf Generator (F16, Mixed F16+W8, W8A16_G32, W4A16_G32)
+// ============================================================================
+static bool write_synth_qdf(const char * path, uint32_t weight_dtype, uint32_t mlp_dtype = 0u) {
+    constexpr uint32_t VOCAB = 256;
+    std::vector<QumaTensorDesc> descs;
+    uint64_t gpu_off = 0;
+    uint64_t cpu_off = 0;
+
+    auto add_gpu = [&](const std::string & name, uint32_t dtype, uint64_t nbytes,
+                       uint64_t sc_off = 0, uint32_t layer = 0xFFFFFFFFu) {
+        QumaTensorDesc d{};
+        std::strncpy(d.name, name.c_str(), sizeof(d.name) - 1);
+        d.dtype      = dtype;
+        d.flags      = QUMA_FLAG_NONE;
+        d.ndim       = 2;
+        d.offset     = gpu_off;
+        d.nbytes     = nbytes;
+        d.scales_off = sc_off;
+        d.layer_idx  = layer;
+        gpu_off      = (gpu_off + nbytes + QUMA_ALIGN - 1ULL) & ~(QUMA_ALIGN - 1ULL);
+        descs.push_back(d);
+    };
+    auto add_cpu = [&](const std::string & name, uint64_t nbytes) {
+        QumaTensorDesc d{};
+        std::strncpy(d.name, name.c_str(), sizeof(d.name) - 1);
+        d.dtype  = QUMA_F16;
+        d.flags  = QUMA_FLAG_ON_CPU;
+        d.ndim   = 2;
+        d.offset = cpu_off;
+        d.nbytes = nbytes;
+        cpu_off  = (cpu_off + nbytes + QUMA_ALIGN - 1ULL) & ~(QUMA_ALIGN - 1ULL);
+        descs.push_back(d);
+    };
+
+    const uint32_t attn_dt = (weight_dtype == QUMA_DFLASH_MIXED) ? QUMA_F16 : weight_dtype;
+    const uint32_t ffn_dt  = (weight_dtype == QUMA_DFLASH_MIXED)
+                           ? (mlp_dtype ? mlp_dtype : QUMA_W8A16_G32_SOA)
+                           : weight_dtype;
+
+    // Keep synthetic GPU matrices compact while preserving exact attn_kv_slice bounds!
+    uint64_t qkv_bytes = 0, qkv_sc_off = 0;
+    if (attn_dt == QUMA_F16) {
+        qkv_bytes = 2560ULL * 2048ULL * 2ULL;
+        qkv_sc_off = 0;
+    } else {
+        const uint64_t qkv_qs = (attn_dt == QUMA_W8A16_G32_SOA) ? (2560ULL * 2048ULL) : (2560ULL * 2048ULL / 2ULL);
+        const uint64_t qkv_sc = 2560ULL * 64ULL * 2ULL;
+        qkv_bytes = qkv_qs + qkv_sc;
+        qkv_sc_off = qkv_qs;
+    }
+    const uint64_t attn_sc = (attn_dt == QUMA_F16) ? 0ULL : 512ULL;
+    const uint64_t ffn_sc  = (ffn_dt  == QUMA_F16) ? 0ULL : 512ULL;
+
+    add_gpu("enc.output_norm", QUMA_F32, 2048 * 4);
+    add_gpu("fc",              attn_dt,  1024, attn_sc);
+    add_gpu("output_norm",     QUMA_F32, 2048 * 4);
+    add_gpu("sel_hidden",      QUMA_F16, 256 * 2048 * 2);
+    for (int L = 0; L < 5; ++L) {
+        const std::string p = "L" + std::to_string(L) + ".";
+        add_gpu(p + "attn_norm",      QUMA_F32, 2048 * 4,        0,          (uint32_t) L);
+        add_gpu(p + "attn_conv_base", QUMA_F32, 2 * 2 * 2048 * 4,0,          (uint32_t) L);
+        add_gpu(p + "attn_conv_proj", QUMA_F16, 512 * 2048 * 2,  0,          (uint32_t) L);
+        add_gpu(p + "attn_q_norm",    QUMA_F32, 128 * 4,         0,          (uint32_t) L);
+        add_gpu(p + "attn_k_norm",    QUMA_F32, 128 * 4,         0,          (uint32_t) L);
+        add_gpu(p + "attn_qkv",       attn_dt,  qkv_bytes,       qkv_sc_off, (uint32_t) L);
+        add_gpu(p + "attn_o",         attn_dt,  1024,            attn_sc,    (uint32_t) L);
+        add_gpu(p + "ffn_norm",       QUMA_F32, 2048 * 4,        0,          (uint32_t) L);
+        add_gpu(p + "ffn_conv_base",  QUMA_F32, 2 * 2 * 2048 * 4,0,          (uint32_t) L);
+        add_gpu(p + "ffn_conv_proj",  QUMA_F16, 512 * 2048 * 2,  0,          (uint32_t) L);
+        add_gpu(p + "ffn_gu",         ffn_dt,   1024,            ffn_sc,     (uint32_t) L);
+        add_gpu(p + "ffn_down",       ffn_dt,   1024,            ffn_sc,     (uint32_t) L);
+    }
+    const uint64_t sel_bytes = (uint64_t) VOCAB * 256ULL * sizeof(uint16_t);
+    add_cpu("sel_prev", sel_bytes);
+    add_cpu("sel_next", sel_bytes);
+
+    QumaDflashHeader hdr{};
+    hdr.magic            = QUMA_DFLASH_MAGIC;
+    hdr.version          = QUMA_DFLASH_VERSION;
+    hdr.n_tensors        = (uint32_t) descs.size();
+    hdr.weight_dtype     = weight_dtype;
+    hdr.sel_dtype        = QUMA_F16;
+    hdr.n_layers         = 5;
+    hdr.d_model          = 2048;
+    hdr.ffn_dim          = 6144;
+    hdr.n_q_heads        = 16;
+    hdr.n_kv_heads       = 2;
+    hdr.head_dim         = 128;
+    hdr.rope_dims        = 128;
+    hdr.vocab_size       = VOCAB;
+    hdr.block_size       = 8;
+    hdr.conv_kernel_size = 2;
+    hdr.conv_group_size  = 16;
+    hdr.selector_rank    = 256;
+    hdr.selector_top_k   = 16;
+    hdr.sliding_window   = 2048;
+    hdr.causal           = 1;
+    hdr.mask_token_id    = 250;
+    hdr.n_target_layers  = 5;
+    hdr.target_layers[0] = 20;
+    hdr.target_layers[1] = 24;
+    hdr.target_layers[2] = 28;
+    hdr.target_layers[3] = 32;
+    hdr.target_layers[4] = 36;
+    hdr.target_layers[5] = hdr.target_layers[6] = hdr.target_layers[7] = -1;
+    hdr.rms_eps          = 1e-6f;
+    hdr.rope_theta       = 1e7f;
+    hdr.logit_scale      = 1.0f;
+    hdr.dir_off          = sizeof(QumaDflashHeader);
+    hdr.gpu_arena_off    = (sizeof(QumaDflashHeader) + descs.size() * sizeof(QumaTensorDesc) + QUMA_ALIGN - 1ULL) & ~(QUMA_ALIGN - 1ULL);
+    hdr.gpu_arena_bytes  = gpu_off;
+    hdr.cpu_arena_off    = hdr.gpu_arena_off + hdr.gpu_arena_bytes;
+    hdr.cpu_arena_bytes  = cpu_off;
+
+    FILE * fp = std::fopen(path, "wb");
+    if (!fp) return false;
+    std::fwrite(&hdr, sizeof(hdr), 1, fp);
+    std::fwrite(descs.data(), sizeof(QumaTensorDesc), descs.size(), fp);
+    const long pos = std::ftell(fp);
+    if ((uint64_t) pos < hdr.gpu_arena_off) {
+        std::vector<uint8_t> pad((size_t)(hdr.gpu_arena_off - (uint64_t) pos), 0);
+        std::fwrite(pad.data(), 1, pad.size(), fp);
+    }
+    std::vector<uint8_t> gpu_zeros((size_t) hdr.gpu_arena_bytes, 0x00);
+    std::fwrite(gpu_zeros.data(), 1, gpu_zeros.size(), fp);
+    std::vector<uint8_t> cpu_zeros((size_t) hdr.cpu_arena_bytes, 0x00);
+    std::fwrite(cpu_zeros.data(), 1, cpu_zeros.size(), fp);
+    std::fclose(fp);
+    return true;
+}
+
+static size_t count_symbol(const std::vector<MockDispatchRec> & log, const std::string & sym) {
+    size_t c = 0;
+    for (const auto & r : log) if (r.symbol == sym) ++c;
+    return c;
+}
+
+int main() {
+    const char * tmp_w4  = "test_tmp_full_w4g64.quma";
+    const char * tmp_mix = "test_tmp_full_mixed.quma";
+    CHECK(write_full_synth_quma(tmp_w4,  QUMA_MOE_ALL_W4G64,        true), "write synth 878-tensor w4g64 .quma");
+    CHECK(write_full_synth_quma(tmp_mix, QUMA_MOE_MIXED_4ABM_BASE5, true), "write synth 878-tensor mixed .quma");
+
+    // ------------------------------------------------------------------------
+    // TEST 1: Full 878-tensor Load + State/Scratch Memory Budgets (4K & 16K ctx)
+    // ------------------------------------------------------------------------
+    std::printf("=== TEST 1: Full 878-Tensor Init & Memory Budget ===\n");
+    {
+        QumaMockBackend mock;
+        QumaEngine eng;
+        QumaEngineConfig cfg{};
+        cfg.max_ctx       = 16384;
+        cfg.mtp_max_depth = 4;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "engine init @ 16K ctx");
+        CHECK(eng.header().n_tensors == 878, "full Qwen4 + MTP must have 878 tensors");
+        const size_t total_rt = eng.state_bytes() + eng.scratch_bytes();
+        std::printf("[INFO] 16K ctx runtime: State=%.1f MiB, Scratch=%.1f MiB, Total=%.1f MiB (limit < 512 MiB)\n",
+                    eng.state_bytes() / 1048576.0, eng.scratch_bytes() / 1048576.0, total_rt / 1048576.0);
+        CHECK(total_rt < 512ULL * 1024 * 1024, "16K ctx State+Scratch must be < 0.5 GiB");
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks after 16K shutdown");
+        CHECK(mock.abi_violations == 0, "0 ABI violations");
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 2: Static Graph Construction NT = 1..8 (Seq & Tree) + Exact Counts
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 2: Static Graph Builder NT=1..8 (Seq & Tree, W4G64 vs Mixed) ===\n");
+    {
+        QumaMockBackend mock;
+        QumaEngine eng;
+        QumaEngineConfig cfg{};
+        cfg.max_ctx       = 4096;
+        cfg.mtp_max_depth = 3;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "engine init w4g64");
+
+        for (int nt = 1; nt <= 8; ++nt) {
+            CHECK(eng.build_step_graph(nt, false, false), "build seq graph");
+            CHECK(eng.build_step_graph(nt, true,  true),  "build chain verify graph");
+            CHECK(eng.build_step_graph(nt, true,  false), "build tree verify graph");
+            CHECK(eng.has_seq_graph(nt) && eng.has_chain_graph(nt) && eng.has_tree_graph(nt), "graph handles valid");
+        }
+        CHECK(mock.total_graphs_made == 24, "24 graphs created (8 seq + 8 chain + 8 tree)");
+
+        // Inspect NT=3 graphs (1..3=nt1; 4..6=nt2; 7..9=nt3; 10..12=nt4; 19..21=nt7)
+        const auto & g3_seq   = mock.graph_logs.at(7);
+        const auto & g3_chain = mock.graph_logs.at(8);
+        const auto & g3_tree  = mock.graph_logs.at(9);
+        const auto & g4_seq   = mock.graph_logs.at(10);
+        const auto & g7_tree  = mock.graph_logs.at(21);
+        CHECK(count_symbol(g3_seq,   "k_quma_hc_norm_quant")       == 81, "81 HC mixers (80L + 1 head)");
+        CHECK(count_symbol(g3_seq,   "k_quma_dense_w4_sk16_nt3")   == 81, "81 hc_down Split-K=16 nt3");
+        CHECK(count_symbol(g3_seq,   "k_quma_hc_up_pre_nt3")       == 81, "81 hc_up_pre nt3");
+        CHECK(count_symbol(g3_seq,   "k_quma_dense_w4_sk4_nt3")    == 40, "40 shexp_gu Split-K=4 nt3");
+        CHECK(count_symbol(g3_seq,   "k_quma_matvec_f16_sk1_nt3")  == 70, "70 matvec_f16_sk1 nt3 (30 gdn_ba + 40 default router sk=1)");
+        CHECK(count_symbol(g3_seq,   "k_quma_gdn_rec_seq")         == 30, "30 GDN seq recurrences");
+        CHECK(count_symbol(g3_chain, "k_quma_gdn_rec_seq")         == 30, "30 GDN seq (commit=0) for Fast-MTP chain (#37)");
+        CHECK(count_symbol(g3_chain, "k_quma_gdn_rec_tree_s1")     == 0,  "0 tree_s1 on chain verify (#37)");
+        CHECK(count_symbol(g3_tree,  "k_quma_gdn_rec_tree_s1")     == 30, "30 GDN tree_s1 recurrences for branching N=3<=6");
+        CHECK(count_symbol(g7_tree,  "k_quma_gdn_rec_tree_s2")     == 30, "30 GDN tree_s2 recurrences for branching N=7>6");
+        CHECK(count_symbol(g3_seq,   "k_quma_qsa_gqa_gated")       == 10, "10 QSA GQA layers");
+        CHECK(count_symbol(g3_seq,   "k_quma_ple_conv")            == 1,  "1 Layer-1 PLE conv");
+        CHECK(count_symbol(g3_seq,   "k_quma_moe_gu_w4g64_dedup")  == 40, "40 W4G64 MoE GU");
+        CHECK(count_symbol(g3_seq,   "k_quma_moe_dn_w4g64_dedup")  == 40, "40 W4G64 MoE DN");
+        CHECK(count_symbol(g3_seq,   "k_quma_fwht256_quant_f16")   == 0,  "0 FWHT dispatches in W4G64 mode");
+        CHECK(count_symbol(g3_seq,   "k_quma_argmax_vocab")        == 1,  "1 final argmax");
+
+        // Verify locked #37 & Phase 4 (#73/#75) contracts:
+        //   (1) dense_w4 Split-K bx=64 for N<4, bx=128 for N>=4;
+        //   (2) matvec_f16 1-row/Wave64: grid=(M, SK, 1), bx=64 (gdn_ba gx=64, router gx=256);
+        //   (3) hc_norm_quant bx=512; float4 hc_init/hc_post/moe_reduce_det bx=64;
+        //   (4) dyn_lds == 0 everywhere; (5) chain GDN commit_state == 0.
+        int ba_checks = 0, router_checks = 0;
+        for (const auto & r : g3_seq) {
+            CHECK(r.dyn_lds == 0u, "#37 rule 2: dyn_lds must be 0 everywhere");
+            if (r.symbol == "k_quma_dense_w4_sk16_nt3") CHECK(r.bx == 64u && r.gx == 4u, "#37 rule 1: sk16 N=3 bx=64,gx=4");
+            if (r.symbol == "k_quma_hc_norm_quant")     CHECK(r.bx == 512u && r.gx == 4u, "Phase 4: hc_norm_quant bx=512,gx=4");
+            if (r.symbol == "k_quma_hc_init")           CHECK(r.bx == 64u && r.gx == 8u, "Phase 4: hc_init float4 bx=64,gx=8");
+            if (r.symbol == "k_quma_hc_post")           CHECK(r.bx == 64u && r.gx == 8u, "Phase 4: hc_post float4 bx=64,gx=8");
+            if (r.symbol == "k_quma_moe_reduce_det")    CHECK(r.bx == 64u && r.gx == 8u, "Phase 4: moe_reduce_det float4 bx=64,gx=8");
+            if (r.symbol == "k_quma_matvec_f16_sk1_nt3") {
+                QumaMatvecF16Args a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                CHECK(r.bx == 64u && r.gx == a.M && r.gy == 1u, "Phase 4 #75: matvec_f16 grid=(M,SK,1),bx=64");
+                if (a.M == 64u) ++ba_checks;
+                if (a.M == 256u) ++router_checks;
+            }
+        }
+        CHECK(ba_checks == 30 && router_checks == 40, "30 gdn_ba (gx=64) + 40 router (gx=256) verified");
+        for (const auto & r : g4_seq) {
+            CHECK(r.dyn_lds == 0u, "#37 rule 2: dyn_lds must be 0 everywhere");
+            if (r.symbol == "k_quma_dense_w4_sk16_nt4") CHECK(r.bx == 128u && r.gx == 2u, "#37 rule 1: sk16 N=4 bx=128,gx=2");
+            if (r.symbol == "k_quma_dense_w4_sk4_nt4")  CHECK(r.bx == 128u && r.gx == 8u, "#37 rule 1: sk4 N=4 bx=128,gx=8");
+            if (r.symbol == "k_quma_matvec_f16_sk1_nt4") {
+                QumaMatvecF16Args a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                CHECK(r.bx == 64u && r.gx == a.M && r.gy == 1u, "Phase 4 #75: matvec_f16 N=4 grid=(M,SK,1),bx=64");
+            }
+        }
+        for (const auto & r : g3_chain) {
+            if (r.symbol == QUMA_K_GDN_REC_SEQ) {
+                QumaGdnRecArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                CHECK(a.commit_state == 0u && a.max_slots == 0u, "#37 rule 3: chain GDN uses gdn_rec_seq commit_state=0");
+            }
+        }
+        std::printf("[PASS] W4G64 graphs NT=1..8 (24 seq/chain/tree): %zu dispatches/graph, #37 rules verified, 0 ABI violations\n", g3_seq.size());
+
+        // Check zero null GPU VAs inside all critical kernarg structs of g3_tree!
+        int nonnull_checks = 0;
+        for (const auto & r : g3_tree) {
+            if (r.symbol.rfind("k_quma_dense_w4_g32_", 0) == 0) {
+                QumaDenseW4Args a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                CHECK(a.w_qs_va && a.w_sc_va && a.x_f16_va && a.x_sc_va && a.y_f32_va, "no null VA in DenseW4");
+                ++nonnull_checks;
+            } else if (r.symbol == QUMA_K_MOE_GU_W4G64) {
+                QumaMoeMatmulArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                CHECK(a.w_base_va && a.n_uniq_va && a.x_f16_va && a.y_out_va, "no null VA in MoE GU");
+                ++nonnull_checks;
+            }
+        }
+        CHECK(nonnull_checks > 100, "validated >100 DenseW4/MoE kernarg VA structs");
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks after graph test");
+        CHECK(mock.abi_violations == 0, "0 ABI violations");
+    }
+
+    // Verify MIXED_4ABM_BASE5 routing (FWHT-256 + 4A-BitMask GU + Base-5 DN!)
+    {
+        QumaMockBackend mock;
+        QumaEngine eng;
+        CHECK(eng.init(mock, tmp_mix, nullptr, {}), "engine init mixed");
+        CHECK(eng.build_step_graph(3, false), "build mixed NT=3 graph");
+        const auto & g = mock.graph_logs.at(1);
+        CHECK(count_symbol(g, QUMA_K_FWHT256_QUANT) == 80, "80 FWHT-256 dispatches (40 GU + 40 DN)");
+        CHECK(count_symbol(g, QUMA_K_MOE_GU_4ABM)   == 40, "40 4A-BitMask GU");
+        CHECK(count_symbol(g, QUMA_K_MOE_DN_BASE5)  == 40, "40 Base-5 DN");
+        std::printf("[PASS] MIXED_4ABM_BASE5 graph: 80 FWHT + 40 4ABM GU + 40 Base5 DN\n");
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks mixed");
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 3: Direct Prefill (0 Graph Leaks) + MTP KV-Only Prompt Mirror
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 3: Direct Immediate Prefill + MTP Prompt Mirror ===\n");
+    {
+        QumaMockBackend mock;
+        QumaEngine eng;
+        QumaEngineConfig cfg{};
+        cfg.max_ctx       = 4096;
+        cfg.mtp_max_depth = 2;
+        cfg.use_graph     = true;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init prefill test");
+
+        std::vector<int32_t> prompt = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 }; // 8 + 5 chunks
+        int32_t first_tok = -1;
+        CHECK(eng.prefill(prompt, first_tok), "prefill 13 tokens");
+        CHECK(mock.total_graphs_made == 0, "prefill MUST create 0 graphs (no one-shot graph leak!)");
+        CHECK(eng.kv_len() == 13, "kv_len must be 13 after 13-token prefill");
+        CHECK(eng.mtp_kv_len() == 12, "mtp_kv_len must be P-1 = 12 after prompt mirror");
+        // Verify every MTP prompt mirror op was kv_only=1 (zero MTP GQA/MoE/lm_head!)
+        int mtp_kv_only_calls = 0;
+        for (const auto & r : mock.direct_log) {
+            if (r.symbol == QUMA_K_QSA_PREP_ROPE_KV) {
+                QumaQsaPrepArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                if (a.kv_only == 1u) ++mtp_kv_only_calls;
+            }
+        }
+        CHECK(mtp_kv_only_calls >= 6, "MTP prompt mirror must execute kv_only=1 catch-up chunks");
+        std::printf("[PASS] Prefill 13 tok: 0 graphs created, kv_len=%d, mtp_kv_len=%d, kv_only_chunks=%d\n",
+                    eng.kv_len(), eng.mtp_kv_len(), mtp_kv_only_calls);
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks prefill");
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 4: Fast-MTP State Machine (100% Accept, Partial Accept, Full Reject + Adaptive Bypass)
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 4: Fast-MTP Accept / Partial / Reject / Adaptive Bypass ===\n");
+    const std::vector<int32_t> test_prompt = { 10, 20, 30, 40, 50 };
+    auto target_seq_tok = [](int32_t pos) -> int32_t {
+        return 100 + (pos % 120); // Deterministic target oracle strictly in [100..219] (never EOG 254/255!)
+    };
+
+    // 4a: 100% Exact Acceptance Oracle
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool is_mtp, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                // MTP at pos p predicts target token at trunk pos (p + 1)!
+                const int32_t pred = is_mtp ? target_seq_tok(kv_pos + 1 + (int32_t) t)
+                                            : target_seq_tok(kv_pos + (int32_t) t);
+                top1[t] = pred;
+                lg[(size_t) t * V + (size_t) pred] = 10.0f;
+            }
+        };
+        QumaEngine eng;
+        QumaEngineConfig cfg{}; cfg.mtp_max_depth = 3; cfg.adaptive_mtp = true;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init 4a");
+        int first_diff = -99;
+        QumaGenStats b1{}, sp{};
+        CHECK(eng.verify_speculative_parity(test_prompt, 24, 3, first_diff, &b1, &sp), "4a parity PASS");
+        CHECK(first_diff == -1, "4a first_diff must be -1");
+        CHECK(sp.spec_rounds > 0 && sp.spec_accepted == sp.spec_drafted, "4a 100% draft acceptance");
+        CHECK(eng.mtp_kv_len() == eng.kv_len() - 1, "4a mtp_kv_len == kv_len - 1 invariant");
+        std::printf("[PASS] 4a Full-Accept MTP: first_diff=%d, rounds=%d, accepted=%d/%d (ema=%.3f), kv=%d/mtp_kv=%d\n",
+                    first_diff, sp.spec_rounds, sp.spec_accepted, sp.spec_drafted, sp.final_ema_acc,
+                    eng.kv_len(), eng.mtp_kv_len());
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks 4a");
+    }
+
+    // 4b: Partial Acceptance Oracle (MTP agrees only on even positions -> partial accept + rollback!)
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool is_mtp, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                int32_t pred = is_mtp ? target_seq_tok(kv_pos + 1 + (int32_t) t)
+                                      : target_seq_tok(kv_pos + (int32_t) t);
+                if (is_mtp && ((kv_pos + 1) % 2 != 0)) pred = (pred + 7) % 240; // mismatch every odd pos!
+                top1[t] = pred;
+                lg[(size_t) t * V + (size_t) pred] = 10.0f;
+            }
+        };
+        QumaEngine eng;
+        QumaEngineConfig cfg{}; cfg.mtp_max_depth = 3; cfg.adaptive_mtp = false;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init 4b");
+        int first_diff = -99;
+        QumaGenStats b1{}, sp{};
+        CHECK(eng.verify_speculative_parity(test_prompt, 24, 3, first_diff, &b1, &sp), "4b partial parity PASS");
+        CHECK(first_diff == -1, "4b first_diff must be -1");
+        CHECK(sp.spec_accepted > 0 && sp.spec_accepted < sp.spec_drafted, "4b partial acceptance exercised");
+        CHECK(eng.mtp_kv_len() == eng.kv_len() - 1, "4b mtp_kv_len == kv_len - 1 invariant");
+        std::printf("[PASS] 4b Partial-Accept MTP: first_diff=%d, accepted=%d/%d, kv=%d/mtp_kv=%d\n",
+                    first_diff, sp.spec_accepted, sp.spec_drafted, eng.kv_len(), eng.mtp_kv_len());
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks 4b");
+    }
+
+    // 4c: 0% Adversarial Reject Oracle -> Adaptive EMA Shrink + Batch=1 Bypass + Exact Parity!
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool is_mtp, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const int32_t pred = is_mtp ? 13 : target_seq_tok(kv_pos + (int32_t) t); // 13 never in [100..219]!
+                top1[t] = pred;
+                lg[(size_t) t * V + (size_t) pred] = 10.0f;
+            }
+        };
+        QumaEngine eng;
+        QumaEngineConfig cfg{}; cfg.mtp_max_depth = 4; cfg.adaptive_mtp = true;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init 4c");
+        int first_diff = -99;
+        QumaGenStats b1{}, sp{};
+        CHECK(eng.verify_speculative_parity(test_prompt, 32, 4, first_diff, &b1, &sp), "4c reject parity PASS");
+        CHECK(first_diff == -1, "4c first_diff must be -1");
+        CHECK(sp.spec_accepted == 0, "4c 0 drafts accepted");
+        CHECK(sp.spec_b1_bypasses > 0, "4c adaptive ema_acc MUST trigger Batch=1 bypass!");
+        CHECK(eng.mtp_kv_len() == eng.kv_len() - 1, "4c mtp_kv_len == kv_len - 1 preserved across bypass");
+        std::printf("[PASS] 4c Adversarial 0%%-Accept MTP: first_diff=%d, b1_bypasses=%d, ema=%.3f, kv=%d/mtp_kv=%d\n",
+                    first_diff, sp.spec_b1_bypasses, sp.final_ema_acc, eng.kv_len(), eng.mtp_kv_len());
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks 4c");
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 5: Non-Contiguous Tree Branch Commit + 2x Determinism + X-Ray
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 5: Tree Branch Commit, Determinism Gate & X-Ray ===\n");
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const int32_t pos = (N == 1u) ? kv_pos : mock.last_positions()[t];
+                const int32_t pred = target_seq_tok(pos);
+                top1[t] = pred;
+                lg[(size_t) t * V + (size_t) pred] = 10.0f;
+            }
+        };
+        QumaEngine eng;
+        CHECK(eng.init(mock, tmp_w4, nullptr, {}), "init test 5");
+
+        // Branching tree N=5: 0 -> {1 -> 3, 2 -> 4}; accept non-contiguous branch {0, 2, 4}!
+        QumaDraftTree tree{};
+        tree.N = 5;
+        tree.tokens[0] = 1; tree.parent[0] = -1;
+        tree.tokens[1] = 2; tree.parent[1] = 0;
+        tree.tokens[2] = 3; tree.parent[2] = 0;
+        tree.tokens[3] = 4; tree.parent[3] = 1;
+        tree.tokens[4] = 5; tree.parent[4] = 2;
+        tree.build_derived();
+        CHECK(tree.max_stack_used == 1, "N=5 branching tree must use <=1 Heavy-Light DFS stack slot");
+        int32_t top1[8] = {};
+        CHECK(eng.verify_tree(tree, top1), "verify branching tree");
+
+        mock.direct_log.clear();
+        const int32_t branch_path[3] = { 0, 2, 4 };
+        CHECK(eng.commit_verify_path(tree, branch_path, 3), "commit non-contiguous branch");
+        CHECK(count_symbol(mock.direct_log, QUMA_K_PLE_CONV)          == 1,  "1 PLE conv commit");
+        CHECK(count_symbol(mock.direct_log, QUMA_K_GDN_CONV_COMMIT30) == 1,  "1 batched 30L GDN conv commit");
+        CHECK(count_symbol(mock.direct_log, QUMA_K_GDN_REC_COMMIT30)  == 1,  "1 batched 30L GDN SSM commit");
+        CHECK(count_symbol(mock.direct_log, QUMA_K_QSA_KV_COMPACT)    == 10, "10 QSA KV compactions on non-contiguous branch");
+        CHECK(eng.kv_len() == 3, "kv_len advanced by 3 accepted branch nodes");
+
+        // 2x greedy determinism + BATCH vs SEQ prefill parity
+        int det_diff = -99;
+        float bs_diff = -1.0f;
+        CHECK(eng.verify_determinism(test_prompt, 12, det_diff, bs_diff), "verify_determinism PASS");
+        CHECK(det_diff == -1 && bs_diff == 0.0f, "2x greedy & BATCH vs SEQ bit-exact");
+
+        // X-Ray profile at N=1 (coarse), N=3 (coarse), and N=1 (fine-grained --xray-detail!)
+        QumaXrayStats xs1{}, xs3{}, xsd{};
+        CHECK(eng.profile_xray(1, xs1, false) && eng.profile_xray(3, xs3, false), "profile_xray coarse N=1 & N=3 PASS");
+        CHECK(eng.profile_xray(1, xsd, true), "profile_xray --xray-detail N=1 PASS");
+        CHECK(xsd.has_detail, "xsd.has_detail must be true");
+        const double hc_sum  = xsd.hc_init_ms + xsd.hc_norm_ms + xsd.hc_down_ms + xsd.hc_lo_red_ms + xsd.hc_up_ms + xsd.hc_post_ms;
+        const double gdn_sum = xsd.gdn_quant_in_ms + xsd.gdn_qkvz_ms + xsd.gdn_ba_ms + xsd.gdn_quant_o_ms + xsd.gdn_out_ms;
+        const double rtr_sum = xsd.router_f16_ms + xsd.router_topk_ms + xsd.moe_quant_gu_ms;
+        CHECK(std::fabs(xsd.hc_ms - hc_sum) < 1e-6, "detail hc_ms equals sum of HC-4 sub-ops");
+        CHECK(std::fabs(xsd.gdn_mm_ms - gdn_sum) < 1e-6, "detail gdn_mm_ms equals sum of GDN dense sub-ops");
+        CHECK(std::fabs(xsd.router_ms - rtr_sum) < 1e-6, "detail router_ms equals sum of router+quant sub-ops");
+        std::printf("[PASS] Tree commit (2-launch GDN + 10x KV compact), det_diff=%d, bs_diff=%.1e, xray+detail OK\n",
+                    det_diff, bs_diff);
+
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks test 5");
+        CHECK(mock.abi_violations == 0, "0 ABI violations test 5");
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 6: Bilingual Contiguous Draft lm_head Slicing, Byte-Exact Parity & Lossless MTP Remap
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 6: Bilingual Draft lm_head Slicing & Lossless MTP Remap ===\n");
+    {
+        // Build synthetic 256-token bilingual tokenizer: [0..127] non-CJK, [128..239] CJK, [240..255] CONTROL
+        QumaTokenizer tok;
+        tok.vocab.resize(256);
+        tok.token_types.resize(256, QumaTokenizer::TOKEN_TYPE_NORMAL);
+        for (int i = 0; i < 128; ++i) {
+            tok.vocab[i] = "en_" + std::to_string(i);
+        }
+        for (int i = 128; i < 240; ++i) {
+            // UTF-8 CJK Hanzi U+4E00 + (i - 128) (all in 0x4E00..0x4E6F)
+            const uint32_t cp = 0x4E00u + (uint32_t)(i - 128);
+            std::string s(3, '\0');
+            s[0] = (char)(0xE0u | (cp >> 12));
+            s[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            s[2] = (char)(0x80u | (cp & 0x3Fu));
+            tok.vocab[i] = s;
+        }
+        for (int i = 240; i < 256; ++i) {
+            tok.vocab[i] = "<|ctrl_" + std::to_string(i) + "|>";
+            tok.token_types[i] = QumaTokenizer::TOKEN_TYPE_CONTROL;
+        }
+
+        const auto biling_ids = tok.build_bilingual_draft_ids(128);
+        CHECK(biling_ids.size() == 128, "bilingual draft map size == 128 (%64)");
+        uint32_t n_ctrl = 0, n_non = 0, n_cjk = 0;
+        tok.count_bilingual_stats(biling_ids, n_ctrl, n_non, n_cjk);
+        CHECK(n_ctrl == 16 && n_non == 56 && n_cjk == 56, "16 ctrl + 56 non-CJK + 56 CJK = 128");
+        bool sorted_unique = true;
+        for (size_t i = 1; i < biling_ids.size(); ++i) {
+            if (biling_ids[i] <= biling_ids[i - 1]) sorted_unique = false;
+        }
+        CHECK(sorted_unique, "bilingual draft IDs strictly ascending & unique");
+
+        std::unordered_map<int32_t, int32_t> orig_to_draft;
+        for (size_t i = 0; i < biling_ids.size(); ++i) orig_to_draft[biling_ids[i]] = (int32_t) i;
+
+        QumaMockBackend mock;
+        // Target emits mix of low EN (10..50), high CJK (128..180 — all in bilingual map!), and out-of-map CJK (200..220)
+        auto biling_target_tok = [](int32_t pos) -> int32_t {
+            if ((pos % 5) == 0) return 205 + (pos % 10); // Out of bilingual subset -> tests lossless target recovery!
+            if ((pos % 2) == 0) return 130 + (pos % 40); // High-ID CJK inside bilingual map (>= 128)!
+            return 10 + (pos % 40);                      // Low-ID EN inside bilingual map!
+        };
+
+        uint32_t seen_mtp_v = 0, seen_target_v = 0;
+        mock.oracle = [&](bool is_mtp, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            if (is_mtp) seen_mtp_v = V; else seen_target_v = V;
+            for (uint32_t t = 0; t < N; ++t) {
+                const int32_t tgt = is_mtp ? biling_target_tok(kv_pos + 1 + (int32_t) t)
+                                           : biling_target_tok(kv_pos + (int32_t) t);
+                int32_t out_row = tgt;
+                if (is_mtp) {
+                    // Draft runs over contiguous 128-row bilingual buffer -> return local row index in [0..127]!
+                    auto it = orig_to_draft.find(tgt);
+                    out_row = (it != orig_to_draft.end()) ? it->second : 0;
+                }
+                top1[t] = out_row;
+                lg[(size_t) t * V + (size_t) out_row] = 10.0f;
+            }
+        };
+
+        QumaEngine eng;
+        QumaEngineConfig cfg{};
+        cfg.mtp_max_depth = 3;
+        cfg.adaptive_mtp  = true;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init test 6");
+        double slice_ms = -1.0;
+        CHECK(eng.set_draft_vocab_map(biling_ids, &slice_ms), "set_draft_vocab_map(128) PASS");
+        CHECK(eng.draft_vocab_is_bilingual() && eng.active_draft_vocab() == 128u, "active_draft_vocab == 128");
+        CHECK(eng.draft_lm_bytes() == (128ULL / 64ULL) * 64ULL * 64ULL * 18ULL, "exact W4A16_G32_SOA byte size");
+
+        // Bit-exact verify every single sliced uint4 & fp16 scale in draft_lm_buf_ against source lm_head!
+        constexpr size_t QS_BYTES = 2ULL * 64ULL * 64ULL * 16ULL;
+        constexpr size_t SC_BYTES = 2ULL * 64ULL * 64ULL * 2ULL;
+        std::vector<uint8_t> got_qs(QS_BYTES), got_sc(SC_BYTES);
+        CHECK(mock.copy_d2h(got_qs.data(), eng.draft_lm_qs_va(), QS_BYTES), "readback draft qs");
+        CHECK(mock.copy_d2h(got_sc.data(), eng.draft_lm_sc_va(), SC_BYTES), "readback draft sc");
+        int byte_mismatches = 0;
+        for (size_t d = 0; d < 128u; ++d) {
+            const uint32_t orig_r = (uint32_t) biling_ids[d];
+            const size_t   d_blk  = d >> 6;
+            const size_t   d_lane = d & 63u;
+            for (uint32_t g = 0; g < 64u; ++g) {
+                const size_t qoff = (d_blk * 64u * 64u + (size_t) g * 64u + d_lane) * 16u;
+                for (uint32_t b = 0; b < 16u; ++b) {
+                    const uint8_t exp = (uint8_t)((orig_r * 37u + g * 13u + b * 7u + 3u) & 0xFFu);
+                    if (got_qs[qoff + b] != exp) ++byte_mismatches;
+                }
+                const size_t soff = (d_blk * 64u * 64u + (size_t) g * 64u + d_lane) * 2u;
+                if (got_sc[soff + 0] != (uint8_t)(orig_r & 0xFFu) ||
+                    got_sc[soff + 1] != (uint8_t)((g ^ 0xA5u) & 0xFFu)) {
+                    ++byte_mismatches;
+                }
+            }
+        }
+        CHECK(byte_mismatches == 0, "sliced W4A16_G32_SOA draft lm_head must match source lm_head BIT-FOR-BIT!");
+
+        // Verify retuned fast-draft adaptive thresholds vs full-vocab thresholds
+        CHECK(eng.adaptive_depth_for(0.15, 3) == 0 && eng.adaptive_depth_for(0.20, 3) == 1 &&
+              eng.adaptive_depth_for(0.40, 3) == 2 && eng.adaptive_depth_for(0.58, 3) == 3,
+              "fast-draft retuned ema_acc thresholds active");
+
+        // Verify 100% lossless speculative parity (first_diff == -1) on mixed EN + high-ID CJK + OOV CJK!
+        int first_diff = -99;
+        QumaGenStats b1{}, sp{};
+        CHECK(eng.verify_speculative_parity(test_prompt, 30, 3, first_diff, &b1, &sp), "bilingual parity PASS");
+        CHECK(first_diff == -1, "bilingual speculative parity MUST be 100% lossless (first_diff == -1)");
+        CHECK(seen_mtp_v == 128u && seen_target_v == 256u, "MTP evaluated V=128 while Target ALWAYS evaluated full V=256!");
+        CHECK(sp.spec_accepted > 0, "high-ID CJK + EN drafts accepted via draft_id_map remapping");
+        std::printf("[PASS] Bilingual draft lm_head: 0/%zu byte diffs, V_draft=%u/V_tgt=%u, accepted=%d/%d, first_diff=%d\n",
+                    QS_BYTES + SC_BYTES, seen_mtp_v, seen_target_v, sp.spec_accepted, sp.spec_drafted, first_diff);
+
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks after bilingual draft shutdown");
+        CHECK(mock.abi_violations == 0, "0 ABI violations test 6");
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 7: Native DFlash2 Parallel Block Drafter (W8G32 & W4G32, K=1..7, Chain & Tree, Bilingual Remap)
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 7: Native DFlash2 (W8G32/W4G32, K=1..7, Chain/Tree, Bilingual Remap) ===\n");
+    const char * tmp_qdf_w8 = "test_tmp_df2_w8.qdf";
+    const char * tmp_qdf_w4 = "test_tmp_df2_w4.qdf";
+    CHECK(write_synth_qdf(tmp_qdf_w8, QUMA_W8A16_G32_SOA), "write synth W8A16_G32 .qdf");
+    CHECK(write_synth_qdf(tmp_qdf_w4, QUMA_W4A16_G32_SOA), "write synth W4A16_G32 .qdf");
+
+    // 7a: Sweep ALL Chain lengths K = 1..7 with W8A16_G32 + Bilingual 128-row draft lm_head -> 100% lossless first_diff=-1!
+    {
+        QumaTokenizer tok;
+        tok.vocab.resize(256);
+        tok.token_types.resize(256, QumaTokenizer::TOKEN_TYPE_NORMAL);
+        for (int i = 0; i < 128; ++i) tok.vocab[i] = "en_" + std::to_string(i);
+        for (int i = 128; i < 240; ++i) {
+            const uint32_t cp = 0x4E00u + (uint32_t)(i - 128);
+            std::string s(3, '\0');
+            s[0] = (char)(0xE0u | (cp >> 12));
+            s[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            s[2] = (char)(0x80u | (cp & 0x3Fu));
+            tok.vocab[i] = s;
+        }
+        for (int i = 240; i < 256; ++i) {
+            tok.vocab[i] = "<|ctrl_" + std::to_string(i) + "|>";
+            tok.token_types[i] = QumaTokenizer::TOKEN_TYPE_CONTROL;
+        }
+        const auto biling_ids = tok.build_bilingual_draft_ids(128);
+        std::unordered_map<int32_t, int32_t> orig_to_draft;
+        for (size_t i = 0; i < biling_ids.size(); ++i) orig_to_draft[biling_ids[i]] = (int32_t) i;
+
+        auto df2_target_tok = [](int32_t pos) -> int32_t {
+            if ((pos % 6) == 0) return 210 + (pos % 10); // OOV for bilingual -> tests lossless recovery!
+            if ((pos % 2) == 0) return 132 + (pos % 40); // High-ID CJK inside bilingual map!
+            return 12 + (pos % 40);                      // Low-ID EN inside bilingual map!
+        };
+
+        for (int K = 1; K <= 7; ++K) {
+            QumaMockBackend mock;
+            uint32_t seen_df2_v = 0, seen_tgt_v = 0;
+            mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+                seen_tgt_v = V;
+                for (uint32_t t = 0; t < N; ++t) {
+                    const int32_t pred = df2_target_tok(kv_pos + (int32_t) t);
+                    top1[t] = pred;
+                    lg[(size_t) t * V + (size_t) pred] = 10.0f;
+                }
+            };
+            mock.df2_oracle = [&](int32_t kv_pos, uint32_t A, uint32_t V, int32_t * out_ids, float * out_vals) {
+                seen_df2_v = V;
+                for (uint32_t p = 0; p < A; ++p) {
+                    const int32_t want = df2_target_tok(kv_pos + (int32_t) p);
+                    auto it = orig_to_draft.find(want);
+                    const int32_t top0 = (it != orig_to_draft.end()) ? it->second : 0;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        out_ids[p * 16 + j]  = (j == 0u) ? top0 : (int32_t)((top0 + (int32_t) j) % (int32_t) V);
+                        out_vals[p * 16 + j] = (j == 0u) ? 12.0f : (5.0f - 0.1f * (float) j);
+                    }
+                }
+            };
+
+            QumaEngine eng;
+            QumaEngineConfig cfg{};
+            cfg.dflash_len = K;
+            CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init DFlash2 W8 sweep");
+            CHECK(eng.load_dflash(tmp_qdf_w8), "load_dflash W8");
+            CHECK(eng.set_draft_vocab_map(biling_ids), "set bilingual 128 map for DFlash2");
+
+            int first_diff = -99;
+            QumaGenStats b1{}, sp{};
+            CHECK(eng.verify_speculative_parity(test_prompt, 24, 0, first_diff, &b1, &sp), "DFlash2 K parity PASS");
+            CHECK(first_diff == -1, "DFlash2 K must be 100% bit-exact (first_diff == -1)");
+            CHECK(eng.dflash_kv_len() == eng.kv_len(), "df2_kv_ctx == kv_len invariant");
+            CHECK(eng.has_dflash_graph(K), "static dflash_graphs_[K] baked");
+            CHECK(seen_df2_v == 128u && seen_tgt_v == 256u, "DFlash2 uses bilingual V=128 while Target ALWAYS full V=256!");
+            CHECK(sp.spec_accepted > 0, "DFlash2 drafts accepted");
+
+            // Check W8A16_G32 symbols + 5 target tap_copy dispatches on K=4
+            if (K == 4) {
+                bool saw_w8 = false, saw_tap = false;
+                for (const auto & kv : mock.graph_logs) {
+                    if (count_symbol(kv.second, "k_quma_dense_w8_g32_nt5") == 20) saw_w8 = true; // 5L x (qkv,o,gu,dn)
+                    if (count_symbol(kv.second, QUMA_K_DF2_TAP_COPY) == 5) saw_tap = true;       // 5 target taps!
+                }
+                CHECK(saw_w8,  "DFlash2 W8 K=4 graph emits 20x k_quma_dense_w8_g32_nt5");
+                CHECK(saw_tap, "Target verify graph emits 5x k_quma_df2_tap_copy at layers {20,24,28,32,36}");
+            }
+
+            eng.shutdown();
+            CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks after DFlash2 W8 K shutdown");
+            CHECK(mock.abi_violations == 0, "0 ABI violations DFlash2 W8 K");
+        }
+        std::printf("[PASS] 7a DFlash2 W8A16_G32 + Bilingual 128 Chain sweep K=1..7: ALL first_diff=-1, 20x W8 + 5x tap_copy verified, 0 leaks!\n");
+    }
+
+    // 7b: DFlash2 W4A16_G32 + Tree Mode + Adaptive Depth (non-contiguous branch gather + inject + first_diff=-1)
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const int32_t pos = (N == 1u) ? kv_pos : mock.last_positions()[t];
+                const int32_t pred = target_seq_tok(pos);
+                top1[t] = pred;
+                lg[(size_t) t * V + (size_t) pred] = 10.0f;
+            }
+        };
+        mock.df2_oracle = [&](int32_t kv_pos, uint32_t A, uint32_t V, int32_t * out_ids, float * out_vals) {
+            for (uint32_t p = 0; p < A; ++p) {
+                const int32_t want = target_seq_tok(kv_pos + (int32_t) p);
+                // Put target token as #2 hedge at p==0 so Tree-DFlash2 accepts a non-contiguous branch!
+                out_ids[p * 16 + 0]  = (want + 3) % (int32_t) V;
+                out_vals[p * 16 + 0] = 8.2f;
+                out_ids[p * 16 + 1]  = want;
+                out_vals[p * 16 + 1] = 8.0f;
+                for (uint32_t j = 2; j < 16u; ++j) {
+                    out_ids[p * 16 + j]  = (want + (int32_t) j + 5) % (int32_t) V;
+                    out_vals[p * 16 + j] = 2.0f - 0.1f * (float) j;
+                }
+            }
+        };
+        QumaEngine eng;
+        QumaEngineConfig cfg{};
+        cfg.dflash_len      = 5;
+        cfg.dflash_tree     = true;
+        cfg.dflash_adaptive = true;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init DFlash2 W4 Tree");
+        CHECK(eng.load_dflash(tmp_qdf_w4), "load_dflash W4");
+        int first_diff = -99;
+        QumaGenStats b1{}, sp{};
+        CHECK(eng.verify_speculative_parity(test_prompt, 24, 0, first_diff, &b1, &sp), "DFlash2 W4 Tree parity PASS");
+        CHECK(first_diff == -1, "DFlash2 W4 Tree MUST be 100% lossless (first_diff == -1)");
+        CHECK(eng.dflash_kv_len() == eng.kv_len(), "Tree df2_kv_ctx == kv_len invariant");
+        CHECK(count_symbol(mock.direct_log, QUMA_K_DF2_GATHER_TAP_ROWS) > 0, "Non-contiguous Tree branch triggered k_quma_df2_gather_tap_rows!");
+        CHECK(eng.dflash().sel_cache_misses() > 0 && eng.dflash().sel_cache_hits() > 0,
+              "Lazy pread DFlash2 selector cache must record misses + hits!");
+        std::printf("[PASS] 7b DFlash2 W4A16_G32 Tree+Adaptive: first_diff=%d, accepted=%d/%d, non-contiguous gather & lazy pread selector (%llu miss/%llu hit) verified!\n",
+                    first_diff, sp.spec_accepted, sp.spec_drafted,
+                    (unsigned long long) eng.dflash().sel_cache_misses(),
+                    (unsigned long long) eng.dflash().sel_cache_hits());
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "0 leaks DFlash2 W4 Tree");
+        CHECK(mock.abi_violations == 0, "0 ABI violations DFlash2 W4 Tree");
+    }
+
+    // 7c: Phase 7 Native F16 (--fmt f16) & Mixed High-Precision (--fmt f16_attn_w8_mlp) DFlash2 Verification!
+    const char * tmp_qdf_f16 = "test_tmp_df2_f16.qdf";
+    const char * tmp_qdf_mix = "test_tmp_df2_f16_w8.qdf";
+    CHECK(write_synth_qdf(tmp_qdf_f16, QUMA_F16), "write synth Native F16 .qdf");
+    CHECK(write_synth_qdf(tmp_qdf_mix, QUMA_DFLASH_MIXED, QUMA_W8A16_G32_SOA), "write synth F16_ATTN+W8_MLP .qdf");
+    {
+        for (int mi = 0; mi < 2; ++mi) {
+            const bool is_pure_f16 = (mi == 0);
+            const char * qpath = is_pure_f16 ? tmp_qdf_f16 : tmp_qdf_mix;
+            QumaMockBackend mock;
+            mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+                for (uint32_t t = 0; t < N; ++t) {
+                    const int32_t pred = target_seq_tok(kv_pos + (int32_t) t);
+                    top1[t] = pred;
+                    lg[(size_t) t * V + (size_t) pred] = 10.0f;
+                }
+            };
+            mock.df2_oracle = [&](int32_t kv_pos, uint32_t A, uint32_t V, int32_t * out_ids, float * out_vals) {
+                for (uint32_t p = 0; p < A; ++p) {
+                    const int32_t want = target_seq_tok(kv_pos + (int32_t) p);
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        out_ids[p * 16 + j]  = (j == 0u) ? want : (int32_t)((want + (int32_t) j + 1) % (int32_t) V);
+                        out_vals[p * 16 + j] = (j == 0u) ? 12.0f : (4.0f - 0.1f * (float) j);
+                    }
+                }
+            };
+            QumaEngine eng;
+            QumaEngineConfig cfg{};
+            cfg.dflash_len = 4; // B_run = 5
+            CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init DFlash2 7c");
+            CHECK(eng.load_dflash(qpath), "load_dflash 7c");
+            CHECK(std::strcmp(eng.dflash().format_name(), is_pure_f16 ? "F16" : "F16_ATTN+W8_MLP") == 0,
+                  "7c format_name exact");
+            CHECK(eng.dflash().layers[0].attn_kv_slice.qs_va ==
+                  eng.dflash().layers[0].attn_qkv.qs_va + 2048ULL * 2048ULL * 2ULL,
+                  "7c zero-copy F16 K+V slice byte offset exact");
+            CHECK(eng.dflash().uses_w8() == !is_pure_f16, "7c uses_w8 exact");
+
+            int first_diff = -99;
+            QumaGenStats b1{}, sp{};
+            CHECK(eng.verify_speculative_parity(test_prompt, 24, 0, first_diff, &b1, &sp), "7c parity PASS");
+            CHECK(first_diff == -1, "7c first_diff == -1");
+            CHECK(eng.dflash_kv_len() == eng.kv_len(), "7c df2_kv_ctx == kv_len");
+
+            // Inspect baked DFlash2 K=4 (B_run=5) graph:
+            //   Pure F16:       30x matvec_f16_sk1_nt5 (10 conv_proj + 20 heavy!), 0x dense_w8_g32_nt5, 0x quant_f16_g32!
+            //   F16_ATTN+W8:    20x matvec_f16_sk1_nt5 (10 conv_proj + 10 attn),  10x dense_w8_g32_nt5 (10 ffn), 0x quant_f16_g32!
+            bool saw_expected_graph = false;
+            for (const auto & kv : mock.graph_logs) {
+                const size_t n_f16 = count_symbol(kv.second, "k_quma_matvec_f16_sk1_nt5");
+                const size_t n_w8  = count_symbol(kv.second, "k_quma_dense_w8_g32_nt5");
+                const size_t n_q32 = count_symbol(kv.second, QUMA_K_QUANT_F16_G32);
+                if (is_pure_f16 && n_f16 == 30 && n_w8 == 0 && n_q32 == 0) saw_expected_graph = true;
+                if (!is_pure_f16 && n_f16 == 20 && n_w8 == 10 && n_q32 == 0) saw_expected_graph = true;
+            }
+            CHECK(saw_expected_graph, "7c DFlash2 F16/Mixed graph exact kernel dispatch counts (0 quant_f16_g32!)");
+
+            eng.shutdown();
+            CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "0 leaks 7c");
+        }
+        std::printf("[PASS] 7c Native F16 (30x matvec_f16, 0 quant) & F16_ATTN+W8_MLP (20x matvec_f16 + 10x W8): first_diff=-1, 0 leaks!\n");
+    }
+    std::remove(tmp_qdf_f16);
+    std::remove(tmp_qdf_mix);
+
+    // ------------------------------------------------------------------------
+    // TEST 8: Phase 6A Per-Layer Mixed MoE (M3 hybrid_b5 & M4 sens_w4) + eval_ppl & .qlog Dump
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 8: Phase 6A Per-Layer Mixed MoE (M3/M4) + Exact eval_ppl & .qlog ===\n");
+    const char * tmp_m3   = "test_tmp_engine_m3.quma";
+    const char * tmp_m4   = "test_tmp_engine_m4.quma";
+    const char * tmp_qlog = "test_tmp_eval.qlog";
+    CHECK(write_full_synth_quma(tmp_m3, QUMA_MOE_PER_LAYER_MIX, false, 0), "write synth M3 hybrid_b5 (--no-mtp)");
+    CHECK(write_full_synth_quma(tmp_m4, QUMA_MOE_PER_LAYER_MIX, false, 1), "write synth M4 sens_w4 (--no-mtp)");
+
+    // 8a: Verify M3 hybrid_b5 (40x 4a_exact GU, 28x base5 DN, 12x 4a_exact DN) + per-layer vp_scale!
+    {
+        QumaMockBackend mock;
+        QumaEngine eng;
+        CHECK(eng.init(mock, tmp_m3, nullptr), "init M3 hybrid_b5");
+        CHECK(!eng.model().mtp.present, "M3 must be trunk-only (--no-mtp)");
+        CHECK(eng.build_step_graph(1, false), "build M3 N=1 graph");
+        uint64_t gid = 0;
+        for (const auto & kv : mock.graph_logs) gid = kv.first;
+        const auto & glog = mock.graph_logs[gid];
+        CHECK(count_symbol(glog, QUMA_K_MOE_GU_4A_EXACT) == 40, "M3: 40x 4a_exact GU");
+        CHECK(count_symbol(glog, QUMA_K_MOE_DN_BASE5)    == 28, "M3: 28x base5 DN");
+        CHECK(count_symbol(glog, QUMA_K_MOE_DN_4A_EXACT) == 12, "M3: 12x 4a_exact DN");
+        CHECK(count_symbol(glog, QUMA_K_FWHT256_QUANT)   == 80, "M3: 80x FWHT256");
+        // Verify exact per-layer vp_scale: 52x 1.063 (40 GU + 12 DN) and 28x 1.042 (28 Base5 DN)!
+        int n_vp_4a = 0, n_vp_b5 = 0;
+        for (const auto & r : glog) {
+            if (r.symbol == QUMA_K_FWHT256_QUANT && r.kernargs.size() == sizeof(QumaFwhtQuantArgs)) {
+                QumaFwhtQuantArgs fa{};
+                std::memcpy(&fa, r.kernargs.data(), sizeof(fa));
+                if (std::fabs(fa.vp_scale - 1.063f) < 1e-5f) ++n_vp_4a;
+                if (std::fabs(fa.vp_scale - 1.042f) < 1e-5f) ++n_vp_b5;
+            }
+        }
+        CHECK(n_vp_4a == 52 && n_vp_b5 == 28, "M3 per-layer vp_scale must be 52x 1.063 + 28x 1.042");
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "M3 clean shutdown");
+        std::printf("[PASS] 8a M3 hybrid_b5: 40x 4A-Exact GU + 28x Base5 DN + 12x 4A-Exact DN, vp_scale=(52x 1.063, 28x 1.042)\n");
+    }
+
+    // 8b: Verify M4 sens_w4 (1x W4G64 GU + 39x 4A-Exact GU + 3x W4G64 DN + 5x Base5 DN + 32x 4A-Exact DN) + eval_ppl & .qlog!
+    {
+        QumaMockBackend mock;
+        mock.oracle = [](bool, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const int32_t pred = (int32_t)((uint32_t)(kv_pos + (int32_t) t + 1) % V);
+                top1[t] = pred;
+                for (uint32_t j = 0; j < V; ++j) lg[(size_t) t * V + j] = 0.0f;
+                lg[(size_t) t * V + (size_t) pred] = 6.0f;
+            }
+        };
+        QumaEngine eng;
+        CHECK(eng.init(mock, tmp_m4, nullptr), "init M4 sens_w4");
+        CHECK(eng.build_step_graph(1, false), "build M4 N=1 graph");
+        uint64_t gid = 0;
+        for (const auto & kv : mock.graph_logs) gid = kv.first;
+        const auto & glog = mock.graph_logs[gid];
+        CHECK(count_symbol(glog, QUMA_K_MOE_GU_W4G64)    == 1,  "M4: 1x W4G64 GU (L0)");
+        CHECK(count_symbol(glog, QUMA_K_MOE_GU_4A_EXACT) == 39, "M4: 39x 4A-Exact GU");
+        CHECK(count_symbol(glog, QUMA_K_MOE_DN_W4G64)    == 3,  "M4: 3x W4G64 DN (L0,L1,L39)");
+        CHECK(count_symbol(glog, QUMA_K_MOE_DN_BASE5)    == 5,  "M4: 5x Base5 DN (L2,3,36,37,38)");
+        CHECK(count_symbol(glog, QUMA_K_MOE_DN_4A_EXACT) == 32, "M4: 32x 4A-Exact DN");
+        CHECK(count_symbol(glog, QUMA_K_FWHT256_QUANT)   == 76, "M4: 76x FWHT256 (80 - 4 W4G64)");
+        CHECK(count_symbol(glog, QUMA_K_QUANT_F16_G64)   == 4,  "M4: 4x G64 quant for W4G64 layers");
+
+        // Exact teacher-forced eval_ppl over 19 tokens (18 scored: 8 + 8 + 2 chunks!)
+        std::vector<int32_t> ev_toks(19);
+        for (int i = 0; i < 19; ++i) ev_toks[i] = i;
+        QumaPplStats ps{};
+        CHECK(eng.eval_ppl(ev_toks, ps, tmp_qlog, true), "eval_ppl + FP16 .qlog dump");
+        // Analytical NLL for logits = {6.0 at target, 0.0 at 255 others}: log(e^6 + 255) - 6
+        const double exp_nll = std::log(std::exp(6.0) + 255.0) - 6.0;
+        CHECK(ps.n_scored == 18 && ps.top1_hits == 18, "eval_ppl scored 18/18 top-1 hits");
+        CHECK(std::fabs(ps.mean_nll - exp_nll) < 1e-6, "eval_ppl analytical mean_nll exact!");
+        CHECK(std::fabs(ps.ppl - std::exp(exp_nll)) < 1e-6, "eval_ppl analytical PPL exact!");
+        // Verify .qlog file size: 32B hdr + 18*4B targets + 18*256*2B FP16 logits = 9320 B
+        FILE * qf = std::fopen(tmp_qlog, "rb");
+        CHECK(qf != nullptr, ".qlog created");
+        if (qf) {
+            std::fseek(qf, 0, SEEK_END);
+            const long sz = std::ftell(qf);
+            std::fclose(qf);
+            CHECK(sz == (long)(32 + 18 * 4 + 18 * 256 * 2), ".qlog exact byte size");
+        }
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "M4 clean shutdown");
+        std::printf("[PASS] 8b M4 sens_w4 (1/39 GU, 3/5/32 DN, 76 FWHT + 4 G64) + eval_ppl (PPL=%.4f exact, .qlog=9320B)\n", ps.ppl);
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 9: Phase 7 Edge-Case Hardening (ENG-1, ENG-2, DF-2, DF-3, HOST-2)
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 9: Phase 7 Edge-Case Hardening (ENG-1/2, DF-2/3, HOST-2) ===\n");
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const int32_t pred = target_seq_tok(kv_pos + (int32_t) t);
+                top1[t] = pred;
+                lg[(size_t) t * V + (size_t) pred] = 10.0f;
+            }
+        };
+        // DF-3: Emit hostile out-of-range sentinel 0x7FFFFFFF & -5 from DFlash2 Top-16 -> MUST clamp safely!
+        mock.df2_oracle = [&](int32_t /*kv_pos*/, uint32_t A, uint32_t /*V*/, int32_t * out_ids, float * out_vals) {
+            for (uint32_t p = 0; p < A; ++p) {
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    out_ids[p * 16 + j]  = (j == 0u) ? 0x7FFFFFFF : -5;
+                    out_vals[p * 16 + j] = 1.0f;
+                }
+            }
+        };
+        QumaEngine eng;
+        QumaEngineConfig cfg{};
+        cfg.max_ctx          = 64;
+        cfg.dflash_len       = 3;
+        cfg.dflash_tree      = true;
+        cfg.dflash_tree_temp = 1.0f;
+        cfg.dflash_depth_pen = 0.0f;
+        CHECK(eng.init(mock, tmp_w4, nullptr, cfg), "init test 9");
+        CHECK(eng.load_dflash(tmp_qdf_w8), "load dflash test 9");
+
+        // DF-3: hostile sentinel IDs must be clamped cleanly to [0, vocab)
+        QumaDraftTree hostile_tree{};
+        CHECK(eng.dflash_draft_block(10, 3, hostile_tree), "DF-3 hostile sentinel draft succeeds");
+        for (int u = 1; u < hostile_tree.N; ++u) {
+            CHECK(hostile_tree.tokens[u] >= 0 && (uint32_t) hostile_tree.tokens[u] < eng.header().vocab_size,
+                  "DF-3 drafted token strictly clamped inside [0, vocab)");
+        }
+
+        // ENG-2: generate(temperature > 0) MUST skip DFlash2 prefill mirror -> df2_kv_len() stays 0!
+        std::vector<int32_t> temp_out;
+        CHECK(eng.generate(test_prompt, 8, 0.7f, 123ULL, temp_out), "ENG-2 temp>0 generate PASS");
+        CHECK(eng.dflash_kv_len() == 0, "ENG-2 temp>0 skips DFlash2 KV mirroring (zero desync/waste!)");
+
+        // ENG-1: profile_xray(N) MUST return false when kv_len_ + N > max_ctx (zero KV OOB!)
+        std::vector<int32_t> long_prompt(62, 10);
+        int32_t ft = 0;
+        CHECK(eng.prefill(long_prompt, ft, nullptr, nullptr, false), "prefill 62 tokens @ max_ctx=64");
+        QumaXrayStats xs_oob{};
+        CHECK(!eng.profile_xray(4, xs_oob, false), "ENG-1 profile_xray(4) rejected at kv_len=62, max_ctx=64!");
+        CHECK(eng.profile_xray(2, xs_oob, false),  "ENG-1 profile_xray(2) allowed at kv_len=62, max_ctx=64!");
+
+        // HOST-2: Corrupt/hostile GGUF with absurd string length (100 GiB) returns false without bad_alloc!
+        const char * tmp_bad_gguf = "test_tmp_corrupt.gguf";
+        {
+            FILE * bf = std::fopen(tmp_bad_gguf, "wb");
+            CHECK(bf != nullptr, "create corrupt gguf");
+            if (bf) {
+                const uint32_t ver = 3u;
+                const uint64_t nt = 1ULL, nkv = 1ULL, huge_len = 100ULL << 30;
+                std::fwrite("GGUF", 1, 4, bf);
+                std::fwrite(&ver, 4, 1, bf);
+                std::fwrite(&nt,  8, 1, bf);
+                std::fwrite(&nkv, 8, 1, bf);
+                std::fwrite(&huge_len, 8, 1, bf);
+                std::fclose(bf);
+            }
+        }
+        QumaTokenizer bad_tok;
+        QumaPleReader bad_ple;
+        CHECK(!bad_tok.load_from_gguf(tmp_bad_gguf), "HOST-2 tokenizer rejects corrupt GGUF without crash");
+        CHECK(!bad_ple.open(tmp_bad_gguf),           "HOST-2 PLE reader rejects corrupt GGUF without crash");
+        std::remove(tmp_bad_gguf);
+
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "test 9 clean shutdown");
+        std::printf("[PASS] TEST 9: ENG-1 OOB guard, ENG-2 temp>0 sync, DF-2 temp=1/pen=0, DF-3 sentinel clamp, HOST-2 corrupt GGUF ALL PASS!\n");
+    }
+
+    std::remove(tmp_m3);
+    std::remove(tmp_m4);
+    std::remove(tmp_qlog);
+    std::remove(tmp_qdf_w8);
+    std::remove(tmp_qdf_w4);
+    std::remove(tmp_w4);
+    std::remove(tmp_mix);
+
+    std::printf("\n=== ENGINE MOCK SUITE SUMMARY: %s (%d failures) ===\n",
+                g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
