@@ -1,0 +1,366 @@
+{
+  "schema_version": "quma.manifest.v1",
+  "bundle_id": "qwen4-35b-a3b-gfx11-q8df2",
+  "bundle_version": "0.2.0",
+  "model_id": "qwen4-35b-a3b",
+  "display_name": "Qwen4-35B-A3B (AMD RDNA 3 / 3.5 · DFlash2 Q8_0)",
+  "created_at": "2026-12-28T00:00:00Z",
+  "target_hardware": {
+    "vendor_id": "0x1002",
+    "gfx_arches": [
+      "gfx1103",
+      "gfx1150",
+      "gfx1151",
+      "gfx1152"
+    ],
+    "min_uma_gib": 7.5,
+    "bios_target_uma_gib": 8.0,
+    "min_uma_bytes_effective": 8053063680,
+    "min_physical_ram_gib": 15.0,
+    "recommended_physical_ram_gib": 16.0,
+    "os": "windows-x64"
+  },
+  "storage_policy": {
+    "blob_store_layout": "sha256_fanout_2",
+    "blob_path_template": "blobs/sha256/{sha256[0:2]}/{sha256}",
+    "deduplicate_shared_assets": true,
+    "verify_sha256_on_download": true,
+    "verify_size_on_launch": true
+  },
+  "components": {
+    "engine": {
+      "component_id": "quma-engine-hip-gfx11",
+      "version": "0.2.0",
+      "abi_version": "0x00010000",
+      "abi_major": 1,
+      "abi_minor": 0,
+      "license": "MITNC-1.0",
+      "license_url": "https://github.com/Zenon-Chen/Quma/blob/main/LICENSE",
+      "independent_update": true,
+      "update_channel_url": "https://api.github.com/repos/Zenon-Chen/Quma/releases/latest",
+      "entry_dll": "quma_engine.dll",
+      "expected_exports": [
+        "quma_abi_version",
+        "quma_abi_capabilities",
+        "quma_status_string",
+        "quma_last_error",
+        "quma_engine_config_default",
+        "quma_gen_params_default",
+        "quma_engine_create",
+        "quma_engine_destroy",
+        "quma_engine_get_info",
+        "quma_session_reset",
+        "quma_engine_cancel",
+        "quma_generate"
+      ],
+      "files": [
+        {
+          "role": "engine_dll",
+          "filename": "quma_engine.dll",
+          "source_artifact": "engine/quma_engine.dll",
+          "offload_arches": [
+            "gfx1103",
+            "gfx1150",
+            "gfx1151",
+            "gfx1152"
+          ],
+          "size_bytes": 2719744,
+          "sha256": "45787f4b1ba1fee89c4e972523544459a56063924a9917ad4a2e23b3275f8a35",
+          "mirrors": [
+            {
+              "name": "github_releases",
+              "region": "global",
+              "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.0/quma_engine-win-x64-gfx11.dll"
+            },
+            {
+              "name": "modelscope_release_mirror",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/releases/v0.2.0/quma_engine-win-x64-gfx11.dll"
+            }
+          ]
+        }
+      ],
+      "notes": "Pure bare-metal token-IDs-in / token-IDs-out HIP engine (4-arch portable fat binary gfx1103/1150/1151/1152). Static PE imports: ONLY amdhip64_7.dll + KERNEL32.dll. Zero tokenizer or HTTP code."
+    },
+    "runtime": {
+      "component_id": "rocm-hip-win-minimal",
+      "version": "10.2.0rc2-therock",
+      "resolution_strategy": "prefer_system32_whql_else_isolated_fallback",
+      "probe_order": [
+        "system32_whql_hip7",
+        "bundle_runtime_dir_isolated",
+        "env_ROCM_PATH_bin"
+      ],
+      "system32_whql_fast_path": {
+        "probe_method": "LoadLibraryExW(L\"amdhip64_7.dll\", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32) + verify amd_comgr_3.dll present",
+        "required_system32_files": [
+          "amdhip64_7.dll",
+          "amd_comgr_3.dll"
+        ],
+        "optional_hip717_kpack_file": "rocm_kpack.dll",
+        "download_bytes": 0,
+        "verified_driver_versions": [
+          "32.0.31041.1004 (pre-kpack HIP 7: amdhip64_7.dll + amd_comgr_3.dll)",
+          "32.0.32031.5009 (HIP 7.17: amdhip64_7.dll + rocm_kpack.dll + amd_comgr_3.dll)"
+        ],
+        "verified_dll_versions": {
+          "amdhip64_7.dll": "6.2.3686.0",
+          "amd_comgr_3.dll": "3.5.0.0"
+        }
+      },
+      "isolation": {
+        "modify_global_path": false,
+        "load_method": "If system_hip7_ready: LoadLibraryExW(engine_dll, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR). Else: AddDllDirectory(bundle_runtime_dir) + LoadLibraryExW(engine_dll, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS).",
+        "critical_rule": "NEVER mix TheRock/SDK amdhip64_7.dll with System32 amd_comgr_3.dll; SDK amdhip64_7.dll dynamically loads amd_comgr.dll and fails without all 3 ROCm DLLs together."
+      },
+      "min_amd_driver_version": "32.0.31041.1004",
+      "fallback_archive": {
+        "required_when": "!preflight.system_hip7_ready",
+        "archive_filename": "runtime-therock-10.2.0-win-x64-min3.zip",
+        "size_bytes": 49802846,
+        "compressed_size_bytes_approx": 49802846,
+        "sha256": "fa728226689aa1a1c88cd6c6b6adf62deb9bc0608881e6b636114c5f009a807a",
+        "uncompressed_rocm_bytes": 144815984,
+        "uncompressed_vcredist_bytes": 732064,
+        "uncompressed_total_bytes": 145548048,
+        "license_notice_file": "THIRD_PARTY_NOTICES.txt",
+        "mirrors": [
+          {
+            "name": "github_releases",
+            "region": "global",
+            "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.0/runtime-therock-10.2.0-win-x64-min3.zip"
+          }
+        ]
+      },
+      "files": [
+        {
+          "role": "hip_runtime_dll",
+          "filename": "amdhip64_7.dll",
+          "required": false,
+          "required_when": "!preflight.system_hip7_ready",
+          "size_bytes": 17362896,
+          "license": "MIT (TheRock open-source build)",
+          "sha256": "368002211ec20f3dce4e746a2a12bad0bea7779d88566bf40fbe648eb43fae74"
+        },
+        {
+          "role": "rocm_kpack_dll",
+          "filename": "rocm_kpack.dll",
+          "required": false,
+          "required_when": "!preflight.system_hip7_ready",
+          "size_bytes": 193488,
+          "license": "MIT",
+          "sha256": "acbe8574b0e97be93b62b1442ca43a1f635b54719d19d3c2ddf4f3e33dac0a27"
+        },
+        {
+          "role": "amd_comgr_dll",
+          "filename": "amd_comgr.dll",
+          "required": false,
+          "required_when": "!preflight.system_hip7_ready",
+          "size_bytes": 127259600,
+          "license": "Apache-2.0 WITH LLVM-exception + UIUC/NCSA + zlib",
+          "sha256": "b7323744a106bf9a01aff77fcc7e87e49b76cdf9238ade8382828d9b75caa903"
+        },
+        {
+          "role": "vcredist_cpp_dll",
+          "filename": "msvcp140.dll",
+          "required": false,
+          "required_when": "!preflight.vcredist_ready",
+          "size_bytes": 557728,
+          "license": "Microsoft Visual C++ REDIST.TXT (app-local permitted)",
+          "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"
+        },
+        {
+          "role": "vcredist_crt_dll",
+          "filename": "vcruntime140.dll",
+          "required": false,
+          "required_when": "!preflight.vcredist_ready",
+          "size_bytes": 124544,
+          "license": "Microsoft Visual C++ REDIST.TXT (app-local permitted)",
+          "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"
+        },
+        {
+          "role": "vcredist_eh_dll",
+          "filename": "vcruntime140_1.dll",
+          "required": false,
+          "required_when": "!preflight.vcredist_ready",
+          "size_bytes": 49792,
+          "license": "Microsoft Visual C++ REDIST.TXT (app-local permitted)",
+          "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"
+        }
+      ]
+    },
+    "weights": {
+      "component_id": "qwen4-35b-a3b-gfx11-quma",
+      "version": "1.0.0",
+      "license": "Apache-2.0",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "format": "quma-v1",
+      "quma_magic": "QZEN4V1\\0",
+      "moe_mode": "QUMA_MOE_MIXED_4A_BASE5",
+      "arch_specific": true,
+      "arch_scope": [
+        "gfx1103",
+        "gfx1150",
+        "gfx1151",
+        "gfx1152"
+      ],
+      "files": [
+        {
+          "role": "target_model",
+          "filename": "qwen4-35b-a3b-gfx11.quma",
+          "repo_relpath": "Qwen4-35B-A3B-gfx11/qwen4-35b-a3b-gfx11.quma",
+          "size_bytes": 11341995008,
+          "sha256": "cff0b48c8bcabbe2e02ee9247ee64c5dd7ab3285bd7313ad6ab53741f936c2a7",
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/Qwen4-35B-A3B-gfx11/qwen4-35b-a3b-gfx11.quma"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/TurmpC/Quma/resolve/main/Qwen4-35B-A3B-gfx11/qwen4-35b-a3b-gfx11.quma"
+            }
+          ]
+        }
+      ]
+    },
+    "shared_assets": {
+      "deduplication_scope": "global_content_addressed",
+      "arch_specific": false,
+      "license": "Apache-2.0",
+      "assets": [
+        {
+          "asset_id": "qwen4-35b-a3b-ple-iq4_nl",
+          "role": "ple_table",
+          "required": true,
+          "filename": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+          "repo_relpath": "Qwen4-35B-A3B-engram-IQ4_NL/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "io_profile": "random_read_qd16_nvme_preferred",
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/Qwen4-35B-A3B-engram-IQ4_NL/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/TurmpC/Quma/resolve/main/Qwen4-35B-A3B-engram-IQ4_NL/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+            },
+            {
+              "name": "huggingface_upstream_unsloth",
+              "region": "global",
+              "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+            }
+          ]
+        },
+        {
+          "asset_id": "qwen4-35b-a3b-dflash2-q8_0",
+          "role": "draft_model",
+          "required": true,
+          "filename": "dflash-Qwen4-35B-A3B-Q8_0.gguf",
+          "repo_relpath": "Qwen4-35B-A3B-DFlash2/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+          "size_bytes": 431124256,
+          "sha256": "7c20e98735f923ba7b9f2457a3057f93f1c31bc8186bc017d05b5c40978322e7",
+          "vram_footprint_mib": 295,
+          "optional_alternatives": [
+            {
+              "asset_id": "qwen4-35b-a3b-dflash2-q4_0",
+              "filename": "dflash-Qwen4-35B-A3B-Q4_0.gguf",
+              "vram_footprint_mib": 161,
+              "notes": "Optional 8G UMA code-optimized drafter: frees ~134 MiB VRAM (0.26 GiB free headroom vs 0.00 GiB on Q8_0), saves 2.1-2.7 ms/round, verified up to 102.5 tok/s decode on CODE_QS."
+            }
+          ],
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/Qwen4-35B-A3B-DFlash2/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/TurmpC/Quma/resolve/main/Qwen4-35B-A3B-DFlash2/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+            },
+            {
+              "name": "modelscope_upstream_incoai",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/incoai/Qwen4-35B-A3B-DFlash2/resolve/master/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+            }
+          ]
+        },
+        {
+          "asset_id": "qwen4-tokenizer-tiktoken-canonical",
+          "role": "tokenizer_vocab",
+          "required": true,
+          "filename": "tiktoken.model",
+          "size_bytes": 4827458,
+          "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B/resolve/master/tiktoken.model"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/tiktoken.model"
+            }
+          ]
+        },
+        {
+          "asset_id": "qwen4-tokenizer-config",
+          "role": "tokenizer_config",
+          "required": true,
+          "filename": "tokenizer_config.json",
+          "size_bytes": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B/resolve/master/tokenizer_config.json"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/tokenizer_config.json"
+            }
+          ]
+        }
+      ]
+    },
+    "preset": {
+      "preset_id": "qwen4-35b-a3b-gfx11-8g-uma-q8df2",
+      "file": "../presets/qwen4-35b-a3b-gfx11.json",
+      "locked": true,
+      "inline_summary": {
+        "device_id": -1,
+        "ctx_len": 2048,
+        "draft_n": 8,
+        "draft_vocab": 0,
+        "spec_mode": "tree",
+        "tree_temp": 2.0,
+        "adapt": true,
+        "use_graph": true,
+        "prewarm_graphs": true,
+        "moe_gu_scale": 1.063,
+        "moe_dn_scale": 1.042
+      }
+    }
+  },
+  "totals": {
+    "required_download_bytes": 23300932040,
+    "required_download_gib": 21.7,
+    "runtime_fast_path_bytes": 0,
+    "runtime_fallback_zip_bytes_approx": 49802846,
+    "runtime_fallback_raw_bytes": 145548048,
+    "engine_hot_update_bytes": 2719744,
+    "shared_dedup_bytes": 11956217288
+  }
+}

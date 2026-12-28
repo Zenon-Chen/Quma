@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+//! Quma Service Shell (`quma-server.exe`):
+//!   - Owns ALL high-level serving concerns: canonical Qwen4 `tiktoken.model` BPE tokenizer,
+//!     anti-injection segment chat template, rolling UTF-8 + `<think>` + stop-string streaming
+//!     detokenizer, single-flight GPU queue, and OpenAI-compatible HTTP/SSE server.
+//!   - Dynamically loads the pure bare-metal `quma_engine.dll` via `LoadLibraryExW` + `GetProcAddress`.
+
+mod dll;
+mod server;
+mod stream;
+mod tokenizer;
+mod worker;
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use dll::{EngineLaunchConfig, QumaDll, QumaEngineInstance};
+use quma_core::blob::{validate_safe_rel_path, BlobStore};
+use quma_core::capi::*;
+use quma_core::schema::{BundleManifest, Preset};
+use server::{build_router, AppState};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokenizer::Qwen4Tokenizer;
+use tracing::{info, warn};
+use worker::WorkerHandle;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "quma-server",
+    version,
+    about = "Quma Service Shell — OpenAI-compatible HTTP/SSE server over pure bare-metal quma_engine.dll"
+)]
+struct Cli {
+    /// Path to logical bundle manifest JSON (e.g. bundles/manifests/qwen4-35b-a3b-gfx11.json)
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+
+    /// Path to locked preset JSON (auto-resolved from --manifest if omitted)
+    #[arg(long)]
+    preset: Option<PathBuf>,
+
+    /// Root directory containing weight folders (e.g. quma-weights/) or content-addressed blobs/
+    #[arg(long)]
+    weights_root: Option<PathBuf>,
+
+    /// Root directory of content-addressed Quma data store (default: same as --weights-root or '.')
+    #[arg(long)]
+    data_root: Option<PathBuf>,
+
+    /// Explicit path to quma_engine.dll (overrides manifest)
+    #[arg(long)]
+    engine: Option<PathBuf>,
+
+    /// Optional isolated HIP runtime DLL directory (passed to Win32 AddDllDirectory; omit for System32 WHQL fast path)
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+
+    /// Explicit path to .quma target model weights (overrides manifest)
+    #[arg(long)]
+    model: Option<PathBuf>,
+
+    /// Explicit path to PLE IQ4_NL .gguf_file table (REQUIRED unless --manifest resolves it or --no-ple is set)
+    #[arg(long)]
+    ple: Option<PathBuf>,
+
+    /// Explicitly allow running without PLE table (zeroes PLE embeddings — quality degraded, debug only)
+    #[arg(long)]
+    no_ple: bool,
+
+    /// Explicit path to DFlash2 draft model (.gguf / .safetensors; omit or pass "none" to disable draft)
+    #[arg(long)]
+    draft: Option<PathBuf>,
+
+    /// Explicitly disable DFlash2 speculative drafter (pure Batch=1 mode)
+    #[arg(long)]
+    no_draft: bool,
+
+    /// Explicit path to Qwen4 tiktoken.model (overrides manifest)
+    #[arg(long)]
+    tokenizer: Option<PathBuf>,
+
+    /// Optional path to tokenizer_config.json (auto-resolved from manifest blob store or sibling dir)
+    #[arg(long)]
+    tokenizer_config: Option<PathBuf>,
+
+    /// Override OpenAI /v1/models model ID
+    #[arg(long)]
+    model_id: Option<String>,
+
+    /// Override HIP GPU device ordinal (-1 = QUMA_DEVICE_AUTO selects first AMD gfx11* APU)
+    #[arg(long, allow_hyphen_values = true)]
+    device_id: Option<i32>,
+
+    /// Override context length (--ctx)
+    #[arg(long)]
+    ctx: Option<i32>,
+
+    /// Disable startup hipGraph pre-warming (`QUMA_ENGINE_FLAG_PREWARM_GRAPHS`)
+    #[arg(long)]
+    no_prewarm: bool,
+
+    /// Explicitly allow wildcard `*` CORS (default restricts to localhost origins from preset.json)
+    #[arg(long)]
+    cors_allow_all: bool,
+
+    /// Override bind host (default: 127.0.0.1 or preset server_defaults.bind_host)
+    #[arg(long)]
+    host: Option<String>,
+
+    /// Override bind port (default: 8080 or preset server_defaults.bind_port)
+    #[arg(long)]
+    port: Option<u16>,
+}
+
+fn default_builtin_preset() -> Preset {
+    serde_json::from_str(include_str!("../../../../bundles/presets/qwen4-35b-a3b-gfx11.json"))
+        .expect("embedded default preset JSON must be valid")
+}
+
+struct ResolvedPaths {
+    engine_dll: PathBuf,
+    model_path: PathBuf,
+    ple_path: Option<PathBuf>,
+    draft_path: Option<PathBuf>,
+    tokenizer_path: PathBuf,
+    tokenizer_config_path: Option<PathBuf>,
+    preset: Preset,
+    bundle_id: String,
+    model_id: String,
+}
+
+/// Safely resolve a manifest-relative preset path (allowing only same-dir or sibling `../presets/<file>`).
+fn resolve_manifest_preset_path(manifest_path: &Path, preset_rel: &str) -> Result<PathBuf> {
+    let man_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let normalized = preset_rel.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("../") {
+        // Allow exactly one `../` (e.g. `../presets/qwen4-35b-a3b-gfx11.json`) with safe remainder
+        let clean = validate_safe_rel_path(rest)?;
+        let parent = man_dir.parent().unwrap_or(man_dir);
+        return Ok(parent.join(clean));
+    }
+    let clean = validate_safe_rel_path(&normalized)?;
+    Ok(man_dir.join(clean))
+}
+
+fn resolve_inputs(cli: &Cli) -> Result<ResolvedPaths> {
+    let manifest_opt = match &cli.manifest {
+        Some(p) => Some((p.clone(), BundleManifest::load(p)?)),
+        None => None,
+    };
+
+    let data_root = cli
+        .data_root
+        .clone()
+        .or_else(|| cli.weights_root.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let store = BlobStore::new(&data_root);
+    let weights_root_ref = cli.weights_root.as_deref();
+
+    // 1. Preset resolution: explicit --preset > manifest relative preset > embedded default
+    let preset = if let Some(p) = &cli.preset {
+        Preset::load(p)?
+    } else if let Some((man_path, man)) = &manifest_opt {
+        let candidate = resolve_manifest_preset_path(man_path, &man.components.preset.file)?;
+        if candidate.is_file() {
+            Preset::load(&candidate)?
+        } else {
+            warn!(
+                "Manifest preset '{}' not found; falling back to built-in default preset",
+                candidate.display()
+            );
+            default_builtin_preset()
+        }
+    } else {
+        default_builtin_preset()
+    };
+
+    // 2. Engine DLL (NEVER resolve extensionless blobs/sha256/<hex> because Win32 LoadLibraryExW
+    //    auto-appends '.dll' and fails with error 126; prefer materialized engines/<bundle>/<ver>/<dll>!)
+    let engine_dll = if let Some(p) = &cli.engine {
+        p.clone()
+    } else if let Some((man_path, man)) = &manifest_opt {
+        let mut found = None;
+        if let Some(ef) = man.engine_file() {
+            // 2a. Materialized `<data_root>/engines/<bundle_id>/<engine_ver>/<filename>`
+            if let Ok(mat_p) = store.engine_dll_path(
+                &man.bundle_id,
+                &man.components.engine.version,
+                &ef.filename,
+            ) {
+                if mat_p.is_file() {
+                    found = Some(mat_p);
+                }
+            }
+            // 2b. Materialized `<data_root>/engines/<component_id>/<engine_ver>/<filename>`
+            if found.is_none() {
+                if let Ok(mat_p) = store.engine_dll_path(
+                    &man.components.engine.component_id,
+                    &man.components.engine.version,
+                    &ef.filename,
+                ) {
+                    if mat_p.is_file() {
+                        found = Some(mat_p);
+                    }
+                }
+            }
+            // 2c. Repo-relative `source_artifact` (e.g. `engine/quma_engine.dll`)
+            if found.is_none() {
+                if let Some(src) = &ef.source_artifact {
+                    if let Ok(safe_src) = validate_safe_rel_path(src) {
+                        if let Some(repo_root) = man_path
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .and_then(|p| p.parent())
+                        {
+                            let p = repo_root.join(&safe_src);
+                            if p.is_file() {
+                                found = Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found.unwrap_or_else(|| PathBuf::from("engine/quma_engine.dll"))
+    } else {
+        bail!("missing required --engine <quma_engine.dll> (or provide --manifest)");
+    };
+
+    // 3. Target model .quma
+    let model_path = if let Some(p) = &cli.model {
+        p.clone()
+    } else if let Some((_, man)) = &manifest_opt {
+        let wf = man
+            .weight_file()
+            .context("manifest missing weights.files[0]")?;
+        store
+            .resolve_asset(
+                &wf.sha256,
+                wf.repo_relpath.as_deref(),
+                &wf.filename,
+                weights_root_ref,
+            )
+            .with_context(|| {
+                format!(
+                    "could not locate target weights '{}' in blob store '{}' or weights-root '{:?}'",
+                    wf.filename,
+                    data_root.display(),
+                    weights_root_ref
+                )
+            })?
+    } else {
+        bail!("missing required --model <.quma> (or provide --manifest)");
+    };
+
+    // 4. PLE table (required unless --no-ple is explicitly set)
+    let ple_path = if cli.no_ple {
+        warn!("--no-ple set: running WITHOUT PLE table (PLE embeddings zeroed; output quality degraded!)");
+        None
+    } else if let Some(p) = &cli.ple {
+        Some(p.clone())
+    } else if let Some((_, man)) = &manifest_opt {
+        if let Some(pa) = man.shared_asset_by_role("ple_table") {
+            let resolved = store.resolve_asset(
+                &pa.sha256,
+                pa.repo_relpath.as_deref(),
+                &pa.filename,
+                weights_root_ref,
+            );
+            if resolved.is_none() && pa.required {
+                bail!(
+                    "could not locate required PLE table '{}' under data-root '{}' or weights-root '{:?}'",
+                    pa.filename,
+                    data_root.display(),
+                    weights_root_ref
+                );
+            }
+            resolved
+        } else {
+            bail!("manifest has no ple_table asset; pass --ple <path> or --no-ple");
+        }
+    } else {
+        bail!("missing required --ple <Qwen4-35B-A3B-engram-IQ4_NL.gguf_file> (pass --no-ple only for debug runs)");
+    };
+
+    // 5. Draft model (DFlash2)
+    let draft_path = if cli.no_draft {
+        None
+    } else if let Some(p) = &cli.draft {
+        if p.to_string_lossy().eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(p.clone())
+        }
+    } else if let Some((_, man)) = &manifest_opt {
+        man.shared_asset_by_role("draft_model").and_then(|da| {
+            store.resolve_asset(
+                &da.sha256,
+                da.repo_relpath.as_deref(),
+                &da.filename,
+                weights_root_ref,
+            )
+        })
+    } else {
+        None
+    };
+
+    // 6. Tokenizer (`tiktoken.model`)
+    let tokenizer_path = if let Some(p) = &cli.tokenizer {
+        p.clone()
+    } else if let Some((_, man)) = &manifest_opt {
+        let ta = man
+            .shared_asset_by_role("tokenizer_vocab")
+            .context("manifest missing shared_assets role=tokenizer_vocab")?;
+        store
+            .resolve_asset(
+                &ta.sha256,
+                ta.repo_relpath.as_deref(),
+                &ta.filename,
+                weights_root_ref,
+            )
+            .with_context(|| {
+                format!(
+                    "could not locate '{}' (pass --tokenizer <path> or install into blob store)",
+                    ta.filename
+                )
+            })?
+    } else {
+        bail!("missing required --tokenizer <tiktoken.model> (or provide --manifest)");
+    };
+
+    // 7. Tokenizer config (`--tokenizer-config` > manifest blob store > sibling file)
+    let tokenizer_config_path = cli
+        .tokenizer_config
+        .clone()
+        .or_else(|| {
+            manifest_opt.as_ref().and_then(|(_, man)| {
+                man.shared_asset_by_role("tokenizer_config").and_then(|tc| {
+                    store.resolve_asset(
+                        &tc.sha256,
+                        tc.repo_relpath.as_deref(),
+                        &tc.filename,
+                        weights_root_ref,
+                    )
+                })
+            })
+        })
+        .or_else(|| {
+            let sibling = tokenizer_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("tokenizer_config.json");
+            if sibling.is_file() {
+                Some(sibling)
+            } else {
+                None
+            }
+        });
+
+    let bundle_id = manifest_opt
+        .as_ref()
+        .map(|(_, m)| m.bundle_id.clone())
+        .unwrap_or_else(|| preset.bundle_id.clone());
+    let model_id = cli
+        .model_id
+        .clone()
+        .or_else(|| manifest_opt.as_ref().map(|(_, m)| m.model_id.clone()))
+        .unwrap_or_else(|| preset.model_id.clone());
+
+    Ok(ResolvedPaths {
+        engine_dll,
+        model_path,
+        ple_path,
+        draft_path,
+        tokenizer_path,
+        tokenizer_config_path,
+        preset,
+        bundle_id,
+        model_id,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let resolved = resolve_inputs(&cli)?;
+
+    let t0 = Instant::now();
+    info!(
+        "Loading Qwen4 tiktoken vocabulary from '{}'...",
+        resolved.tokenizer_path.display()
+    );
+    let tokenizer = Arc::new(Qwen4Tokenizer::from_tiktoken_file(
+        &resolved.tokenizer_path,
+        resolved.tokenizer_config_path.as_deref(),
+    )?);
+    info!(
+        "Tokenizer ready: {} base + {} reserved = {} vocab ({:.0} ms)",
+        tokenizer.num_base_tokens(),
+        tokenizer.vocab_size() - tokenizer.num_base_tokens(),
+        tokenizer.vocab_size(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+
+    info!(
+        "Loading pure engine DLL '{}' (runtime_dir={:?})...",
+        resolved.engine_dll.display(),
+        cli.runtime_dir
+    );
+    let dll = QumaDll::load(&resolved.engine_dll, cli.runtime_dir.as_deref())?;
+
+    let ctx_len = cli.ctx.unwrap_or(resolved.preset.engine_config.ctx_len);
+    let device_id = cli
+        .device_id
+        .unwrap_or(resolved.preset.engine_config.device_id);
+    let spec_mode = if resolved.draft_path.is_none() {
+        QUMA_SPEC_DISABLED
+    } else {
+        resolved.preset.spec_mode_i32()
+    };
+
+    let mut engine_flags = resolved.preset.engine_config.engine_flags;
+    if resolved.preset.engine_config.prewarm_graphs && !cli.no_prewarm {
+        engine_flags |= QUMA_ENGINE_FLAG_PREWARM_GRAPHS;
+    }
+
+    let eng_cfg = EngineLaunchConfig {
+        model_path: resolved.model_path.to_string_lossy().into_owned(),
+        ple_path: resolved
+            .ple_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        draft_path: resolved
+            .draft_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        device_id,
+        ctx_len,
+        draft_n: resolved.preset.engine_config.draft_n,
+        draft_vocab: resolved.preset.engine_config.draft_vocab,
+        spec_mode,
+        adapt: resolved.preset.engine_config.adapt,
+        use_graph: resolved.preset.engine_config.use_graph,
+        log_level: resolved.preset.log_level_i32(),
+        tree_temp: resolved.preset.engine_config.tree_temp,
+        moe_gu_scale: resolved.preset.engine_config.moe_gu_scale,
+        moe_dn_scale: resolved.preset.engine_config.moe_dn_scale,
+        flags: engine_flags,
+    };
+
+    info!(
+        "Initializing engine (device_id={}, model='{}', ple={:?}, draft={:?}, ctx={}, prewarm={})...",
+        eng_cfg.device_id,
+        eng_cfg.model_path,
+        eng_cfg.ple_path,
+        eng_cfg.draft_path,
+        eng_cfg.ctx_len,
+        (eng_cfg.flags & QUMA_ENGINE_FLAG_PREWARM_GRAPHS) != 0
+    );
+    let engine = QumaEngineInstance::create(dll, &eng_cfg)?;
+    let max_queue = resolved.preset.server_defaults.max_queued_requests;
+    let (worker, gpu_thread) = WorkerHandle::spawn(engine, Arc::clone(&tokenizer), max_queue)?;
+
+    let host = cli
+        .host
+        .unwrap_or_else(|| resolved.preset.server_defaults.bind_host.clone());
+    let port = cli
+        .port
+        .unwrap_or(resolved.preset.server_defaults.bind_port);
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .with_context(|| format!("invalid bind address '{host}:{port}'"))?;
+
+    let created_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let state = AppState {
+        worker: worker.clone(),
+        tokenizer,
+        preset: Arc::new(resolved.preset),
+        model_id: resolved.model_id.clone(),
+        bundle_id: resolved.bundle_id.clone(),
+        started_at: Instant::now(),
+        created_ts,
+        cors_allow_all: cli.cors_allow_all,
+    };
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind HTTP server to {addr}"))?;
+
+    info!(
+        "Quma Service Shell listening on http://{addr}/v1 (model='{}', bundle='{}')",
+        resolved.model_id, resolved.bundle_id
+    );
+
+    let worker_for_sig = worker.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Ctrl+C received — cancelling active inference and draining server...");
+            worker_for_sig.cancel_active();
+        })
+        .await?;
+
+    // Explicitly tear down QumaEngineInstance BEFORE FreeLibrary() on process exit
+    worker.shutdown().await;
+    if let Err(e) = gpu_thread.join() {
+        warn!("GPU worker thread exited with panic payload: {e:?}");
+    }
+    info!("Quma Service Shell stopped cleanly.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_cli() -> Cli {
+        Cli {
+            manifest: None,
+            preset: None,
+            weights_root: None,
+            data_root: None,
+            engine: None,
+            runtime_dir: None,
+            model: None,
+            ple: None,
+            no_ple: false,
+            draft: None,
+            no_draft: false,
+            tokenizer: None,
+            tokenizer_config: None,
+            model_id: None,
+            device_id: None,
+            ctx: None,
+            no_prewarm: false,
+            cors_allow_all: false,
+            host: None,
+            port: None,
+        }
+    }
+
+    #[test]
+    fn resolve_manifest_and_preset_defaults() {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let manifest = repo.join("bundles/manifests/qwen4-35b-a3b-gfx11.json");
+        let weights = PathBuf::from(
+            r"C:\Users\Z13\.minimax\sessions\mvs_696d8f88418d4789a05ba49cb9f0e92b\workspace\quma-weights",
+        );
+        let tok = PathBuf::from(r"D:\models\qwen4\bf16\tiktoken.model");
+        if !weights.is_dir() || !tok.is_file() {
+            return;
+        }
+        let mut cli = empty_cli();
+        cli.manifest = Some(manifest);
+        cli.weights_root = Some(weights);
+        cli.tokenizer = Some(tok);
+
+        let r = resolve_inputs(&cli).expect("resolve_inputs should locate repo engine + weights");
+        assert!(r.engine_dll.is_file(), "engine_dll={:?}", r.engine_dll);
+        assert_eq!(r.engine_dll.extension().and_then(|s| s.to_str()), Some("dll"));
+        assert!(r.model_path.is_file());
+        assert!(r.ple_path.as_ref().unwrap().is_file());
+        assert!(r.draft_path.as_ref().unwrap().is_file());
+        assert_eq!(r.preset.engine_config.ctx_len, 2048);
+        assert_eq!(r.preset.engine_config.device_id, QUMA_DEVICE_AUTO);
+        assert!(r.preset.engine_config.prewarm_graphs);
+        assert_eq!(r.model_id, "qwen4-35b-a3b");
+    }
+
+    #[test]
+    fn explicit_mode_requires_ple_unless_no_ple_flag_set() {
+        let mut cli = empty_cli();
+        cli.engine = Some(PathBuf::from("engine/quma_engine.dll"));
+        cli.model = Some(PathBuf::from("model.quma"));
+        cli.tokenizer = Some(PathBuf::from("tiktoken.model"));
+        let err = resolve_inputs(&cli).err().expect("missing --ple must error");
+        assert!(err.to_string().contains("--ple"), "err={err}");
+
+        cli.no_ple = true;
+        cli.no_draft = true;
+        let ok = resolve_inputs(&cli).expect("--no-ple should allow explicit debug mode");
+        assert!(ok.ple_path.is_none());
+        assert!(ok.draft_path.is_none());
+    }
+
+    #[test]
+    fn resolve_manifest_preset_rejects_traversal() {
+        let man = Path::new("bundles/manifests/m.json");
+        assert!(resolve_manifest_preset_path(man, "../presets/p.json").is_ok());
+        assert!(resolve_manifest_preset_path(man, "../../evil.json").is_err());
+        assert!(resolve_manifest_preset_path(man, r"C:\evil.json").is_err());
+    }
+}

@@ -1,10 +1,13 @@
 # Build output
 engine/quma-cli.exe
+shell/target/
 *.exe
 *.dll
 *.lib
 *.obj
 *.o
+*.pdb
+*.exp
 
 # Editors and OS
 .vs/

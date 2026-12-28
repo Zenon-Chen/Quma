@@ -1,0 +1,98 @@
+{
+  "schema_version": "quma.preset.v1",
+  "preset_id": "qwen4-35b-a3b-gfx11-8g-uma-q8df2",
+  "bundle_id": "qwen4-35b-a3b-gfx11-q8df2",
+  "model_id": "qwen4-35b-a3b",
+  "locked": true,
+  "description": "Hardware-locked optimal configuration for Qwen4-35B-A3B (.quma mixed 4A/Base5) + IQ4_NL PLE + Q8_0 DFlash2 on AMD RDNA 3 / 3.5 APUs with 8 GiB BIOS UMA.",
+  "engine_config": {
+    "capi_struct": "QumaEngineConfig",
+    "capi_abi_version": "0x00010000",
+    "device_id": -1,
+    "ctx_len": 2048,
+    "draft_n": 8,
+    "draft_vocab": 0,
+    "spec_mode": "tree",
+    "spec_mode_enum": 0,
+    "adapt": true,
+    "use_graph": true,
+    "prewarm_graphs": true,
+    "log_level": "warn",
+    "log_level_enum": 2,
+    "tree_temp": 2.0,
+    "moe_gu_scale": 1.063,
+    "moe_dn_scale": 1.042,
+    "engine_flags": 0
+  },
+  "tokenizer_config": {
+    "owned_by": "service_shell",
+    "protocol": "qwen4_segment_tiktoken",
+    "vocab_size": 248320,
+    "base_vocab_size": 248044,
+    "reserved_special_slots": 276,
+    "pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "eos_token_ids": [
+      248046,
+      248044
+    ],
+    "pad_token_id": 248044,
+    "control_token_ids": {
+      "endoftext": 248044,
+      "im_start": 248045,
+      "im_end": 248046,
+      "vision_start": 248053,
+      "vision_end": 248054,
+      "image_pad": 248056,
+      "video_pad": 248057,
+      "tool_call_start": 248058,
+      "tool_call_end": 248059,
+      "think_start": 248068,
+      "think_end": 248069
+    },
+    "chat_protocol": {
+      "default_reasoning_effort": "high",
+      "supported_reasoning_efforts": [
+        "xhigh",
+        "high",
+        "low",
+        "off"
+      ],
+      "default_preserve_thinking": true,
+      "anti_injection_data_segments": true,
+      "canonicalize_historical_assistant_whitespace": true,
+      "think_prefill_no_padding_newline": true,
+      "expose_reasoning_field": "reasoning_content",
+      "skip_special_tokens_in_text": true
+    }
+  },
+  "generation_defaults": {
+    "capi_struct": "QumaGenParams",
+    "max_new_tokens": 1024,
+    "greedy": true,
+    "gen_flags": 1,
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "seed": 0,
+    "include_stop_token": false,
+    "use_default_eos": true,
+    "stop_token_ids": [
+      248046,
+      248044
+    ],
+    "default_stop_strings": []
+  },
+  "server_defaults": {
+    "bind_host": "127.0.0.1",
+    "bind_port": 8080,
+    "cors_allow_origins": [
+      "http://localhost:*",
+      "http://127.0.0.1:*"
+    ],
+    "max_concurrent_gpu_executions": 1,
+    "max_queued_requests": 8,
+    "request_timeout_sec": 300,
+    "sse_heartbeat_sec": 15,
+    "prefix_reuse_enabled": true
+  }
+}

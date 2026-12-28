@@ -46,12 +46,16 @@ if not defined KITSVER (
 
 set "PATH=%ROCM_PATH%\lib\llvm\bin;%ROCM_PATH%\bin;%KITSDIR%\%KITSVER%\x64;%PATH%"
 set "ARCHS=--offload-arch=gfx1103 --offload-arch=gfx1150 --offload-arch=gfx1151 --offload-arch=gfx1152"
-set "HIP_FLAGS=-x hip -O3 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -Wno-unused-value %ARCHS% --rocm-path=%ROCM_PATH% --rocm-device-lib-path=%ROCM_PATH%\lib\llvm\amdgcn\bitcode -I %ROCM_PATH%\include -L %ROCM_PATH%\lib -lamdhip64"
+set "HIP_FLAGS=-x hip -O3 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -Wno-unused-value %ARCHS% --rocm-path="%ROCM_PATH%" --rocm-device-lib-path="%ROCM_PATH%\lib\llvm\amdgcn\bitcode" -I "%ROCM_PATH%\include" -L "%ROCM_PATH%\lib" -lamdhip64"
 
 echo [Quma] ROCm: %ROCM_PATH%
 echo [Quma] Windows Kits: %KITSVER%
 echo [Quma] Building quma-cli.exe for gfx1103 / gfx1150 / gfx1151 / gfx1152 ...
 clang++ %HIP_FLAGS% -o "%~dp0engine\quma-cli.exe" "%~dp0engine\quma_engine.cu"
+if errorlevel 1 exit /b 1
+
+echo [Quma] Building quma_engine.dll for gfx1103 / gfx1150 / gfx1151 / gfx1152 ...
+clang++ -shared %HIP_FLAGS% -o "%~dp0engine\quma_engine.dll" "%~dp0engine\quma_engine_dll.cu"
 if errorlevel 1 exit /b 1
 
 echo [Quma] Build complete!

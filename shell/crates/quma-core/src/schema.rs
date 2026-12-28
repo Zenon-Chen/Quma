@@ -1,0 +1,761 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+//! Serde schemas for Quma catalog, logical bundle manifests, locked presets,
+//! and Win32 DXGI hardware preflight probe reports.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+// ============================================================================
+// 1. Hardware Catalog (`bundles/catalog.json`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Catalog {
+    pub schema_version: String,
+    pub catalog_revision: String,
+    #[serde(default)]
+    pub min_launcher_version: String,
+    #[serde(default)]
+    pub mirrors: HashMap<String, CatalogMirror>,
+    pub host_requirements: HostRequirements,
+    pub hardware_profiles: Vec<HardwareProfile>,
+    #[serde(default)]
+    pub preflight_diagnostics: HashMap<String, PreflightDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogMirror {
+    pub base_url: String,
+    pub region: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostRequirements {
+    pub os: String,
+    pub arch: String,
+    pub os_min_build_recommended: u32,
+    pub os_min_build_warn_floor: u32,
+    pub os_hard_min_build: u32,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareProfile {
+    pub profile_id: String,
+    pub status: String,
+    pub priority: i32,
+    pub family: String,
+    #[serde(rename = "match")]
+    pub matcher: HardwareMatch,
+    #[serde(default)]
+    pub diagnostic_code: Option<String>,
+    #[serde(default)]
+    pub recommended_bundles: Vec<RecommendedBundle>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareMatch {
+    pub vendor_id: String,
+    #[serde(default)]
+    pub pci_device_ids: Vec<String>,
+    #[serde(default)]
+    pub gfx_arches: Vec<String>,
+    #[serde(default)]
+    pub pci_id_labels: HashMap<String, String>,
+    #[serde(default)]
+    pub min_uma_gib: Option<f64>,
+    #[serde(default)]
+    pub bios_target_uma_gib: Option<f64>,
+    #[serde(default)]
+    pub min_uma_bytes_effective: Option<u64>,
+    #[serde(default)]
+    pub max_uma_bytes_exclusive: Option<u64>,
+    #[serde(default)]
+    pub min_physical_ram_gib: Option<f64>,
+    #[serde(default)]
+    pub recommended_physical_ram_gib: Option<f64>,
+    #[serde(default)]
+    pub min_os_visible_ram_gib: Option<f64>,
+    #[serde(default)]
+    pub min_disk_free_gib: Option<f64>,
+    #[serde(default)]
+    pub prefer_ssd_nvme: Option<bool>,
+    #[serde(default)]
+    pub os_min_build: Option<u32>,
+    #[serde(default)]
+    pub os_recommended_build: Option<u32>,
+    #[serde(default)]
+    pub min_amd_driver_version: Option<String>,
+    #[serde(default)]
+    pub memory_gate_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecommendedBundle {
+    pub bundle_id: String,
+    pub role: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub manifest_path: Option<String>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub hip_gpu_alloc_gib: Option<f64>,
+    #[serde(default)]
+    pub disk_footprint_gib: Option<f64>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightDiagnostic {
+    pub severity: String,
+    pub title_zh: String,
+    pub title_en: String,
+    pub message_zh: String,
+    pub message_en: String,
+    #[serde(default)]
+    pub remediation_zh: Vec<String>,
+    #[serde(default)]
+    pub remediation_en: Vec<String>,
+    #[serde(default)]
+    pub docs_url: Option<String>,
+}
+
+impl Catalog {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        let text = fs::read_to_string(p)
+            .with_context(|| format!("failed to read catalog JSON: {}", p.display()))?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse catalog JSON: {}", p.display()))
+    }
+
+    /// Match a probed GPU + UMA byte count against ordered `hardware_profiles`.
+    pub fn match_gpu(&self, vendor_id: &str, device_id: &str, uma_bytes: u64) -> Option<&HardwareProfile> {
+        self.match_gpu_with_arch(vendor_id, device_id, None, uma_bytes)
+    }
+
+    /// Match a probed GPU against ordered `hardware_profiles` using PCI Device ID
+    /// (or optional `gfx_arch` fallback for unlisted OEM SKUs).
+    pub fn match_gpu_with_arch(
+        &self,
+        vendor_id: &str,
+        device_id: &str,
+        gfx_arch: Option<&str>,
+        uma_bytes: u64,
+    ) -> Option<&HardwareProfile> {
+        let mut profiles: Vec<&HardwareProfile> = self.hardware_profiles.iter().collect();
+        profiles.sort_by(|a, b| b.priority.cmp(&a.priority));
+
+        for p in profiles {
+            if !p.matcher.vendor_id.eq_ignore_ascii_case(vendor_id) {
+                continue;
+            }
+            let pci_hit = !p.matcher.pci_device_ids.is_empty()
+                && p.matcher
+                    .pci_device_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(device_id));
+            let arch_hit = gfx_arch.map_or(false, |a| {
+                p.matcher
+                    .gfx_arches
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(a))
+            });
+            if !p.matcher.pci_device_ids.is_empty() && !pci_hit && !arch_hit {
+                continue;
+            }
+            if let Some(min_b) = p.matcher.min_uma_bytes_effective {
+                if uma_bytes < min_b {
+                    continue;
+                }
+            }
+            if let Some(max_b) = p.matcher.max_uma_bytes_exclusive {
+                if uma_bytes >= max_b {
+                    continue;
+                }
+            }
+            return Some(p);
+        }
+        None
+    }
+}
+
+// ============================================================================
+// 2. Logical Inference Bundle Manifest (`bundles/manifests/*.json`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleManifest {
+    pub schema_version: String,
+    pub bundle_id: String,
+    pub bundle_version: String,
+    pub model_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    pub target_hardware: TargetHardware,
+    #[serde(default)]
+    pub storage_policy: Option<StoragePolicy>,
+    pub components: ManifestComponents,
+    #[serde(default)]
+    pub totals: Option<ManifestTotals>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetHardware {
+    pub vendor_id: String,
+    pub gfx_arches: Vec<String>,
+    pub min_uma_gib: f64,
+    #[serde(default)]
+    pub bios_target_uma_gib: Option<f64>,
+    #[serde(default)]
+    pub min_uma_bytes_effective: Option<u64>,
+    pub min_physical_ram_gib: f64,
+    #[serde(default)]
+    pub recommended_physical_ram_gib: Option<f64>,
+    pub os: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoragePolicy {
+    pub blob_store_layout: String,
+    pub blob_path_template: String,
+    #[serde(default)]
+    pub deduplicate_shared_assets: bool,
+    #[serde(default)]
+    pub verify_sha256_on_download: bool,
+    #[serde(default)]
+    pub verify_size_on_launch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestComponents {
+    pub engine: EngineComponent,
+    pub runtime: RuntimeComponent,
+    pub weights: WeightsComponent,
+    pub shared_assets: SharedAssetsComponent,
+    pub preset: PresetRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirrorSpec {
+    pub name: String,
+    pub region: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetFile {
+    pub role: String,
+    pub filename: String,
+    #[serde(default)]
+    pub source_artifact: Option<String>,
+    #[serde(default)]
+    pub repo_relpath: Option<String>,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default)]
+    pub required_when: Option<String>,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<MirrorSpec>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineComponent {
+    pub component_id: String,
+    pub version: String,
+    pub abi_version: String,
+    pub abi_major: u32,
+    pub abi_minor: u32,
+    pub license: String,
+    #[serde(default)]
+    pub independent_update: bool,
+    pub entry_dll: String,
+    #[serde(default)]
+    pub expected_exports: Vec<String>,
+    pub files: Vec<AssetFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeComponent {
+    pub component_id: String,
+    pub version: String,
+    pub resolution_strategy: String,
+    #[serde(default)]
+    pub probe_order: Vec<String>,
+    #[serde(default)]
+    pub system32_whql_fast_path: Option<System32FastPath>,
+    #[serde(default)]
+    pub fallback_archive: Option<FallbackArchive>,
+    #[serde(default)]
+    pub files: Vec<AssetFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct System32FastPath {
+    #[serde(default)]
+    pub probe_method: Option<String>,
+    #[serde(default)]
+    pub required_system32_files: Vec<String>,
+    #[serde(default)]
+    pub optional_hip717_kpack_file: Option<String>,
+    #[serde(default)]
+    pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FallbackArchive {
+    pub required_when: String,
+    pub archive_filename: String,
+    #[serde(default)]
+    pub compressed_size_bytes_approx: u64,
+    #[serde(default)]
+    pub uncompressed_rocm_bytes: u64,
+    #[serde(default)]
+    pub uncompressed_vcredist_bytes: u64,
+    #[serde(default)]
+    pub uncompressed_total_bytes: u64,
+    #[serde(default)]
+    pub license_notice_file: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<MirrorSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeightsComponent {
+    pub component_id: String,
+    pub version: String,
+    pub license: String,
+    pub format: String,
+    #[serde(default)]
+    pub arch_scope: Vec<String>,
+    pub files: Vec<AssetFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedAssetsComponent {
+    pub deduplication_scope: String,
+    pub license: String,
+    pub assets: Vec<SharedAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedAsset {
+    pub asset_id: String,
+    pub role: String,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    pub filename: String,
+    #[serde(default)]
+    pub repo_relpath: Option<String>,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub mirrors: Vec<MirrorSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetRef {
+    pub preset_id: String,
+    pub file: String,
+    #[serde(default = "default_true")]
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestTotals {
+    pub required_download_bytes: u64,
+    pub required_download_gib: f64,
+    #[serde(default)]
+    pub runtime_fast_path_bytes: u64,
+    #[serde(default)]
+    pub runtime_fallback_zip_bytes_approx: u64,
+    #[serde(default)]
+    pub runtime_fallback_raw_bytes: u64,
+    #[serde(default)]
+    pub engine_hot_update_bytes: u64,
+    #[serde(default)]
+    pub shared_dedup_bytes: u64,
+}
+
+impl BundleManifest {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        let text = fs::read_to_string(p)
+            .with_context(|| format!("failed to read manifest JSON: {}", p.display()))?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse manifest JSON: {}", p.display()))
+    }
+
+    pub fn shared_asset_by_role(&self, role: &str) -> Option<&SharedAsset> {
+        self.components.shared_assets.assets.iter().find(|a| a.role == role)
+    }
+
+    pub fn weight_file(&self) -> Option<&AssetFile> {
+        self.components.weights.files.first()
+    }
+
+    pub fn engine_file(&self) -> Option<&AssetFile> {
+        self.components.engine.files.first()
+    }
+}
+
+// ============================================================================
+// 3. Locked Hardware Preset (`bundles/presets/*.json`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Preset {
+    pub schema_version: String,
+    pub preset_id: String,
+    pub bundle_id: String,
+    pub model_id: String,
+    #[serde(default = "default_true")]
+    pub locked: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub engine_config: EnginePresetConfig,
+    pub tokenizer_config: TokenizerPresetConfig,
+    pub generation_defaults: GenerationDefaults,
+    pub server_defaults: ServerDefaults,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnginePresetConfig {
+    #[serde(default = "default_device_auto")]
+    pub device_id: i32,
+    pub ctx_len: i32,
+    pub draft_n: i32,
+    pub draft_vocab: i32,
+    pub spec_mode: String,
+    #[serde(default)]
+    pub spec_mode_enum: i32,
+    pub adapt: bool,
+    pub use_graph: bool,
+    #[serde(default = "default_true")]
+    pub prewarm_graphs: bool,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default = "default_log_level_enum")]
+    pub log_level_enum: i32,
+    pub tree_temp: f32,
+    pub moe_gu_scale: f32,
+    pub moe_dn_scale: f32,
+    #[serde(default)]
+    pub engine_flags: u32,
+}
+
+fn default_device_auto() -> i32 {
+    crate::capi::QUMA_DEVICE_AUTO
+}
+
+fn default_log_level() -> String {
+    "warn".to_string()
+}
+
+fn default_log_level_enum() -> i32 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenizerPresetConfig {
+    pub protocol: String,
+    pub vocab_size: usize,
+    pub base_vocab_size: usize,
+    pub reserved_special_slots: usize,
+    pub pretokenize_regex: String,
+    pub eos_token_ids: Vec<i32>,
+    pub pad_token_id: i32,
+    pub control_token_ids: ControlTokenIds,
+    pub chat_protocol: ChatProtocolConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlTokenIds {
+    pub endoftext: i32,
+    pub im_start: i32,
+    pub im_end: i32,
+    pub vision_start: i32,
+    pub vision_end: i32,
+    pub image_pad: i32,
+    pub video_pad: i32,
+    pub tool_call_start: i32,
+    pub tool_call_end: i32,
+    pub think_start: i32,
+    pub think_end: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatProtocolConfig {
+    pub default_reasoning_effort: String,
+    #[serde(default)]
+    pub supported_reasoning_efforts: Vec<String>,
+    #[serde(default = "default_true")]
+    pub default_preserve_thinking: bool,
+    #[serde(default = "default_true")]
+    pub anti_injection_data_segments: bool,
+    #[serde(default = "default_true")]
+    pub canonicalize_historical_assistant_whitespace: bool,
+    #[serde(default = "default_true")]
+    pub think_prefill_no_padding_newline: bool,
+    #[serde(default = "default_reasoning_field")]
+    pub expose_reasoning_field: String,
+    #[serde(default = "default_true")]
+    pub skip_special_tokens_in_text: bool,
+}
+
+fn default_reasoning_field() -> String {
+    "reasoning_content".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationDefaults {
+    pub max_new_tokens: i32,
+    #[serde(default = "default_true")]
+    pub greedy: bool,
+    #[serde(default = "default_gen_flags")]
+    pub gen_flags: u32,
+    #[serde(default)]
+    pub temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    #[serde(default)]
+    pub top_k: i32,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default)]
+    pub include_stop_token: bool,
+    #[serde(default = "default_true")]
+    pub use_default_eos: bool,
+    #[serde(default)]
+    pub stop_token_ids: Vec<i32>,
+    #[serde(default)]
+    pub default_stop_strings: Vec<String>,
+}
+
+fn default_gen_flags() -> u32 {
+    crate::capi::QUMA_GEN_FLAG_GREEDY
+}
+
+fn default_top_p() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerDefaults {
+    pub bind_host: String,
+    pub bind_port: u16,
+    #[serde(default)]
+    pub cors_allow_origins: Vec<String>,
+    #[serde(default = "default_one")]
+    pub max_concurrent_gpu_executions: usize,
+    #[serde(default = "default_queue")]
+    pub max_queued_requests: usize,
+    #[serde(default = "default_timeout")]
+    pub request_timeout_sec: u64,
+    #[serde(default = "default_heartbeat")]
+    pub sse_heartbeat_sec: u64,
+    #[serde(default = "default_true")]
+    pub prefix_reuse_enabled: bool,
+}
+
+fn default_one() -> usize {
+    1
+}
+fn default_queue() -> usize {
+    8
+}
+fn default_timeout() -> u64 {
+    300
+}
+fn default_heartbeat() -> u64 {
+    15
+}
+
+impl Preset {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        let text = fs::read_to_string(p)
+            .with_context(|| format!("failed to read preset JSON: {}", p.display()))?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse preset JSON: {}", p.display()))
+    }
+
+    pub fn spec_mode_i32(&self) -> i32 {
+        match self.engine_config.spec_mode.to_ascii_lowercase().as_str() {
+            "tree" => crate::capi::QUMA_SPEC_TREE,
+            "chain" => crate::capi::QUMA_SPEC_CHAIN,
+            "disabled" | "none" => crate::capi::QUMA_SPEC_DISABLED,
+            _ => self.engine_config.spec_mode_enum,
+        }
+    }
+
+    pub fn log_level_i32(&self) -> i32 {
+        match self.engine_config.log_level.to_ascii_lowercase().as_str() {
+            "none" | "off" => crate::capi::QUMA_LOG_NONE,
+            "error" => crate::capi::QUMA_LOG_ERROR,
+            "warn" => crate::capi::QUMA_LOG_WARN,
+            "info" => crate::capi::QUMA_LOG_INFO,
+            "debug" => crate::capi::QUMA_LOG_DEBUG,
+            _ => self.engine_config.log_level_enum,
+        }
+    }
+}
+
+// ============================================================================
+// 4. Hardware Probe Report (shared between `quma probe --json` & `quma doctor`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeReport {
+    pub probe_version: String,
+    pub os: OsInfo,
+    pub memory: MemoryInfo,
+    pub system_runtime: SystemRuntimeInfo,
+    pub gpus: Vec<GpuAdapterInfo>,
+    #[serde(default)]
+    pub storage: Option<StorageProbeInfo>,
+    pub preflight: PreflightSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsInfo {
+    pub major: u32,
+    pub minor: u32,
+    pub build_number: u32,
+    pub ubr: u32,
+    pub display_version: String,
+    pub edition_id: String,
+    pub is_windows_11: bool,
+    pub arch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryInfo {
+    pub installed_physical_ram_bytes: u64,
+    pub installed_physical_ram_gib: f64,
+    pub os_visible_ram_bytes: u64,
+    pub os_visible_ram_gib: f64,
+    pub os_available_ram_bytes: u64,
+    pub os_available_ram_gib: f64,
+    pub estimated_uma_carveout_gib: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DllProbeInfo {
+    pub present: bool,
+    pub size_bytes: u64,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemRuntimeInfo {
+    pub system_hip7_ready: bool,
+    pub vcredist_ready: bool,
+    pub amdhip64_7_dll: DllProbeInfo,
+    pub rocm_kpack_dll: DllProbeInfo,
+    pub amd_comgr_3_dll: DllProbeInfo,
+    pub amdhip64_6_dll: DllProbeInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuAdapterInfo {
+    pub index: u32,
+    pub description: String,
+    pub vendor_id: String,
+    pub vendor_name: String,
+    pub device_id: String,
+    pub subsys_id: String,
+    pub revision: u32,
+    pub is_software: bool,
+    pub dedicated_video_memory_bytes: u64,
+    pub dedicated_video_memory_gib: f64,
+    pub dedicated_system_memory_bytes: u64,
+    pub shared_system_memory_bytes: u64,
+    pub shared_system_memory_gib: f64,
+    pub combined_gpu_budget_gib: f64,
+    pub quma_arch: QumaArchMatch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QumaArchMatch {
+    pub arch_id: String,
+    pub family: String,
+    pub backend: String,
+    pub support_status: String,
+    pub match_confidence: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageProbeInfo {
+    pub checked_path: String,
+    pub free_bytes: u64,
+    pub free_gib: f64,
+    pub incurs_seek_penalty: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightSummary {
+    pub status: String,
+    pub selected_gpu_index: Option<u32>,
+    pub recommended_arch: Option<String>,
+    pub uma_gib: f64,
+    pub uma_ok: bool,
+    pub ram_ok: bool,
+    pub os_ok: bool,
+    pub system_hip7_ready: bool,
+    #[serde(default)]
+    pub diagnostics: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn repo_bundles_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../bundles")
+    }
+
+    #[test]
+    fn parse_live_catalog_manifest_preset() {
+        let bundles = repo_bundles_dir();
+        let cat = Catalog::load(bundles.join("catalog.json")).expect("catalog.json");
+        let man = BundleManifest::load(bundles.join("manifests/qwen4-35b-a3b-gfx11.json"))
+            .expect("manifest");
+        let pre = Preset::load(bundles.join("presets/qwen4-35b-a3b-gfx11.json")).expect("preset");
+
+        assert_eq!(cat.schema_version, "quma.catalog.v1");
+        assert_eq!(man.schema_version, "quma.manifest.v1");
+        assert_eq!(pre.schema_version, "quma.preset.v1");
+        assert_eq!(man.bundle_id, pre.bundle_id);
+        assert_eq!(man.model_id, pre.model_id);
+        assert_eq!(pre.engine_config.ctx_len, 2048);
+
+        // Empirical 8 GiB BIOS UMA reports 7.91 GiB (8,496,537,600 B)
+        let matched = cat
+            .match_gpu("0x1002", "0x15BF", 8_496_537_600)
+            .expect("should match 8G UMA");
+        assert_eq!(matched.profile_id, "amd-rdna3-35-apu-8g-uma");
+
+        // 4 GiB UMA triggers remediable UMA_TOO_LOW
+        let blocked = cat
+            .match_gpu("0x1002", "0x15BF", 4_294_967_296)
+            .expect("should hit UMA_TOO_LOW");
+        assert_eq!(blocked.diagnostic_code.as_deref(), Some("UMA_TOO_LOW"));
+    }
+}
