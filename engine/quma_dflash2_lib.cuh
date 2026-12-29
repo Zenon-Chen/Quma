@@ -57,17 +57,7 @@ struct QumaLogger {
     }
 };
 
-static inline bool quma_utf8_to_wide(const char * utf8, std::wstring & out) {
-    if (!utf8 || !utf8[0]) { out.clear(); return false; }
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, nullptr, 0);
-    if (n <= 0) return false;
-    out.resize((size_t)(n - 1));
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, &out[0], n) <= 0) {
-        out.clear();
-        return false;
-    }
-    return true;
-}
+#include "quma_host_win.h"
 
 static inline QumaStatus quma_hip_err(hipError_t e, const char * where, std::string & err_out) {
     if (e == hipSuccess) return QUMA_OK;
@@ -1517,6 +1507,26 @@ struct QumaDFlash2Lib {
         adapt_acc = adapt_acc * decay + (float) acc_d;
         adapt_try = adapt_try * decay + (float) std::max(1, try_d);
         adapt_last_depth = 0;
+    }
+
+    // During target-only decoding no speculative gather can be in flight
+    // on another stream. Reuse the 16-row gather buffer until the next
+    // projection, keeping the pending count local to the generation call.
+    QumaStatus append_target_features(hipStream_t stream, const float * features,
+                                      int & pending, std::string & err_out) {
+        constexpr size_t width = 5 * 2048;
+        hipError_t e = hipMemcpyAsync(d_tap_gather + pending * width, features,
+                                      width * sizeof(float), hipMemcpyDeviceToDevice, stream);
+        if (e != hipSuccess) return quma_hip_err(e, "df2 stage target features", err_out);
+        if (++pending == 16) return flush_target_features(stream, pending, err_out);
+        return QUMA_OK;
+    }
+
+    QumaStatus flush_target_features(hipStream_t stream, int & pending, std::string & err_out) {
+        if (!pending) return QUMA_OK;
+        QumaStatus status = inject_features(stream, d_tap_gather, nullptr, pending, err_out);
+        if (status == QUMA_OK) pending = 0;
+        return status;
     }
 
     QumaStatus inject_features(hipStream_t stream, const float * d_tap_feats,

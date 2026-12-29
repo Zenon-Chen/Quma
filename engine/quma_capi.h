@@ -160,7 +160,7 @@ typedef struct QumaEngineConfig {
     uint32_t          struct_size;   /* Must be sizeof(QumaEngineConfig) */
     uint32_t          abi_version;   /* Must match QUMA_CAPI_ABI_MAJOR (0 accepted as current) */
     const char      * model_path;    /* UTF-8 path to .quma weights (REQUIRED) */
-    const char      * ple_path;      /* UTF-8 path to PLE IQ4_NL .gguf (optional; NULL zeroes PLE) */
+    const char      * ple_path;      /* UTF-8 path to PLE IQ4_NL or Q8_0 GGUF (NULL zeroes PLE) */
     const char      * draft_path;    /* UTF-8 path to DFlash2 .gguf/.safetensors (optional; NULL = no draft) */
     int32_t           device_id;     /* HIP device ordinal, or QUMA_DEVICE_AUTO (-1, default) */
     int32_t           ctx_len;       /* Max KV context length (0 -> 2048; recommended <= 4096 on 8 GiB UMA) */

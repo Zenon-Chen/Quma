@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "quma_format.h"
+#include "quma_gdn_updates.cuh"
 
 typedef uint32_t quma_u32x4 __attribute__((ext_vector_type(4)));
 
@@ -302,7 +303,16 @@ k_quma_quant_split4_g32(
 //    - M <= 4096 uses block=64 (2 waves -> M=2048 launches 32 blocks saturating all 12 CUs instead of 8!)
 //    - M >  4096 uses block=128 (4 waves -> 4x LDS X sharing!)
 // ============================================================================
-template<int NT, bool USE_NT, int BLK>
+// Keep the accumulator in registers through the final pointwise operation.
+// The default store also serves the unfused verification and diagnostic paths.
+struct QumaStoreFloat {
+    __device__ __forceinline__ void operator()(float * dst, size_t i, float x) const {
+        dst[i] = x;
+    }
+};
+
+template<int NT, bool USE_NT, int BLK, int FixedGroups = 0, int Unroll = 2,
+         class Store = QumaStoreFloat>
 static __global__ void __launch_bounds__(BLK)
 k_quma_dense_w4a8_g32_soa_v2(
         const uint4  * __restrict__ W_qs,
@@ -311,14 +321,14 @@ k_quma_dense_w4a8_g32_soa_v2(
         const uint4  * __restrict__ X_hi4,
         const float2 * __restrict__ X_ds,
         float        * __restrict__ Y,
-        int M, int K, int tok_off) {
+        int M, int K, int tok_off, Store store = {}) {
     constexpr int WPB = BLK >> 5;
     const int tid    = threadIdx.x;
     const int lane   = tid & 31;
     const int wave_g = blockIdx.x * WPB + (tid >> 5);
     const bool valid = (wave_g < (M >> 5));
     const int row    = wave_g * 32 + lane;
-    const int K_g    = K >> 5;
+    const int K_g    = FixedGroups ? FixedGroups : K >> 5;
 
     float acc[NT];
     #pragma unroll
@@ -329,7 +339,7 @@ k_quma_dense_w4a8_g32_soa_v2(
 
     if constexpr (NT <= 2) {
         if (!valid) return;
-        #pragma unroll 2
+        #pragma unroll Unroll
         for (int g = 0; g < K_g; ++g) {
             const uint4 q  = USE_NT ? quma_nt_load_u4(w_blk + (size_t) g * 32) : w_blk[(size_t) g * 32];
             const float dw = __half2float(sc_blk[(size_t) g * 32]);
@@ -347,7 +357,7 @@ k_quma_dense_w4a8_g32_soa_v2(
             }
         }
     } else {
-        constexpr int GT = 8; // 8 * NT * 40B <= 2560B LDS -> 16 waves/SIMD max occupancy, 0 SGPR spills!
+        constexpr int GT = 8; // 8 * NT * 40 bytes of LDS, up to 5120 bytes for prompt tiles.
         __shared__ uint4  s_xlo[GT][NT];
         __shared__ uint4  s_xhi[GT][NT];
         __shared__ float2 s_xds[GT][NT];
@@ -392,7 +402,7 @@ k_quma_dense_w4a8_g32_soa_v2(
     if (valid) {
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            Y[(size_t)(tok_off + t) * M + row] = acc[t];
+            store(Y, (size_t)(tok_off + t) * M + row, acc[t]);
         }
     }
 }
@@ -650,7 +660,7 @@ k_quma_hc_lo_reduce_silu_split4_g32(
 // Fused ZERO-SPILL 4-Wave-Parallel HC_UP [8192, 256] W4A8_G32_SOA + Sigmoid Gate + 4-Stream Mean -> d_mixed [N, 2048]!
 //   - grid = 64 blocks x 128 threads (4 waves = 4 streams st=0..3 for same 32 dims!) = 256 waves across all 12 CUs (4x old!)
 //   - Union LDS <= 3.0 KiB -> ZERO SGPR spills (down from 676!), ZERO VGPR spills (down from 18!), 16 waves/SIMD!
-template<int NT>
+template<int NT, int Unroll = 1, class Store = QumaStoreFloat>
 static __global__ void __launch_bounds__(128)
 k_quma_hc_up_pre_gated_g32_soa(
         const uint4  * __restrict__ W_qs,  // [256 blks][8 g][32 lane]
@@ -660,7 +670,7 @@ k_quma_hc_up_pre_gated_g32_soa(
         const float2 * __restrict__ X_ds,  // [N][8]
         const float  * __restrict__ xn,    // [N][4][2048]
         float        * __restrict__ mixed, // [N][2048]
-        int tok_off) {
+        int tok_off, Store store = {}) {
     union SharedBuf {
         struct {
             uint4  lo[8][NT];
@@ -695,7 +705,7 @@ k_quma_hc_up_pre_gated_g32_soa(
     #pragma unroll
     for (int t = 0; t < NT; ++t) gate_v[t] = 0.0f;
 
-    #pragma unroll 1
+    #pragma unroll Unroll
     for (int g = 0; g < 8; ++g) {
         const uint4 q  = w_blk[g * 32];
         const float dw = __half2float(sc_blk[g * 32]);
@@ -728,7 +738,7 @@ k_quma_hc_up_pre_gated_g32_soa(
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const float tot = prod[t] + u.part[0][t][lane] + u.part[1][t][lane] + u.part[2][t][lane];
-            mixed[(size_t)(tok_off + t) * 2048 + d] = tot * 0.25f;
+            store(mixed, (size_t)(tok_off + t) * 2048 + d, tot * 0.25f);
         }
     }
 }
@@ -935,7 +945,7 @@ static inline void quma_launch_matvec_f16_wide(
 // LDS-Tiled 12-CU-Saturating FP16 MatVec (Router [256,2048], gdn_ba [64,2048], DF2 conv_proj/sel_hidden)
 //   - M <= 128 uses BLK=64 (2 waves -> gdn_ba launches 32 blocks saturating ALL 12 CUs instead of 8!)
 //   - M >  128 uses BLK=128 (4 waves -> 4x LDS X sharing across waves, 0 spills, 16 waves/SIMD!)
-template<int NT, int BLK>
+template<int NT, int BLK, int FixedK = 0, int Unroll = 1>
 static __global__ void __launch_bounds__(BLK)
 k_quma_matvec_f16_nt(
         const half  * __restrict__ W, // [M, K] (K multiple of 128)
@@ -957,8 +967,8 @@ k_quma_matvec_f16_nt(
         if (!valid) return;
         // Exact same K4 (stride-128 uint2) accumulation order as NT >= 3 -> 100% BIT-EXACT BATCH == SEQ parity!
         const uint2 * wp = (const uint2 *)(W + (size_t) row * K);
-        const int K4 = K >> 2;
-        #pragma unroll 1
+        const int K4 = (FixedK ? FixedK : K) >> 2;
+        #pragma unroll Unroll
         for (int k0 = 0; k0 < K4; k0 += 32) {
             const uint2 wv = wp[k0 + lane];
             const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&wv.x));
@@ -1297,6 +1307,7 @@ k_quma_gdn_conv_silu(
 //     Exact match to native HF BF16 order & gated_delta_net.cu!
 //     grid = dim3(32 V-heads, 16 col-blocks), block = 64 (2 waves -> 8 cols/block, 8 lanes/col, 16 rows/lane!)
 //     State layout: S[32][128 col][128 row] FP32 (transposed so row dim is contiguous!)
+template<bool Consecutive = false>
 static __global__ void __launch_bounds__(64)
 k_quma_gdn_recurrence(
         const float * __restrict__ conv_out, // [N, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
@@ -1305,11 +1316,15 @@ k_quma_gdn_recurrence(
         const float * __restrict__ dt_bias,  // [32]
         float       * __restrict__ state,    // [32, 128, 128]
         float       * __restrict__ out,      // [N, 4096]
-        int N, int commit_state, float eps) {
-    const int vh = blockIdx.x;       // 0..31
+        int N, int commit_state, float eps,
+        float * __restrict__ scratch = nullptr, const int32_t * pending = nullptr) {
+    using namespace quma_gfx11;
+    // One block updates eight columns (4 KiB). On the decode path put
+    // adjacent blocks in the same head to avoid a 64 KiB stride.
+    const int vh = Consecutive ? (blockIdx.y * 2 + blockIdx.x / 16) : blockIdx.x;       // 0..31
     const int kh = vh >> 1;          // 0..15 (native HF [16, 2] grouping!)
     const int tid = threadIdx.x;     // 0..63
-    const int col = blockIdx.y * 8 + (tid >> 3); // 0..127 (8 cols per block!)
+    const int col = (Consecutive ? blockIdx.x % 16 : blockIdx.y) * 8 + (tid >> 3); // 0..127 (8 cols per block!)
     const int lane8 = tid & 7;       // 0..7 (each lane owns 16 rows: r*8 + lane8!)
 
     __shared__ float s_q[128];
@@ -1320,6 +1335,12 @@ k_quma_gdn_recurrence(
     float4 s4[4];
     #pragma unroll
     for (int r = 0; r < 4; ++r) s4[r] = sp4[r * 8 + lane8]; // 100% 128-byte coalesced float4 loads!
+
+    const int prior = Consecutive ? *pending : -1;
+    const bool defer = prior >= 0 && prior < GDN_WINDOW - 1;
+    if constexpr (Consecutive) {
+        replay_gdn(s4, scratch + vh * GDN_HEAD_STRIDE, prior, col, lane8);
+    }
 
     const float a_h  = gdn_a[vh];
     const float dt_h = dt_bias[vh];
@@ -1360,16 +1381,26 @@ k_quma_gdn_recurrence(
         for (int off = 4; off > 0; off >>= 1) kv += __shfl_xor(kv, off, 8);
 
         const float delta = (v_col - g_val * kv) * beta;
+        if (defer) {
+            float * row = scratch + vh * GDN_HEAD_STRIDE + prior * GDN_RECORD;
+            if (col < 8) {
+                // Block zero owns the common, normalized key for this head.
+                row[tid] = s_k[tid];
+                row[tid + 64] = s_k[tid + 64];
+                if (tid == 0) row[256] = g_val;
+            }
+            if (lane8 == 0) row[128 + col] = delta;
+        }
         float att = 0.0f;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int idx = r * 8 + lane8;
             const float4 kk = sk4[idx];
             const float4 qq = sq4[idx];
-            s4[r].x = g_val * s4[r].x + kk.x * delta;
-            s4[r].y = g_val * s4[r].y + kk.y * delta;
-            s4[r].z = g_val * s4[r].z + kk.z * delta;
-            s4[r].w = g_val * s4[r].w + kk.w * delta;
+            s4[r].x = __fmaf_rn(kk.x, delta, __fmul_rn(g_val, s4[r].x));
+            s4[r].y = __fmaf_rn(kk.y, delta, __fmul_rn(g_val, s4[r].y));
+            s4[r].z = __fmaf_rn(kk.z, delta, __fmul_rn(g_val, s4[r].z));
+            s4[r].w = __fmaf_rn(kk.w, delta, __fmul_rn(g_val, s4[r].w));
             att += s4[r].x * qq.x + s4[r].y * qq.y + s4[r].z * qq.z + s4[r].w * qq.w;
         }
         #pragma unroll
@@ -1378,7 +1409,7 @@ k_quma_gdn_recurrence(
         __syncthreads();
     }
 
-    if (commit_state) {
+    if (commit_state && !defer) {
         #pragma unroll
         for (int r = 0; r < 4; ++r) sp4[r * 8 + lane8] = s4[r];
     }
@@ -1386,13 +1417,14 @@ k_quma_gdn_recurrence(
 
 // 6c. Fused GDN Gated RMSNorm: out[t, h, d] = rms_norm(o[t, h, :], ssm_norm[128]) * sigmoid(z[t, h, d])
 //     grid = dim3(32, N), block = 128
+template<class Store = QumaStoreFloat>
 static __global__ void __launch_bounds__(128)
 k_quma_gdn_norm_gated(
         const float * __restrict__ o_in,     // [N, 4096]
         const float * __restrict__ qkvz,     // [N, 12288] (z starts at col 8192!)
         const float * __restrict__ ssm_norm, // [128]
         float       * __restrict__ dst,      // [N, 4096]
-        float eps) {
+        float eps, Store store = {}) {
     const int h   = blockIdx.x; // 0..31
     const int tok = blockIdx.y;
     const int tid = threadIdx.x; // 0..127
@@ -1403,7 +1435,7 @@ k_quma_gdn_norm_gated(
     __syncthreads();
     const float inv = rsqrtf((s_w[0] + s_w[1] + s_w[2] + s_w[3]) * (1.0f / 128.0f) + eps);
     const float z = qkvz[(size_t) tok * 12288 + 8192 + h * 128 + tid];
-    dst[(size_t) tok * 4096 + h * 128 + tid] = (v * inv * ssm_norm[tid]) * quma_sigmoid(z);
+    store(dst, (size_t) tok * 4096 + h * 128 + tid, (v * inv * ssm_norm[tid]) * quma_sigmoid(z));
 }
 
 // ============================================================================
@@ -1555,6 +1587,7 @@ k_quma_gqa_attn_gated(
 // ============================================================================
 // 8a. 1-Barrier Parallel-Token Wave32 Softmax -> Top-8 -> Renormalize -> Deduplicate Experts!
 //     ALL N <= 8 tokens run in parallel across 8 Wave32s in registers (160 barriers -> 1 barrier!)
+template<bool SingleToken = false>
 static __global__ void __launch_bounds__(256)
 k_quma_router_topk_dedup(
         const float * __restrict__ logits,        // [N, 256]
@@ -1574,9 +1607,9 @@ k_quma_router_topk_dedup(
     __shared__ int32_t s_cnt[256];
     __shared__ int32_t s_off[256];
 
-    s_cnt[tid] = 0;
+    if constexpr (!SingleToken) s_cnt[tid] = 0;
 
-    for (int tb = 0; tb < N; tb += 8) {
+    for (int tb = 0; tb < (SingleToken ? 1 : N); tb += 8) {
         const int t = tb + wave;
         if (t < N) {
             const float * row = logits + (size_t) t * 256;
@@ -1628,6 +1661,27 @@ k_quma_router_topk_dedup(
         }
     }
     __syncthreads();
+
+    if constexpr (SingleToken) {
+        // A single top-8 has no duplicates. Compute the same ascending
+        // expert order as the histogram path, retaining the top-k reduction
+        // order via tok_pair_id. Do not reorder floating-point sums.
+        if (tid < 8) {
+            const int expert = s_top_id[tid];
+            int rank = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                rank += (s_top_id[j] < expert) || (s_top_id[j] == expert && j < tid);
+            uniq_exp_id[rank] = expert;
+            uniq_pair_off[rank] = rank;
+            uniq_pair_cnt[rank] = 1;
+            pair_tok[rank] = 0;
+            pair_w[rank] = s_top_w[tid];
+            tok_pair_id[tid] = rank;
+            if (tid == 0) out_n_uniq[0] = 8;
+        }
+        return;
+    }
 
     if (tid == 0) {
         const int tot_p = N * 8;
@@ -1888,8 +1942,9 @@ k_quma_moe_mid_fwht_quant_pad(
     }
 }
 
-// 8e. Micro-Kernel 3: Deduplicated Down (Base-5 LUT125 G256, Lane-32 SoA, 35 VGPRs, 16 waves!)
-static __global__ void __launch_bounds__(128)
+// 8e. Deduplicated Down (Base-5 LUT125 G256, Lane-32 SoA).
+template<int Block>
+static __global__ void __launch_bounds__(Block)
 k_quma_moe_dn_base5_soa_dedup(
         const uint32_t * __restrict__ lut125,
         const uint8_t  * __restrict__ W_dn,
@@ -1902,13 +1957,18 @@ k_quma_moe_dn_base5_soa_dedup(
         const int32_t  * __restrict__ H_q8_pad,
         const float    * __restrict__ H_sc,
         float          * __restrict__ Y_out) {
-    __shared__ uint32_t s_lut[128];
-    s_lut[threadIdx.x] = lut125[threadIdx.x];
-    __syncthreads();
-
+    static_assert(Block == 64 || Block == 128);
+    constexpr int unroll_chunks = Block == 64 ? 2 : 1;
+    // Uniform per block: inactive experts never need a lookup table.
     const int u_idx = blockIdx.y;
     if (u_idx >= d_n_uniq[0]) return;
-    const int blk  = blockIdx.x * 4 + (threadIdx.x >> 5); // 0..63
+    __shared__ uint32_t s_lut[128];
+    s_lut[threadIdx.x] = lut125[threadIdx.x];
+    if constexpr (Block == 64)
+        s_lut[threadIdx.x + 64] = lut125[threadIdx.x + 64];
+    __syncthreads();
+
+    const int blk  = blockIdx.x * (Block / 32) + (threadIdx.x >> 5); // 0..63
     const int lane = threadIdx.x & 31;
     const int row  = blk * 32 + lane;
 
@@ -1928,7 +1988,7 @@ k_quma_moe_dn_base5_soa_dedup(
             const float dw = __half2float(sc[grp * 32]);
             int s = 0;
             const int32_t * xp_g = H_q8_pad + (size_t) p0 * 140 + grp * 70;
-            #pragma unroll 1
+            #pragma unroll unroll_chunks
             for (int u = 0; u < 10; ++u) {
                 const uint64_t v = __builtin_nontemporal_load(qs + (grp * 10 + u) * 32);
                 const uint32_t c0 = s_lut[(v >>  0) & 0x7Fu];
@@ -1973,7 +2033,7 @@ k_quma_moe_dn_base5_soa_dedup(
             int s0 = 0, s1 = 0;
             const int32_t * xp0_g = H_q8_pad + (size_t) pid0 * 140 + grp * 70;
             const int32_t * xp1_g = H_q8_pad + (size_t) pid1 * 140 + grp * 70;
-            #pragma unroll 1
+            #pragma unroll unroll_chunks
             for (int u = 0; u < 10; ++u) {
                 const uint64_t v = __builtin_nontemporal_load(qs + (grp * 10 + u) * 32);
                 const uint32_t c0 = s_lut[(v >>  0) & 0x7Fu];
@@ -2128,7 +2188,9 @@ k_quma_shexp_gate_add(
 // ============================================================================
 // 10. EXACT W4A8_G32 LM_HEAD GPU ARGMAX!
 // ============================================================================
-// Fast GPU Argmax over [N, V] logits -> top1_id[N] + top1_val[N]
+// One or more independent stripes per token. Each stripe visits IDs in
+// increasing order, preserving the lowest-ID tie break of the full scan.
+template<int STRIPES = 1>
 static __global__ void __launch_bounds__(256)
 k_quma_argmax_vocab(
         const float * __restrict__ logits,
@@ -2145,7 +2207,8 @@ k_quma_argmax_vocab(
     const float * row = logits + (size_t) tok * V;
     float bv = -1e30f;
     int   bi = 0;
-    for (int i = tid; i < V; i += 256) {
+    const int stripe = blockIdx.y;
+    for (int i = stripe * 256 + tid; i < V; i += 256 * STRIPES) {
         float v = row[i];
         if (v > bv) { bv = v; bi = i; }
     }
@@ -2162,8 +2225,32 @@ k_quma_argmax_vocab(
         for (int w = 1; w < 8; ++w) {
             if (s_mv[w] > fv || (s_mv[w] == fv && s_mi[w] < fi)) { fv = s_mv[w]; fi = s_mi[w]; }
         }
-        out_id[tok] = fi;
-        if (out_val) out_val[tok] = fv;
+        out_id[tok * STRIPES + stripe] = fi;
+        if (out_val) out_val[tok * STRIPES + stripe] = fv;
+    }
+}
+
+template<int STRIPES>
+static __global__ void __launch_bounds__(32)
+k_quma_merge_argmax(const int32_t * ids, const float * vals, int32_t * out_id, float * out_val) {
+    const int base = blockIdx.x * STRIPES;
+    float best = -1e30f;
+    int id = 0;
+    #pragma unroll
+    for (int i = threadIdx.x; i < STRIPES; i += 32) {
+        const float v = vals[base + i];
+        const int k = ids[base + i];
+        if (v > best || (v == best && k < id)) { best = v; id = k; }
+    }
+    #pragma unroll
+    for (int off = 16; off; off >>= 1) {
+        const float v = __shfl_xor(best, off, 32);
+        const int k = __shfl_xor(id, off, 32);
+        if (v > best || (v == best && k < id)) { best = v; id = k; }
+    }
+    if (threadIdx.x == 0) {
+        out_id[blockIdx.x] = id;
+        if (out_val) out_val[blockIdx.x] = best;
     }
 }
 
@@ -2410,10 +2497,10 @@ k_quma_gdn_recurrence_tree(
             const int idx = r * 8 + lane8;
             const float4 kk = sk4[idx];
             const float4 qq = sq4[idx];
-            s4[r].x = g_val * s4[r].x + kk.x * delta;
-            s4[r].y = g_val * s4[r].y + kk.y * delta;
-            s4[r].z = g_val * s4[r].z + kk.z * delta;
-            s4[r].w = g_val * s4[r].w + kk.w * delta;
+            s4[r].x = __fmaf_rn(kk.x, delta, __fmul_rn(g_val, s4[r].x));
+            s4[r].y = __fmaf_rn(kk.y, delta, __fmul_rn(g_val, s4[r].y));
+            s4[r].z = __fmaf_rn(kk.z, delta, __fmul_rn(g_val, s4[r].z));
+            s4[r].w = __fmaf_rn(kk.w, delta, __fmul_rn(g_val, s4[r].w));
             att += s4[r].x * qq.x + s4[r].y * qq.y + s4[r].z * qq.z + s4[r].w * qq.w;
         }
         #pragma unroll
@@ -2576,10 +2663,10 @@ k_quma_gdn_rec_commit_all30(
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const float4 kk = sk4[r * 8 + lane8];
-            s4[r].x = g_val * s4[r].x + kk.x * delta;
-            s4[r].y = g_val * s4[r].y + kk.y * delta;
-            s4[r].z = g_val * s4[r].z + kk.z * delta;
-            s4[r].w = g_val * s4[r].w + kk.w * delta;
+            s4[r].x = __fmaf_rn(kk.x, delta, __fmul_rn(g_val, s4[r].x));
+            s4[r].y = __fmaf_rn(kk.y, delta, __fmul_rn(g_val, s4[r].y));
+            s4[r].z = __fmaf_rn(kk.z, delta, __fmul_rn(g_val, s4[r].z));
+            s4[r].w = __fmaf_rn(kk.w, delta, __fmul_rn(g_val, s4[r].w));
         }
         __syncthreads();
     }

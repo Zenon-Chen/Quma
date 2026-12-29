@@ -61,7 +61,7 @@ struct Cli {
     #[arg(long)]
     model: Option<PathBuf>,
 
-    /// Explicit path to PLE IQ4_NL .gguf_file table (REQUIRED unless --manifest resolves it or --no-ple is set)
+    /// Explicit path to a Qwen4 PLE IQ4_NL or Q8_0 GGUF (required unless --manifest resolves it or --no-ple is set)
     #[arg(long)]
     ple: Option<PathBuf>,
 
@@ -524,6 +524,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Set QUMA_TEST_WEIGHTS to the unpacked Qwen4 bundle to enable asset tests.
+#[cfg(test)]
+fn test_weights() -> Option<PathBuf> {
+    let raw = std::env::var_os("QUMA_TEST_WEIGHTS")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    p.is_dir().then_some(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,11 +568,15 @@ mod tests {
     fn resolve_manifest_and_preset_defaults() {
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let manifest = repo.join("bundles/manifests/qwen4-35b-a3b-gfx11.json");
-        let weights = PathBuf::from(
-            r"C:\Users\Z13\.minimax\sessions\mvs_696d8f88418d4789a05ba49cb9f0e92b\workspace\quma-weights",
-        );
-        let tok = PathBuf::from(r"D:\models\qwen4\bf16\tiktoken.model");
-        if !weights.is_dir() || !tok.is_file() {
+        let Some(weights) = crate::test_weights() else {
+            return;
+        };
+        let tok = weights.join("tiktoken.model");
+        let has_quma = weights.join("qwen4-35b-a3b-gfx11.quma").is_file()
+            || weights
+                .join("Qwen4-35B-A3B-gfx11/qwen4-35b-a3b-gfx11.quma")
+                .is_file();
+        if !tok.is_file() || !has_quma {
             return;
         }
         let mut cli = empty_cli();
