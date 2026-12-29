@@ -239,7 +239,7 @@ k_df2_qk_norm_rope_kv_fused(
         float         * __restrict__ q_out,
         half          * __restrict__ k_cache,
         half          * __restrict__ v_cache,
-        float eps, float rope_theta, int is_inject) {
+        float eps, float rope_theta, int is_inject, int kv_ring_mask = 0) {
     const int b   = blockIdx.x;
     const int tok = blockIdx.y;
     const int tid = threadIdx.x;
@@ -274,7 +274,8 @@ k_df2_qk_norm_rope_kv_fused(
     if (is_q) {
         q_out[((size_t) tok * 16 + h) * 128 + tid] = val;
     } else {
-        const size_t slot = ((size_t) p * 2 + h) * 128 + tid;
+        const int p_slot = (kv_ring_mask > 0) ? (p & kv_ring_mask) : p;
+        const size_t slot = ((size_t) p_slot * 2 + h) * 128 + tid;
         k_cache[slot] = __float2half(val);
         v_cache[slot] = __float2half(row[v_off + h * 128 + tid]);
     }
@@ -287,7 +288,7 @@ k_df2_gqa_attn(
         const half    * __restrict__ v_cache,
         const int32_t * __restrict__ d_kv_ctx,
         float         * __restrict__ out,
-        int B, int swa, int causal) {
+        int B, int swa, int causal, int kv_ring_mask = 0) {
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int qh   = blockIdx.x * 4 + wave;
@@ -307,7 +308,8 @@ k_df2_gqa_attn(
     float4 o_acc = make_float4(0, 0, 0, 0);
 
     for (int kp = kp_start; kp < kp_end; ++kp) {
-        const uint2 kv = ((const uint2 *)(k_cache + ((size_t) kp * 2 + kvh) * 128))[lane];
+        const int k_slot = (kv_ring_mask > 0) ? (kp & kv_ring_mask) : kp;
+        const uint2 kv = ((const uint2 *)(k_cache + ((size_t) k_slot * 2 + kvh) * 128))[lane];
         const float2 kf0 = __half22float2(*reinterpret_cast<const half2 *>(&kv.x));
         const float2 kf1 = __half22float2(*reinterpret_cast<const half2 *>(&kv.y));
         const float dot = qv.x * kf0.x + qv.y * kf0.y + qv.z * kf1.x + qv.w * kf1.y;
@@ -316,7 +318,7 @@ k_df2_gqa_attn(
         const float m_new = fmaxf(m_max, sc);
         const float alpha = expf(m_max - m_new);
         const float p     = expf(sc - m_new);
-        const uint2 vv = ((const uint2 *)(v_cache + ((size_t) kp * 2 + kvh) * 128))[lane];
+        const uint2 vv = ((const uint2 *)(v_cache + ((size_t) k_slot * 2 + kvh) * 128))[lane];
         const float2 vf0 = __half22float2(*reinterpret_cast<const half2 *>(&vv.x));
         const float2 vf1 = __half22float2(*reinterpret_cast<const half2 *>(&vv.y));
         o_acc.x = o_acc.x * alpha + p * vf0.x;
@@ -584,9 +586,11 @@ struct QumaDFlash2Lib {
     int32_t target_layers[5] = { 20, 24, 28, 32, 36 };
     float rms_eps    = 1e-6f;
     float rope_theta = 1e7f;
-    int max_ctx = 2064;
-    int kv_ctx  = 0;
-    int vocab_size = 248320;
+    int max_ctx      = 2064;
+    int kv_ring_cap  = 2064;
+    int kv_ring_mask = 0; // 0 = linear [0..kv_ring_cap-1]; >0 = power-of-two ring mask (p & kv_ring_mask)
+    int kv_ctx       = 0;
+    int vocab_size   = 248320;
 
     bool  adapt_enabled = true;
     bool  use_graph     = true;
@@ -1431,10 +1435,36 @@ struct QumaDFlash2Lib {
             }
         }
 
-        const size_t kv_one = (size_t) max_ctx * 2 * 128 * 2;
+        // Physical KV capacity (SWA ring buffer when swa > 0 and target_max_ctx > swa):
+        //   - target_max_ctx <= swa (e.g. 2048): allocate target_max_ctx + 16 (10.08 MiB @ 2K -> 0 regression on 8G UMA)
+        //   - target_max_ctx >  swa (e.g. 32K..256K): fixed power-of-two ring >= swa + 16 (4096 = 20.00 MiB for swa=2048)
+        if (swa > 0 && target_max_ctx > swa) {
+            int p2 = 1;
+            const int min_ring = swa + 16;
+            while (p2 < min_ring) p2 <<= 1;
+            kv_ring_cap  = p2;
+            kv_ring_mask = p2 - 1;
+        } else {
+            kv_ring_cap  = std::max(2048, target_max_ctx) + 16;
+            kv_ring_mask = 0;
+        }
+
+        const size_t kv_one = (size_t) kv_ring_cap * 2 * 128 * 2;
         const size_t kv_tot = 5ULL * 2 * kv_one + 4096;
         hipError_t e = hipMalloc(&d_kv, kv_tot);
-        if (e != hipSuccess) return quma_hip_err(e, "df2 hipMalloc d_kv", err_out);
+        if (e != hipSuccess) {
+            if (e == hipErrorMemoryAllocation) {
+                size_t fb = 0, tb = 0; (void) hipMemGetInfo(&fb, &tb);
+                char msg[384];
+                std::snprintf(msg, sizeof(msg),
+                    "DFlash2: out of GPU memory allocating draft KV (ctx_len=%d, ring_cap=%d, df2_kv=%.1f MiB, "
+                    "VRAM Free=%.2f / %.2f GiB); lower --ctx or run with --no-draft",
+                    target_max_ctx, kv_ring_cap, kv_tot / 1048576.0, fb / 1073741824.0, tb / 1073741824.0);
+                err_out = msg;
+                return QUMA_ERR_OUT_OF_MEMORY;
+            }
+            return quma_hip_err(e, "df2 hipMalloc d_kv", err_out);
+        }
         e = hipMemset(d_kv, 0, kv_tot);
         if (e != hipSuccess) return quma_hip_err(e, "df2 hipMemset d_kv", err_out);
         uint8_t * kvp = (uint8_t *) d_kv;
@@ -1485,8 +1515,9 @@ struct QumaDFlash2Lib {
         size_t free_b = 0, tot_b = 0; (void) hipMemGetInfo(&free_b, &tot_b);
         const char * mode_str = (sel_fmt == SEL_BF16) ? "BF16->W8A8+FP16+BF16_SEL"
                               : (is_w8 ? "Q8_0->W8A8+FP16+Q8_SEL" : "Q4_0->W4A8+Q4_SEL");
-        logger.logf(QUMA_LOG_INFO, "[DFlash2] Loaded %s (%s) in %.1f ms | GPU=%.1f MiB | VRAM Free=%.2f GiB",
-                    path, mode_str, load_ms, (total_gpu_b + kv_tot + sc_tot) / 1048576.0, free_b / 1073741824.0);
+        logger.logf(QUMA_LOG_INFO, "[DFlash2] Loaded %s (%s) in %.1f ms | GPU=%.1f MiB (KV=%.1f MiB, %s=%d) | VRAM Free=%.2f GiB",
+                    path, mode_str, load_ms, (total_gpu_b + kv_tot + sc_tot) / 1048576.0,
+                    kv_tot / 1048576.0, kv_ring_mask ? "ring" : "linear", kv_ring_cap, free_b / 1073741824.0);
         return QUMA_OK;
     }
 
@@ -1532,7 +1563,7 @@ struct QumaDFlash2Lib {
     QumaStatus inject_features(hipStream_t stream, const float * d_tap_feats,
                                const int32_t * h_path, int n_acc, std::string & err_out) {
         if (n_acc <= 0) return QUMA_OK;
-        if (n_acc > 16 || kv_ctx + n_acc > max_ctx) {
+        if (n_acc > 16 || (kv_ring_mask == 0 && kv_ctx + n_acc > kv_ring_cap)) {
             err_out = "DFlash2: inject_features exceeds draft KV capacity";
             return QUMA_ERR_CONTEXT_OVERFLOW;
         }
@@ -1556,7 +1587,7 @@ struct QumaDFlash2Lib {
                 quma_launch_dense_w8a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xsc, d_qkv, 512, 2048, n_acc, false, 2048);
                 k_df2_qk_norm_rope_kv_fused<<<dim3(2, n_acc), 128, 0, stream>>>(
                     d_qkv, 512, 0, 256, nullptr, lw.attn_k_norm, d_kv_ctx, base_pos, nullptr,
-                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1);
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1, kv_ring_mask);
             }
         } else {
             const int K_g = 2048 >> 5;
@@ -1572,7 +1603,7 @@ struct QumaDFlash2Lib {
                 quma_launch_dense_w4a8(stream, kv_qs, kv_sc, d_xlo4, d_xhi4, d_xds, d_qkv, 512, 2048, n_acc, false);
                 k_df2_qk_norm_rope_kv_fused<<<dim3(2, n_acc), 128, 0, stream>>>(
                     d_qkv, 512, 0, 256, nullptr, lw.attn_k_norm, d_kv_ctx, base_pos, nullptr,
-                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1);
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1, kv_ring_mask);
             }
         }
         kv_ctx += n_acc;
@@ -1597,9 +1628,9 @@ struct QumaDFlash2Lib {
                 quma_launch_dense_w8a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xsc, d_qkv, 2560, 2048, B_run, true);
                 k_df2_qk_norm_rope_kv_fused<<<dim3(18, B_run), 128, 0, stream>>>(
                     d_qkv, 2560, 2048, 2304, lw.attn_q_norm, lw.attn_k_norm, d_kv_ctx, -1, d_q_rope,
-                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 0);
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 0, kv_ring_mask);
                 k_df2_gqa_attn<<<dim3(4, B_run), 128, 0, stream>>>(
-                    d_q_rope, d_kv_k[L], d_kv_v[L], d_kv_ctx, d_attn_o, B_run, swa, causal);
+                    d_q_rope, d_kv_k[L], d_kv_v[L], d_kv_ctx, d_attn_o, B_run, swa, causal, kv_ring_mask);
                 k_quma_quant_i8_g32<<<dim3(8, B_run), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xsc, 2048);
                 quma_launch_dense_w8a8(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xsc, d_proj_o, 2048, 2048, B_run, true);
                 k_df2_conv_out_res_add<<<dim3(8, B_run), 256, 0, stream>>>(d_proj_o, d_dyn, lw.attn_conv_base, d_cur, d_cur);
@@ -1628,9 +1659,9 @@ struct QumaDFlash2Lib {
                 quma_launch_dense_w4a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkv, 2560, 2048, B_run, true);
                 k_df2_qk_norm_rope_kv_fused<<<dim3(18, B_run), 128, 0, stream>>>(
                     d_qkv, 2560, 2048, 2304, lw.attn_q_norm, lw.attn_k_norm, d_kv_ctx, -1, d_q_rope,
-                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 0);
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 0, kv_ring_mask);
                 k_df2_gqa_attn<<<dim3(4, B_run), 128, 0, stream>>>(
-                    d_q_rope, d_kv_k[L], d_kv_v[L], d_kv_ctx, d_attn_o, B_run, swa, causal);
+                    d_q_rope, d_kv_k[L], d_kv_v[L], d_kv_ctx, d_attn_o, B_run, swa, causal, kv_ring_mask);
                 k_quma_quant_split4_g32<<<dim3(8, B_run), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 2048);
                 quma_launch_dense_w4a8(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_proj_o, 2048, 2048, B_run, true);
                 k_df2_conv_out_res_add<<<dim3(8, B_run), 256, 0, stream>>>(d_proj_o, d_dyn, lw.attn_conv_base, d_cur, d_cur);
@@ -1661,7 +1692,7 @@ struct QumaDFlash2Lib {
         if (A < 1) A = 1;
         if (A > 7) A = 7;
         const int B_run = causal ? (A + 1) : block_size;
-        if (B_run > max_ctx) return QUMA_OK;
+        if (B_run > kv_ring_cap) return QUMA_OK;
 
         std::memset(h_embd_pin, 0, (size_t) B_run * 2048 * sizeof(float));
         *h_kv_pin = 0;
@@ -1748,7 +1779,7 @@ struct QumaDFlash2Lib {
             }
         }
         const int B_run = causal ? (A + 1) : block_size;
-        if (kv_ctx + B_run > max_ctx) {
+        if (kv_ring_mask == 0 && kv_ctx + B_run > kv_ring_cap) {
             err_out = "DFlash2: draft block exceeds draft KV capacity";
             return QUMA_ERR_CONTEXT_OVERFLOW;
         }

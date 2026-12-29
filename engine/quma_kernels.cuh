@@ -1582,6 +1582,403 @@ k_quma_gqa_attn_gated(
                                     o1.z * inv_l * quma_sigmoid(g1.z), o1.w * inv_l * quma_sigmoid(g1.w));
 }
 
+// 7c. GQA-8Q Shared-KV + Multi-Token Register-Tiled + Bit-Exact Strided Split-KV FlashDecoding
+//     - Each WG = 256 threads (8 Wave32s = all 8 Q heads sharing 1 KV head) x QT tokens (1/2/4) -> up to 32x lower KV DRAM traffic!
+//     - Collaboratively loads KV_TILE = 8 FP16 tokens into 8 KiB LDS (1 wave per token, coalesced uint4).
+//     - Grid dim3(n_tok_blks, 2 [kvh], MAX_SPLITS [split]) schedules all token blocks for the same (kvh, split)
+//       concurrently so N=8 tree verify & N=16 prefill hit L2 on KV instead of re-reading DRAM N times.
+//     - BIT-EXACT TREE SPECULATIVE INVARIANT (0.000e+00 diff between Batch=1 sequential & N=8 sparse tree_mask):
+//         * Fixed logical tile size QUMA_GQA_SPLIT_TILE = 128 across ALL kv_len & N (never depends on n_tok_blks or N).
+//         * Split s owns all logical 128-key tiles with (tile_id & 15) == s (strided by 16 * 128 = 2048).
+//         * Pure-prefix tiles (tile_base + 128 <= (kv_prefix_len & ~3)) run branchless 2x4 FA2 Block-Online Softmax.
+//         * Only the final <= 19-key logical tail starting at (kv_prefix_len & ~3) compacts each token's active
+//           logical keys into exact 4-key logical blocks matching Batch=1 bit-for-bit across every split boundary.
+//     - Reuses idle d_logits (7.58 MiB) during 40L forward as Split-KV workspace (max 4.03 MiB @ N=16, S=16).
+static constexpr int QUMA_GQA_MAX_SPLITS = 16;
+static constexpr int QUMA_GQA_SPLIT_TILE = 128;
+static_assert(16ULL * 16ULL * (size_t) QUMA_GQA_MAX_SPLITS * 258ULL <= 8ULL * 248320ULL,
+              "d_logits scratch is too small for Split-KV FlashDecoding workspace");
+
+static __device__ __forceinline__ int quma_gqa_num_splits(int kv_end) {
+    if (kv_end <= QUMA_GQA_SPLIT_TILE) return 1;
+    const int s = (kv_end + QUMA_GQA_SPLIT_TILE - 1) / QUMA_GQA_SPLIT_TILE;
+    return (s < QUMA_GQA_MAX_SPLITS) ? s : QUMA_GQA_MAX_SPLITS;
+}
+
+template<int QT>
+static __device__ __forceinline__ void quma_warp_sum_vec(float (&v)[QT]) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float t[QT];
+        #pragma unroll
+        for (int r = 0; r < QT; ++r) t[r] = __shfl_xor(v[r], off, 32);
+        #pragma unroll
+        for (int r = 0; r < QT; ++r) v[r] += t[r];
+    }
+}
+
+// Explicit FMA order so Part A (prefix) & Part B (tail) and QT=1/2/4 never diverge by 1 ULP under -ffp-contract=fast.
+static __device__ __forceinline__ float quma_dot8_f32(
+        float4 q0, float4 q1, float2 kf0, float2 kf1, float2 kf2, float2 kf3) {
+    float d = q0.x * kf0.x;
+    d = fmaf(q0.y, kf0.y, d);
+    d = fmaf(q0.z, kf1.x, d);
+    d = fmaf(q0.w, kf1.y, d);
+    d = fmaf(q1.x, kf2.x, d);
+    d = fmaf(q1.y, kf2.y, d);
+    d = fmaf(q1.z, kf3.x, d);
+    d = fmaf(q1.w, kf3.y, d);
+    return d;
+}
+
+template<int QT>
+static __global__ void __launch_bounds__(256)
+k_quma_gqa_attn_split_kv(
+        const float    * __restrict__ q_in,       // [N, 16, 256]
+        const float    * __restrict__ qkv_raw,    // [N, 9216] (gate is at h*512 + 256)
+        const half     * __restrict__ k_cache,    // [max_ctx, 2, 256]
+        const half     * __restrict__ v_cache,    // [max_ctx, 2, 256]
+        const uint64_t * __restrict__ tree_mask,  // nullptr for causal, else [N] ancestor bitmask
+        const int32_t  * __restrict__ d_kv_len,   // [1] GPU-resident kv_prefix_len (hipGraph-safe!)
+        float          * __restrict__ attn_out,   // [N, 4096] (written directly when n_splits == 1)
+        float          * __restrict__ part_o,     // [N, 16, MAX_SPLITS, 256]
+        float2         * __restrict__ part_ml,    // [N, 16, MAX_SPLITS] (.x = m_max_log2, .y = l_sum)
+        int N) {
+    const int tok_blk = blockIdx.x;        // 0 .. n_tok_blks - 1 (FASTEST -> L2 KV sharing across tokens!)
+    const int kvh     = blockIdx.y;        // 0 or 1
+    const int split   = blockIdx.z;        // 0 .. QUMA_GQA_MAX_SPLITS - 1 (SLOWEST)
+    const int wave    = threadIdx.x >> 5;  // 0 .. 7 (8 Q heads per KV head)
+    const int lane    = threadIdx.x & 31;  // 0 .. 31 (8 elems/lane)
+    const int qh      = kvh * 8 + wave;    // 0 .. 15
+
+    const int tok0     = tok_blk * QT;
+    const int cnt      = (tok0 + QT <= N) ? QT : (N - tok0);
+    const int tok_last = tok0 + cnt - 1;
+
+    const int kv_prefix_len = d_kv_len[0];
+    const int kv_end   = (tree_mask == nullptr) ? (kv_prefix_len + tok_last + 1) : (kv_prefix_len + N);
+    const int n_splits = quma_gqa_num_splits(kv_end);
+    if (split >= n_splits) return;
+
+    const int prefix_full4 = kv_prefix_len & ~3;
+
+    // Pre-fold log2(e) into attention scale so softmax uses single-instruction v_exp_f32 (exp2f)!
+    const float scale_log2e = 0.0625f * 1.4426950408889634f;
+    float4   q0[QT], q1[QT];
+    float4   o0[QT], o1[QT];
+    float    m_max[QT], l_sum[QT];
+    uint64_t tmask[QT];
+
+    #pragma unroll
+    for (int r = 0; r < QT; ++r) {
+        if (r < cnt) {
+            const int tok = tok0 + r;
+            const float4 * qp = (const float4 *)(q_in + ((size_t) tok * 16 + qh) * 256);
+            q0[r]    = qp[lane * 2 + 0];
+            q1[r]    = qp[lane * 2 + 1];
+            tmask[r] = (tree_mask != nullptr) ? tree_mask[tok] : 0ULL;
+        } else {
+            q0[r]    = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            q1[r]    = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            tmask[r] = 0ULL;
+        }
+        o0[r]    = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        o1[r]    = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        m_max[r] = -1e30f;
+        l_sum[r] = 0.0f;
+    }
+
+    __shared__ uint4 s_k[8][32]; // 4 KiB
+    __shared__ uint4 s_v[8][32]; // 4 KiB
+    __shared__ int   s_tail_kp[20];
+    __shared__ int   s_tail_cnt;
+
+    #pragma unroll 1
+    for (int tile_base = split * QUMA_GQA_SPLIT_TILE; tile_base < kv_end; tile_base += QUMA_GQA_MAX_SPLITS * QUMA_GQA_SPLIT_TILE) {
+        const int tile_end = tile_base + QUMA_GQA_SPLIT_TILE;
+        const int pref_end = (prefix_full4 < tile_end) ? prefix_full4 : tile_end;
+
+        // Part A: Pure-prefix 4-key-aligned portion [tile_base, pref_end) — 99.9% of runtime!
+        //         Zero mask branches, full 8-key LDS sharing across all 8 Q heads x QT tokens!
+        #pragma unroll 1
+        for (int kp0 = tile_base; kp0 < pref_end; kp0 += 8) {
+            const int t_cnt = (kp0 + 8 <= pref_end) ? 8 : (pref_end - kp0); // always 4 or 8
+            if (wave < t_cnt) {
+                const size_t base = ((size_t)(kp0 + wave) * 2 + kvh) * 256;
+                s_k[wave][lane] = ((const uint4 *)(k_cache + base))[lane];
+                s_v[wave][lane] = ((const uint4 *)(v_cache + base))[lane];
+            }
+            __syncthreads();
+
+            #pragma unroll 1
+            for (int j0 = 0; j0 < t_cnt; j0 += 4) {
+                float sc[QT][4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint4 kv = s_k[j0 + k][lane];
+                    const float2 kf0 = __half22float2(*reinterpret_cast<const half2 *>(&kv.x));
+                    const float2 kf1 = __half22float2(*reinterpret_cast<const half2 *>(&kv.y));
+                    const float2 kf2 = __half22float2(*reinterpret_cast<const half2 *>(&kv.z));
+                    const float2 kf3 = __half22float2(*reinterpret_cast<const half2 *>(&kv.w));
+                    float dots[QT];
+                    #pragma unroll
+                    for (int r = 0; r < QT; ++r) {
+                        dots[r] = quma_dot8_f32(q0[r], q1[r], kf0, kf1, kf2, kf3);
+                    }
+                    quma_warp_sum_vec<QT>(dots);
+                    #pragma unroll
+                    for (int r = 0; r < QT; ++r) sc[r][k] = dots[r] * scale_log2e;
+                }
+
+                #pragma unroll
+                for (int r = 0; r < QT; ++r) {
+                    if (r >= cnt) continue;
+                    const float m_tile = fmaxf(fmaxf(sc[r][0], sc[r][1]), fmaxf(sc[r][2], sc[r][3]));
+                    const float m_new  = fmaxf(m_max[r], m_tile);
+                    const float alpha  = (l_sum[r] > 0.0f) ? exp2f(m_max[r] - m_new) : 0.0f;
+                    o0[r].x *= alpha; o0[r].y *= alpha; o0[r].z *= alpha; o0[r].w *= alpha;
+                    o1[r].x *= alpha; o1[r].y *= alpha; o1[r].z *= alpha; o1[r].w *= alpha;
+                    m_max[r]  = m_new;
+                    const float p0 = exp2f(sc[r][0] - m_new);
+                    const float p1 = exp2f(sc[r][1] - m_new);
+                    const float p2 = exp2f(sc[r][2] - m_new);
+                    const float p3 = exp2f(sc[r][3] - m_new);
+                    sc[r][0] = p0; sc[r][1] = p1; sc[r][2] = p2; sc[r][3] = p3;
+                    l_sum[r] = fmaf(l_sum[r], alpha, ((p0 + p1) + p2) + p3);
+                }
+
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint4 vv = s_v[j0 + k][lane];
+                    const float2 vf0 = __half22float2(*reinterpret_cast<const half2 *>(&vv.x));
+                    const float2 vf1 = __half22float2(*reinterpret_cast<const half2 *>(&vv.y));
+                    const float2 vf2 = __half22float2(*reinterpret_cast<const half2 *>(&vv.z));
+                    const float2 vf3 = __half22float2(*reinterpret_cast<const half2 *>(&vv.w));
+                    #pragma unroll
+                    for (int r = 0; r < QT; ++r) {
+                        const float p = sc[r][k];
+                        o0[r].x = fmaf(p, vf0.x, o0[r].x); o0[r].y = fmaf(p, vf0.y, o0[r].y);
+                        o0[r].z = fmaf(p, vf1.x, o0[r].z); o0[r].w = fmaf(p, vf1.y, o0[r].w);
+                        o1[r].x = fmaf(p, vf2.x, o1[r].x); o1[r].y = fmaf(p, vf2.y, o1[r].y);
+                        o1[r].z = fmaf(p, vf3.x, o1[r].z); o1[r].w = fmaf(p, vf3.y, o1[r].w);
+                    }
+                }
+                if constexpr (QT >= 4) {
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+            __syncthreads();
+        }
+
+        // Part B: Logical tail [tail_lo, tile_end) when this tile overlaps [prefix_full4, kv_end).
+        //         Compacts each token's active keys into exact 4-key logical blocks matching Batch=1 bit-for-bit!
+        if (tile_end > prefix_full4) {
+            const int tail_lo = (tile_base > prefix_full4) ? tile_base : prefix_full4;
+            #pragma unroll
+            for (int r = 0; r < QT; ++r) {
+                if (r < cnt && threadIdx.x == 0) {
+                    int n_phys  = 0;
+                    int log_pos = prefix_full4;
+                    for (int kp = prefix_full4; kp < kv_prefix_len; ++kp, ++log_pos) {
+                        if (log_pos >= tail_lo && log_pos < tile_end) s_tail_kp[n_phys++] = kp;
+                    }
+                    const int tok   = tok0 + r;
+                    const int v_lim = (tree_mask == nullptr) ? (tok + 1) : N;
+                    const uint64_t tm = tmask[r];
+                    for (int v = 0; v < v_lim; ++v) {
+                        if (tree_mask != nullptr && (((tm >> v) & 1ULL) == 0ULL)) continue;
+                        if (log_pos >= tail_lo && log_pos < tile_end) s_tail_kp[n_phys++] = kv_prefix_len + v;
+                        ++log_pos;
+                    }
+                    s_tail_cnt = n_phys;
+                }
+                __syncthreads();
+
+                if (r < cnt) {
+                    const int n_phys = s_tail_cnt;
+                    #pragma unroll 1
+                    for (int a0 = 0; a0 < n_phys; a0 += 4) {
+                        const int a_cnt = (a0 + 4 <= n_phys) ? 4 : (n_phys - a0);
+                        float sc4[4];
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            if (k < a_cnt) {
+                                const size_t base = ((size_t) s_tail_kp[a0 + k] * 2 + kvh) * 256;
+                                const uint4 kv = ((const uint4 *)(k_cache + base))[lane];
+                                const float2 kf0 = __half22float2(*reinterpret_cast<const half2 *>(&kv.x));
+                                const float2 kf1 = __half22float2(*reinterpret_cast<const half2 *>(&kv.y));
+                                const float2 kf2 = __half22float2(*reinterpret_cast<const half2 *>(&kv.z));
+                                const float2 kf3 = __half22float2(*reinterpret_cast<const half2 *>(&kv.w));
+                                const float dot = quma_dot8_f32(q0[r], q1[r], kf0, kf1, kf2, kf3);
+                                sc4[k] = quma_warp_sum(dot) * scale_log2e;
+                            } else {
+                                sc4[k] = -1e30f;
+                            }
+                        }
+                        const float m_tile = fmaxf(fmaxf(sc4[0], sc4[1]), fmaxf(sc4[2], sc4[3]));
+                        const float m_new  = fmaxf(m_max[r], m_tile);
+                        const float alpha  = (l_sum[r] > 0.0f) ? exp2f(m_max[r] - m_new) : 0.0f;
+                        o0[r].x *= alpha; o0[r].y *= alpha; o0[r].z *= alpha; o0[r].w *= alpha;
+                        o1[r].x *= alpha; o1[r].y *= alpha; o1[r].z *= alpha; o1[r].w *= alpha;
+                        m_max[r]  = m_new;
+                        const float p0 = (0 < a_cnt) ? exp2f(sc4[0] - m_new) : 0.0f;
+                        const float p1 = (1 < a_cnt) ? exp2f(sc4[1] - m_new) : 0.0f;
+                        const float p2 = (2 < a_cnt) ? exp2f(sc4[2] - m_new) : 0.0f;
+                        const float p3 = (3 < a_cnt) ? exp2f(sc4[3] - m_new) : 0.0f;
+                        l_sum[r] = fmaf(l_sum[r], alpha, ((p0 + p1) + p2) + p3);
+                        const float p4[4] = { p0, p1, p2, p3 };
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            if (k < a_cnt) {
+                                const float p = p4[k];
+                                const size_t base = ((size_t) s_tail_kp[a0 + k] * 2 + kvh) * 256;
+                                const uint4 vv = ((const uint4 *)(v_cache + base))[lane];
+                                const float2 vf0 = __half22float2(*reinterpret_cast<const half2 *>(&vv.x));
+                                const float2 vf1 = __half22float2(*reinterpret_cast<const half2 *>(&vv.y));
+                                const float2 vf2 = __half22float2(*reinterpret_cast<const half2 *>(&vv.z));
+                                const float2 vf3 = __half22float2(*reinterpret_cast<const half2 *>(&vv.w));
+                                o0[r].x = fmaf(p, vf0.x, o0[r].x); o0[r].y = fmaf(p, vf0.y, o0[r].y);
+                                o0[r].z = fmaf(p, vf1.x, o0[r].z); o0[r].w = fmaf(p, vf1.y, o0[r].w);
+                                o1[r].x = fmaf(p, vf2.x, o1[r].x); o1[r].y = fmaf(p, vf2.y, o1[r].y);
+                                o1[r].z = fmaf(p, vf3.x, o1[r].z); o1[r].w = fmaf(p, vf3.y, o1[r].w);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (n_splits == 1) {
+        #pragma unroll
+        for (int r = 0; r < QT; ++r) {
+            if (r >= cnt) continue;
+            const int tok = tok0 + r;
+            const float inv_l = 1.0f / fmaxf(l_sum[r], 1e-30f);
+            const float4 * gp = (const float4 *)(qkv_raw + (size_t) tok * 9216 + qh * 512 + 256);
+            const float4 g0 = gp[lane * 2 + 0];
+            const float4 g1 = gp[lane * 2 + 1];
+            float4 * dst = (float4 *)(attn_out + (size_t) tok * 4096 + qh * 256);
+            dst[lane * 2 + 0] = make_float4(o0[r].x * inv_l * quma_sigmoid(g0.x), o0[r].y * inv_l * quma_sigmoid(g0.y),
+                                            o0[r].z * inv_l * quma_sigmoid(g0.z), o0[r].w * inv_l * quma_sigmoid(g0.w));
+            dst[lane * 2 + 1] = make_float4(o1[r].x * inv_l * quma_sigmoid(g1.x), o1[r].y * inv_l * quma_sigmoid(g1.y),
+                                            o1[r].z * inv_l * quma_sigmoid(g1.z), o1[r].w * inv_l * quma_sigmoid(g1.w));
+        }
+        return;
+    }
+
+    #pragma unroll
+    for (int r = 0; r < QT; ++r) {
+        if (r >= cnt) continue;
+        const int tok = tok0 + r;
+        const size_t slot = ((size_t) tok * 16 + qh) * QUMA_GQA_MAX_SPLITS + split;
+        float4 * dst_o = (float4 *)(part_o + slot * 256);
+        dst_o[lane * 2 + 0] = o0[r];
+        dst_o[lane * 2 + 1] = o1[r];
+        if (lane == 0) part_ml[slot] = make_float2(m_max[r], l_sum[r]);
+    }
+}
+
+static __global__ void __launch_bounds__(32)
+k_quma_gqa_split_merge(
+        const float    * __restrict__ qkv_raw,    // [N, 9216]
+        const float    * __restrict__ part_o,     // [N, 16, MAX_SPLITS, 256]
+        const float2   * __restrict__ part_ml,    // [N, 16, MAX_SPLITS] (.x = m_max_log2, .y = l_sum)
+        const uint64_t * __restrict__ tree_mask,  // nullptr for causal, else non-null
+        const int32_t  * __restrict__ d_kv_len,   // [1]
+        float          * __restrict__ attn_out,   // [N, 4096]
+        int N, int qt) {
+    const int qh   = blockIdx.x;  // 0 .. 15
+    const int tok  = blockIdx.y;  // 0 .. N - 1
+    const int lane = threadIdx.x; // 0 .. 31
+
+    const int tok_blk  = tok / qt;
+    const int tok_last = ((tok_blk + 1) * qt - 1 < N) ? ((tok_blk + 1) * qt - 1) : (N - 1);
+
+    const int kv_prefix_len = d_kv_len[0];
+    const int kv_end   = (tree_mask == nullptr) ? (kv_prefix_len + tok_last + 1) : (kv_prefix_len + N);
+    const int n_splits = quma_gqa_num_splits(kv_end);
+    if (n_splits == 1) return;
+
+    const size_t base_slot = ((size_t) tok * 16 + qh) * QUMA_GQA_MAX_SPLITS;
+    float m_glob = -1e30f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = part_ml[base_slot + s];
+        if (ml.y > 0.0f && ml.x > m_glob) m_glob = ml.x;
+    }
+
+    float l_tot = 0.0f;
+    float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = part_ml[base_slot + s];
+        if (ml.y <= 0.0f) continue;
+        const float4 * sp = (const float4 *)(part_o + (base_slot + s) * 256);
+        const float4 p0 = sp[lane * 2 + 0];
+        const float4 p1 = sp[lane * 2 + 1];
+        if (ml.x == m_glob) {
+            if (l_tot == 0.0f) {
+                o0 = p0; o1 = p1; l_tot = ml.y;
+            } else {
+                o0.x += p0.x; o0.y += p0.y; o0.z += p0.z; o0.w += p0.w;
+                o1.x += p1.x; o1.y += p1.y; o1.z += p1.z; o1.w += p1.w;
+                l_tot += ml.y;
+            }
+        } else {
+            const float w = exp2f(ml.x - m_glob);
+            o0.x = fmaf(p0.x, w, o0.x); o0.y = fmaf(p0.y, w, o0.y);
+            o0.z = fmaf(p0.z, w, o0.z); o0.w = fmaf(p0.w, w, o0.w);
+            o1.x = fmaf(p1.x, w, o1.x); o1.y = fmaf(p1.y, w, o1.y);
+            o1.z = fmaf(p1.z, w, o1.z); o1.w = fmaf(p1.w, w, o1.w);
+            l_tot += ml.y * w;
+        }
+    }
+
+    const float inv_l = 1.0f / fmaxf(l_tot, 1e-30f);
+    const float4 * gp = (const float4 *)(qkv_raw + (size_t) tok * 9216 + qh * 512 + 256);
+    const float4 g0 = gp[lane * 2 + 0];
+    const float4 g1 = gp[lane * 2 + 1];
+    float4 * dst = (float4 *)(attn_out + (size_t) tok * 4096 + qh * 256);
+    dst[lane * 2 + 0] = make_float4(o0.x * inv_l * quma_sigmoid(g0.x), o0.y * inv_l * quma_sigmoid(g0.y),
+                                    o0.z * inv_l * quma_sigmoid(g0.z), o0.w * inv_l * quma_sigmoid(g0.w));
+    dst[lane * 2 + 1] = make_float4(o1.x * inv_l * quma_sigmoid(g1.x), o1.y * inv_l * quma_sigmoid(g1.y),
+                                    o1.z * inv_l * quma_sigmoid(g1.z), o1.w * inv_l * quma_sigmoid(g1.w));
+}
+
+static inline void quma_launch_gqa_attn_gated(
+        hipStream_t      stream,
+        const float    * q_in,
+        const float    * qkv_raw,
+        const half     * k_cache,
+        const half     * v_cache,
+        const uint64_t * tree_mask,
+        const int32_t  * d_kv_len,
+        float          * attn_out,
+        float          * d_work_buf,
+        int N) {
+    float  * part_o  = d_work_buf;
+    float2 * part_ml = reinterpret_cast<float2 *>(d_work_buf + (size_t) N * 16 * QUMA_GQA_MAX_SPLITS * 256);
+    int qt = 1;
+    if (N >= 4) {
+        qt = 4;
+        const int n_tok_blks = (N + 3) / 4;
+        k_quma_gqa_attn_split_kv<4><<<dim3(n_tok_blks, 2, QUMA_GQA_MAX_SPLITS), 256, 0, stream>>>(
+            q_in, qkv_raw, k_cache, v_cache, tree_mask, d_kv_len, attn_out, part_o, part_ml, N);
+    } else if (N >= 2) {
+        qt = 2;
+        const int n_tok_blks = (N + 1) / 2;
+        k_quma_gqa_attn_split_kv<2><<<dim3(n_tok_blks, 2, QUMA_GQA_MAX_SPLITS), 256, 0, stream>>>(
+            q_in, qkv_raw, k_cache, v_cache, tree_mask, d_kv_len, attn_out, part_o, part_ml, N);
+    } else {
+        qt = 1;
+        k_quma_gqa_attn_split_kv<1><<<dim3(1, 2, QUMA_GQA_MAX_SPLITS), 256, 0, stream>>>(
+            q_in, qkv_raw, k_cache, v_cache, tree_mask, d_kv_len, attn_out, part_o, part_ml, N);
+    }
+    k_quma_gqa_split_merge<<<dim3(16, N), 32, 0, stream>>>(
+        qkv_raw, part_o, part_ml, tree_mask, d_kv_len, attn_out, N, qt);
+}
+
 // ============================================================================
 // 8. MoE ROUTING + GPU-SIDE DEDUPLICATION + 79.3 GB/s L2-RESIDENT 3-MICRO-KERNEL SoA MoE!
 // ============================================================================

@@ -2,6 +2,38 @@
 
 本文件记录 Quma 的版本发布与变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.2.3] - 2026-12-29
+
+合入 `gfx1150`（Radeon 890M）批量内存优化与共享校验版 PLE 读取器（PR #5），原生支持最高 **256K（`262144`）** 长上下文（修复 #4），并全面收口服务壳层用户参数（默认锁定 `temperature = 0` 保障 DFlash2 满血加速）。
+
+### 中文
+
+- **原生 256K 长上下文、DFlash2 环形 KV 与 GQA-8Q Split-KV FlashDecoding（修复 #4）**：
+  - 将 `quma_engine.dll` 与 `quma-server` / `quma serve` 的 `ctx_len` 上限由 `32768` 放宽至 Qwen4 原生 **`262144`（256K）**（保持 C ABI v1.0 `0x00010000` 100% 兼容，默认 preset 仍锁定 `2048` 保护 16 GB 机型），并补齐清晰的 `QUMA_ERR_OUT_OF_MEMORY` 显存账单与建议 `--ctx` 提示。
+  - DFlash2 5 层 SWA KV 升级为固定 `4096` 槽环形缓冲（`ctx > 2048` 时恒定仅占 **`20.0 MiB`**，128K 立省 `620 MiB`、256K 立省 `1.26 GiB`；`<= 2048` 保持 `10.1 MiB` 零增量），跨越 `pos > 2064` 回绕经实测 100% 逐位一致。
+  - 10 层 Full-Attn 升级为 8-Q 共享 KV + `hipGraph` 安全 Split-KV FlashDecoding（复用前向期空闲 `d_logits` 实现零新增常驻显存，双架构 172 核零寄存器溢出），单层注意力在 `gfx1103` 上 `32K` 实测最高提速 **`19.7×`**，且与纯 B=1 / Tree-DFlash2 `--verify-spec` 100% 逐位一致。
+- **合入 PR #5：`gfx1150`（Radeon 890M）单 token 算子融合优化与共享校验版 PLE 读取器**：
+  - 合并 CLI/DLL 重复 PLE 代码至 `engine/quma_ple_win.h`，新增 `IQ4_NL` / `Q8_0` 识别、2D/4D 维度与类型/截断/越界校验及 UTF-8 路径支持。
+  - 为 `gfx1150` 新增架构特化调度计划、B=1 算子融合与 4 步延迟 GDN 状态写回（并补齐 `NaN` 路由越界、`out_val` 判空、显式 FMA 舍入对齐与 Rust 测试环境变量边界修复）。
+- **推理层用户参数收口与防踩坑（`quma-server.exe` & `quma.exe serve`）**：
+  - 挂载 DFlash2 草稿模型时默认锁定 **`temperature = 0.0`**（自动忽略客户端默认发送的 `0.6/0.7/1.0`，杜绝静默退回纯 B=1 ~30 tok/s；开发者可通过 `--allow-sampling` 或 `--no-draft` 解锁采样），同时兼容 `top_k = -1` / `top_p = 0`。
+  - `quma.exe serve` 新增 `--ctx <64..=262144>`、`--default-thinking <off|low|high|xhigh>`、`--allow-sampling`、`--request-timeout` 透传与启动前显存估算护栏；长上下文（`> 8K` / `>= 64K`）自动放宽请求超时避免 Prefill 触发 HTTP 504。
+  - 修复 `reasoning_effort` 宽容映射（支持 `medium`/`none`/`minimal`/`max` 等主流客户端取值）、省略或 `-1` 的 `max_tokens` 自动用满剩余上下文、`GET /v1/models/:id` 大小写不敏感、`tool_choice: "none"` 跳过工具注入与畸形历史 `tool_calls` 降级保护；`/health`、启动横幅与 `quma_timings` 补齐 `greedy_locked` / `spec_mode` / `estimated_vram_gib` 可观测性。
+
+### English
+
+- **Native 256K Context, Circular DFlash2 SWA KV & GQA-8Q Split-KV FlashDecoding (Fixes #4)**:
+  - Raised `ctx_len` ceiling from `32768` to Qwen4's native **`262144` (256K)** across `quma_engine.dll`, `quma-server`, and `quma serve` (100% C ABI v1.0 `0x00010000` compatible; default preset stays `2048` for 16 GB systems), with actionable `QUMA_ERR_OUT_OF_MEMORY` diagnostics and suggested `--ctx`.
+  - Converted DFlash2's 5-layer SWA KV cache into a fixed `4096`-slot ring buffer (**`20.0 MiB`** constant for `ctx > 2048`, saving `620 MiB` at 128K and `1.26 GiB` at 256K; unchanged `10.1 MiB` for `<= 2048`), verified 100% bit-exact across wrap-around (`pos > 2064`).
+  - Upgraded the 10 full-attention layers to GQA-8Q shared-KV + `hipGraph`-safe Split-KV FlashDecoding (zero added persistent scratch by reusing idle `d_logits`, 172/172 kernels zero-spill on `gfx1103` & `gfx1150`), delivering up to **`19.7×`** single-layer speedup at `32K` on `gfx1103` with 100% bit-exact `--verify-spec` parity.
+- **Merged PR #5: `gfx1150` (Radeon 890M) B=1 Kernel Fusion & Shared Validated PLE Reader**:
+  - Unified CLI/DLL PLE loading in `engine/quma_ple_win.h` with `IQ4_NL` + `Q8_0` support, 2D/4D shape/dtype/truncation validation, and UTF-8 paths.
+  - Added `gfx1150`-specialized dispatch, B=1 operator fusion, and 4-step deferred GDN state writeback (hardened with `NaN`-safe router dedup, `out_val` null guard, explicit FMA rounding parity, and safe `QUMA_TEST_WEIGHTS` test guards).
+- **Hardened User-Facing Inference Parameters (`quma-server.exe` & `quma.exe serve`)**:
+  - Locked **`temperature = 0.0` by default** when a DFlash2 drafter is loaded so OpenAI clients sending default `0.6/0.7/1.0` never silently fall back to pure B=1 (~30 tok/s); unlock stochastic sampling explicitly via `--allow-sampling` or `--no-draft`. Normalized `top_k <= 0` (including `-1`).
+  - Added `--ctx`, `--default-thinking`, `--allow-sampling`, and `--request-timeout` pass-through plus pre-launch VRAM guardrail to `quma.exe serve`, and auto-scaled request timeouts for `ctx > 8192` (`1800s`) / `>= 65536` (`unlimited`).
+  - Added case-insensitive OpenAI `reasoning_effort` aliases (`medium`/`none`/`minimal`/`max`), full `remaining_ctx` default when `max_tokens` is omitted or `-1`, case-insensitive `GET /v1/models/:id`, `tool_choice: "none"` handling, graceful degradation for truncated historical `tool_calls` JSON, and enriched `/health`, startup banner, and `quma_timings` (`greedy_locked`, `spec_mode`, `estimated_vram_gib`).
+
 ## [0.2.2] - 2026-12-29
 
 修复 Windows 启动器与目录中的 AMD Hawk Point 核显识别问题（Issue #1）与大内存低 UMA 机型误拦截问题（Issue #2）。

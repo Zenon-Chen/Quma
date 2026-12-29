@@ -28,7 +28,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
-use tracing::warn;
+use tracing::{info, warn};
 
 const MAX_STOP_STRINGS: usize = 16;
 const MAX_STOP_STRING_BYTES: usize = 128;
@@ -47,6 +47,12 @@ pub struct AppState {
     pub preset: Arc<Preset>,
     pub model_id: String,
     pub bundle_id: String,
+    pub spec_mode: String,
+    pub allow_sampling: bool,
+    pub greedy_locked: bool,
+    pub use_graph: bool,
+    pub estimated_vram_gib: f64,
+    pub request_timeout_sec: u64,
     pub started_at: Instant,
     pub created_ts: u64,
     pub cors_allow_all: bool,
@@ -225,6 +231,13 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         "vocab_size": info.vocab_size,
         "max_ctx": info.max_ctx,
         "has_draft": info.has_draft != 0,
+        "spec_mode": state.spec_mode,
+        "greedy_locked": state.greedy_locked,
+        "allow_sampling": state.allow_sampling,
+        "default_reasoning_effort": state.preset.tokenizer_config.chat_protocol.default_reasoning_effort,
+        "use_graph": state.use_graph,
+        "estimated_vram_gib": state.estimated_vram_gib,
+        "request_timeout_sec": state.request_timeout_sec,
         "vram_total_bytes": info.vram_total_bytes,
         "vram_free_bytes": info.vram_free_bytes,
         "committed_len": info.committed_len,
@@ -259,7 +272,7 @@ async fn model_by_id_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if id == state.model_id {
+    if id.eq_ignore_ascii_case(&state.model_id) {
         Json(model_object_json(&state)).into_response()
     } else {
         openai_error(
@@ -329,6 +342,8 @@ struct ChatCompletionRequest {
     #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
     stream: bool,
     #[serde(default)]
     stream_options: Option<StreamOptions>,
@@ -386,9 +401,17 @@ fn build_usage(stats: &QumaGenStats) -> UsagePayload {
     }
 }
 
-fn build_timings(stats: &QumaGenStats) -> Value {
-    let decode_tok_s = if stats.decode_ms > 0.0 {
-        (stats.n_generated as f64) / (stats.decode_ms / 1000.0)
+fn is_tool_choice_none(tc: Option<&Value>) -> bool {
+    tc.and_then(|v| v.as_str())
+        .map(|s| s.trim().eq_ignore_ascii_case("none"))
+        .unwrap_or(false)
+}
+
+fn build_timings(stats: &QumaGenStats, greedy_locked: bool, effective_temperature: f32) -> Value {
+    // First token is predicted at the end of prefill; `decode_ms` times the remaining (n_generated - 1) tokens.
+    let decode_tokens = (stats.n_generated - 1).max(0) as f64;
+    let decode_tok_s = if stats.decode_ms > 0.0 && decode_tokens > 0.0 {
+        decode_tokens / (stats.decode_ms / 1000.0)
     } else {
         0.0
     };
@@ -401,6 +424,8 @@ fn build_timings(stats: &QumaGenStats) -> Value {
         "n_spec_rounds": stats.n_spec_rounds,
         "mean_accept": stats.mean_accept,
         "vram_free_bytes": stats.vram_free_bytes,
+        "greedy_locked": greedy_locked,
+        "effective_temperature": effective_temperature,
     })
 }
 
@@ -416,10 +441,22 @@ fn format_tool_call_openai(tc: &ParsedToolCall) -> Value {
     })
 }
 
+#[derive(Debug, PartialEq)]
+struct ValidatedGenRequest {
+    requested_max: Option<i32>,
+    client_temperature: Option<f32>,
+    effective_temperature: f32,
+    effective_top_p: f32,
+    effective_top_k: i32,
+    effective_seed: u64,
+    stop_strings: Vec<String>,
+}
+
 fn validate_gen_request(
     req: &ChatCompletionRequest,
     preset: &Preset,
-) -> Result<(i32, f32, f32, i32, Vec<String>), (&'static str, String)> {
+    greedy_locked: bool,
+) -> Result<ValidatedGenRequest, (&'static str, String)> {
     if req.messages.is_empty() {
         return Err(("empty_messages", "messages must be a non-empty array".into()));
     }
@@ -432,42 +469,59 @@ fn validate_gen_request(
         }
     }
 
-    let requested_max = req
-        .max_completion_tokens
-        .or(req.max_tokens)
-        .unwrap_or(preset.generation_defaults.max_new_tokens);
-    if requested_max <= 0 {
-        return Err((
-            "invalid_max_tokens",
-            format!("max_tokens must be >= 1 (got {requested_max})"),
-        ));
+    // Omitted max_tokens/max_completion_tokens (or -1 from bridge adapters) fills remaining_ctx.
+    let raw_max = req.max_completion_tokens.or(req.max_tokens);
+    let requested_max = match raw_max {
+        None | Some(-1) => None,
+        Some(v) if v >= 1 => Some(v),
+        Some(v) => {
+            return Err((
+                "invalid_max_tokens",
+                format!("max_tokens must be >= 1 (or omitted / -1 for auto; got {v})"),
+            ));
+        }
+    };
+
+    if let Some(t) = req.temperature {
+        if !t.is_finite() || t < 0.0 {
+            return Err((
+                "invalid_temperature",
+                format!("temperature must be a finite number >= 0.0 (got {t})"),
+            ));
+        }
     }
 
-    let temperature = req
-        .temperature
-        .unwrap_or(preset.generation_defaults.temperature);
-    if !temperature.is_finite() || temperature < 0.0 {
-        return Err((
-            "invalid_temperature",
-            format!("temperature must be a finite number >= 0.0 (got {temperature})"),
-        ));
+    if let Some(p) = req.top_p {
+        if !p.is_finite() {
+            return Err((
+                "invalid_top_p",
+                format!("top_p must be a finite number (got {p})"),
+            ));
+        }
+        if !greedy_locked && (p <= 0.0 || p > 1.0) {
+            return Err((
+                "invalid_top_p",
+                format!("top_p must be a finite number in (0.0, 1.0] (got {p})"),
+            ));
+        }
     }
 
-    let top_p = req.top_p.unwrap_or(preset.generation_defaults.top_p);
-    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        return Err((
-            "invalid_top_p",
-            format!("top_p must be a finite number in (0.0, 1.0] (got {top_p})"),
-        ));
-    }
+    // Normalize common client conventions like top_k = -1 ("disabled") to 0.
+    let raw_top_k = req.top_k.unwrap_or(preset.generation_defaults.top_k);
+    let normalized_top_k = if raw_top_k <= 0 { 0 } else { raw_top_k };
 
-    let top_k = req.top_k.unwrap_or(preset.generation_defaults.top_k);
-    if top_k < 0 {
-        return Err((
-            "invalid_top_k",
-            format!("top_k must be >= 0 (got {top_k})"),
-        ));
-    }
+    let (effective_temperature, effective_top_p, effective_top_k, effective_seed) = if greedy_locked
+    {
+        (0.0_f32, 1.0_f32, 0_i32, 0_u64)
+    } else {
+        (
+            req.temperature
+                .unwrap_or(preset.generation_defaults.temperature),
+            req.top_p.unwrap_or(preset.generation_defaults.top_p),
+            normalized_top_k,
+            req.seed.unwrap_or(preset.generation_defaults.seed),
+        )
+    };
 
     let stop_strings = match &req.stop {
         Some(StopSpec::Single(s)) => vec![s.clone()],
@@ -495,7 +549,15 @@ fn validate_gen_request(
         }
     }
 
-    Ok((requested_max, temperature, top_p, top_k, stop_strings))
+    Ok(ValidatedGenRequest {
+        requested_max,
+        client_temperature: req.temperature,
+        effective_temperature,
+        effective_top_p,
+        effective_top_k,
+        effective_seed,
+        stop_strings,
+    })
 }
 
 async fn chat_completions_handler(
@@ -514,13 +576,12 @@ async fn chat_completions_handler(
         }
     };
 
-    let (requested_max, temperature, top_p, top_k, stop_strings) =
-        match validate_gen_request(&req, &state.preset) {
-            Ok(v) => v,
-            Err((code, msg)) => {
-                return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg);
-            }
-        };
+    let validated = match validate_gen_request(&req, &state.preset, state.greedy_locked) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg);
+        }
+    };
 
     let ctk = req.chat_template_kwargs.unwrap_or_default();
     let enable_thinking = req.enable_thinking.or(ctk.enable_thinking);
@@ -559,11 +620,17 @@ async fn chat_completions_handler(
         }
     };
 
+    let effective_tools = if is_tool_choice_none(req.tool_choice.as_ref()) {
+        None
+    } else {
+        req.tools.as_deref()
+    };
+
     let prompt_ids = match encode_qwen4_chat(
         &state.tokenizer,
         &req.messages,
         &Qwen4ChatOptions {
-            tools: req.tools.as_deref(),
+            tools: effective_tools,
             add_generation_prompt: true,
             reasoning_effort: effort,
             preserve_thinking,
@@ -598,16 +665,33 @@ async fn chat_completions_handler(
     };
 
     let remaining_ctx = (max_ctx - prompt_len_i32).max(1);
-    let max_new_tokens = requested_max.min(remaining_ctx);
+    let max_new_tokens = match validated.requested_max {
+        Some(v) => v.min(remaining_ctx),
+        None => remaining_ctx,
+    };
 
-    let seed = req.seed.unwrap_or(state.preset.generation_defaults.seed);
+    let temperature = validated.effective_temperature;
+    let top_p = validated.effective_top_p;
+    let top_k = validated.effective_top_k;
+    let seed = validated.effective_seed;
+    let stop_strings = validated.stop_strings;
 
     let mut flags = QUMA_GEN_FLAG_NONE;
-    if temperature <= 0.0 {
+    if state.greedy_locked {
+        flags |= QUMA_GEN_FLAG_GREEDY;
+        if let Some(ct) = validated.client_temperature {
+            if ct > 0.0 {
+                info!(
+                    "Greedy locked for DFlash2 speculative decoding: overrode client temperature={:.3} -> 0.0 (start with --allow-sampling or --no-draft to unlock stochastic sampling).",
+                    ct
+                );
+            }
+        }
+    } else if temperature <= 0.0 {
         flags |= QUMA_GEN_FLAG_GREEDY;
     } else if state.worker.static_info().has_draft != 0 {
         warn!(
-            "Request set temperature={:.3} > 0: Tree-DFlash2 speculative decoding requires greedy (temperature=0); falling back to pure Batch=1 sampling (~33 tok/s).",
+            "Request set temperature={:.3} > 0 (--allow-sampling enabled): Tree-DFlash2 requires greedy (temperature=0); falling back to pure Batch=1 sampling.",
             temperature
         );
     }
@@ -664,7 +748,8 @@ async fn chat_completions_handler(
     let response_model = req.model.unwrap_or_else(|| state.model_id.clone());
     let created = unix_timestamp();
     let completion_id = format!("chatcmpl-quma-{created}-{job_id}");
-    let timeout_sec = state.preset.server_defaults.request_timeout_sec;
+    let timeout_sec = state.request_timeout_sec;
+    let greedy_locked = state.greedy_locked;
 
     if req.stream {
         let include_usage = req.stream_options.map(|o| o.include_usage).unwrap_or(false);
@@ -681,6 +766,8 @@ async fn chat_completions_handler(
             created,
             sent_role: false,
             include_usage,
+            greedy_locked,
+            effective_temperature: temperature,
             deadline,
             pending_events: std::collections::VecDeque::new(),
             done: false,
@@ -697,11 +784,14 @@ async fn chat_completions_handler(
             response_model,
             created,
             timeout_sec,
+            greedy_locked,
+            temperature,
         )
         .await
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_non_streaming(
     mut rx: mpsc::UnboundedReceiver<JobEvent>,
     mut guard: CancelOnDrop,
@@ -709,6 +799,8 @@ async fn handle_non_streaming(
     model: String,
     created: u64,
     timeout_sec: u64,
+    greedy_locked: bool,
+    effective_temperature: f32,
 ) -> Response {
     let mut reasoning = String::new();
     let mut content = String::new();
@@ -777,7 +869,7 @@ async fn handle_non_streaming(
                         "finish_reason": finish_reason
                     }],
                     "usage": build_usage(&stats),
-                    "quma_timings": build_timings(&stats),
+                    "quma_timings": build_timings(&stats, greedy_locked, effective_temperature),
                 }))
                 .into_response();
             }
@@ -810,6 +902,8 @@ struct QumaSseStream {
     created: u64,
     sent_role: bool,
     include_usage: bool,
+    greedy_locked: bool,
+    effective_temperature: f32,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     pending_events: std::collections::VecDeque<Event>,
     done: bool,
@@ -920,7 +1014,7 @@ impl Stream for QumaSseStream {
                             "delta": {},
                             "finish_reason": fr
                         }],
-                        "quma_timings": build_timings(&stats)
+                        "quma_timings": build_timings(&stats, self.greedy_locked, self.effective_temperature)
                     });
                     self.pending_events
                         .push_back(Event::default().data(final_choice.to_string()));
@@ -991,6 +1085,7 @@ mod tests {
                 id: None,
             }],
             tools: None,
+            tool_choice: None,
             stream: false,
             stream_options: None,
             max_tokens: Some(32),
@@ -1030,37 +1125,124 @@ mod tests {
 
         let mut r = dummy_req();
         r.temperature = Some(f32::NAN);
-        assert_eq!(validate_gen_request(&r, &preset).unwrap_err().0, "invalid_temperature");
+        assert_eq!(
+            validate_gen_request(&r, &preset, false).unwrap_err().0,
+            "invalid_temperature"
+        );
+        assert_eq!(
+            validate_gen_request(&r, &preset, true).unwrap_err().0,
+            "invalid_temperature"
+        );
 
         let mut r = dummy_req();
         r.temperature = Some(f32::INFINITY);
-        assert_eq!(validate_gen_request(&r, &preset).unwrap_err().0, "invalid_temperature");
+        assert_eq!(
+            validate_gen_request(&r, &preset, false).unwrap_err().0,
+            "invalid_temperature"
+        );
 
         let mut r = dummy_req();
         r.top_p = Some(0.0);
-        assert_eq!(validate_gen_request(&r, &preset).unwrap_err().0, "invalid_top_p");
+        // Rejected when sampling unlocked, tolerated when greedy_locked
+        assert_eq!(
+            validate_gen_request(&r, &preset, false).unwrap_err().0,
+            "invalid_top_p"
+        );
+        let ok_locked = validate_gen_request(&r, &preset, true).expect("greedy_locked ignores top_p=0");
+        assert_eq!(ok_locked.effective_top_p, 1.0);
 
         let mut r = dummy_req();
         r.max_tokens = Some(0);
-        assert_eq!(validate_gen_request(&r, &preset).unwrap_err().0, "invalid_max_tokens");
+        assert_eq!(
+            validate_gen_request(&r, &preset, false).unwrap_err().0,
+            "invalid_max_tokens"
+        );
 
         let mut r = dummy_req();
         r.max_tokens = Some(-5);
-        assert_eq!(validate_gen_request(&r, &preset).unwrap_err().0, "invalid_max_tokens");
+        assert_eq!(
+            validate_gen_request(&r, &preset, false).unwrap_err().0,
+            "invalid_max_tokens"
+        );
+
+        // -1 or omitted max_tokens resolves to None (use full remaining_ctx)
+        let mut r = dummy_req();
+        r.max_tokens = Some(-1);
+        assert_eq!(validate_gen_request(&r, &preset, true).unwrap().requested_max, None);
+        r.max_tokens = None;
+        assert_eq!(validate_gen_request(&r, &preset, true).unwrap().requested_max, None);
+
+        // top_k = -1 normalizes to 0 (disabled) in both modes
+        let mut r = dummy_req();
+        r.top_k = Some(-1);
+        assert_eq!(validate_gen_request(&r, &preset, false).unwrap().effective_top_k, 0);
+
+        // greedy_locked overrides client temperature=0.7 / top_p / top_k / seed
+        let mut r = dummy_req();
+        r.temperature = Some(0.7);
+        r.top_p = Some(0.9);
+        r.top_k = Some(40);
+        r.seed = Some(12345);
+        let locked = validate_gen_request(&r, &preset, true).unwrap();
+        assert_eq!(locked.effective_temperature, 0.0);
+        assert_eq!(locked.effective_top_p, 1.0);
+        assert_eq!(locked.effective_top_k, 0);
+        assert_eq!(locked.effective_seed, 0);
+        assert_eq!(locked.client_temperature, Some(0.7));
+
+        let unlocked = validate_gen_request(&r, &preset, false).unwrap();
+        assert_eq!(unlocked.effective_temperature, 0.7);
+        assert_eq!(unlocked.effective_top_p, 0.9);
+        assert_eq!(unlocked.effective_top_k, 40);
+        assert_eq!(unlocked.effective_seed, 12345);
 
         let mut r = dummy_req();
         r.n = Some(2);
-        assert_eq!(validate_gen_request(&r, &preset).unwrap_err().0, "unsupported_n");
+        assert_eq!(
+            validate_gen_request(&r, &preset, false).unwrap_err().0,
+            "unsupported_n"
+        );
 
         let mut r = dummy_req();
         r.stop = Some(StopSpec::Multi(vec!["x".into(); MAX_STOP_STRINGS + 1]));
-        assert_eq!(validate_gen_request(&r, &preset).unwrap_err().0, "too_many_stop_sequences");
+        assert_eq!(
+            validate_gen_request(&r, &preset, false).unwrap_err().0,
+            "too_many_stop_sequences"
+        );
 
         let mut r = dummy_req();
         r.stop = Some(StopSpec::Single("a".repeat(MAX_STOP_STRING_BYTES + 1)));
-        assert_eq!(validate_gen_request(&r, &preset).unwrap_err().0, "stop_sequence_too_long");
+        assert_eq!(
+            validate_gen_request(&r, &preset, false).unwrap_err().0,
+            "stop_sequence_too_long"
+        );
 
         let ok = dummy_req();
-        assert!(validate_gen_request(&ok, &preset).is_ok());
+        assert!(validate_gen_request(&ok, &preset, true).is_ok());
+    }
+
+    #[test]
+    fn tool_choice_none_and_timings_contract() {
+        assert!(is_tool_choice_none(Some(&Value::String("none".into()))));
+        assert!(is_tool_choice_none(Some(&Value::String("NONE".into()))));
+        assert!(!is_tool_choice_none(Some(&Value::String("auto".into()))));
+        assert!(!is_tool_choice_none(None));
+
+        let mut stats = QumaGenStats::default();
+        stats.n_generated = 101;
+        stats.decode_ms = 1000.0;
+        stats.n_spec_rounds = 20;
+        stats.mean_accept = 5.0;
+        let t = build_timings(&stats, true, 0.0);
+        assert_eq!(t["greedy_locked"], Value::Bool(true));
+        assert_eq!(t["effective_temperature"], json!(0.0));
+        // (101 - 1) / 1.0s = 100.0 tok/s
+        assert!((t["tok_per_s"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+
+        // Single generated token (predicted at end of prefill) reports 0.0 decode tok/s instead of spike
+        stats.n_generated = 1;
+        stats.decode_ms = 0.01;
+        let t1 = build_timings(&stats, true, 0.0);
+        assert_eq!(t1["tok_per_s"].as_f64().unwrap(), 0.0);
     }
 }

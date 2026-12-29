@@ -163,7 +163,7 @@ typedef struct QumaEngineConfig {
     const char      * ple_path;      /* UTF-8 path to PLE IQ4_NL or Q8_0 GGUF (NULL zeroes PLE) */
     const char      * draft_path;    /* UTF-8 path to DFlash2 .gguf/.safetensors (optional; NULL = no draft) */
     int32_t           device_id;     /* HIP device ordinal, or QUMA_DEVICE_AUTO (-1, default) */
-    int32_t           ctx_len;       /* Max KV context length (0 -> 2048; recommended <= 4096 on 8 GiB UMA) */
+    int32_t           ctx_len;       /* Max KV context length in [64..262144] (0 -> 2048; recommended <= 4096 on 8 GiB UMA) */
     int32_t           draft_n;       /* Max verify tree/chain nodes in [2..8] (0 -> 8) */
     int32_t           draft_vocab;   /* 0 = adaptive (98304/163840/248320), >0 = fixed prefix */
     int32_t           spec_mode;     /* QumaSpecMode: 0=TREE, 1=CHAIN, 2=DISABLED */

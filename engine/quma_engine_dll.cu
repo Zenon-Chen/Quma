@@ -541,7 +541,30 @@ struct QumaEngineCore {
         const size_t kv_one = (size_t) max_ctx * 2 * 256 * 2;
         const size_t kv_b   = 10ULL * 2 * kv_one;
         const size_t state_total = ssm_b + conv_b + pconv_b + kv_b + 65536;
-        if ((e = hipMalloc(&d_state, state_total)) != hipSuccess) return quma_hip_err(e, "hipMalloc d_state", err_out);
+        if ((e = hipMalloc(&d_state, state_total)) != hipSuccess) {
+            if (e == hipErrorMemoryAllocation) {
+                size_t fb = 0, tb = 0; (void) hipMemGetInfo(&fb, &tb);
+                const double kv_mib  = kv_b / 1048576.0;
+                const double est_gib = (hdr.gpu_arena_bytes + state_total + 34ULL * 1024 * 1024) / 1073741824.0;
+                int32_t sug_ctx = 2048;
+                const size_t fixed_overhead = ssm_b + conv_b + pconv_b + 65536 + 64ULL * 1024 * 1024;
+                if (fb > fixed_overhead) {
+                    const size_t avail_kv = fb - fixed_overhead;
+                    const int32_t raw_ctx = (int32_t)(avail_kv / (10ULL * 2 * 2 * 256 * 2));
+                    sug_ctx = std::max(2048, (raw_ctx / 1024) * 1024);
+                    if (sug_ctx >= max_ctx) sug_ctx = std::max(2048, max_ctx / 2);
+                }
+                char msg[512];
+                std::snprintf(msg, sizeof(msg),
+                    "Out of GPU memory allocating KV state for ctx_len=%d (KV=%.1f MiB, State=%.1f MiB, "
+                    "Target+State=%.2f GiB, VRAM Free=%.2f / %.2f GiB); try lowering --ctx (e.g. --ctx %d)",
+                    max_ctx, kv_mib, state_total / 1048576.0, est_gib,
+                    fb / 1073741824.0, tb / 1073741824.0, sug_ctx);
+                err_out = msg;
+                return QUMA_ERR_OUT_OF_MEMORY;
+            }
+            return quma_hip_err(e, "hipMalloc d_state", err_out);
+        }
         if ((e = hipMemset(d_state, 0, state_total)) != hipSuccess) return quma_hip_err(e, "hipMemset d_state", err_out);
         uint8_t * stp = (uint8_t *) d_state;
         auto st_alloc = [&](size_t bytes) -> void * {
@@ -1174,8 +1197,8 @@ QUMA_API QumaStatus QUMA_CALL quma_engine_create(
         }
 
         const int32_t ctx_len = (config->ctx_len > 0) ? config->ctx_len : 2048;
-        if (ctx_len < 64 || ctx_len > 32768) {
-            set_error_tls("quma_engine_create: ctx_len out of supported range [64..32768]");
+        if (ctx_len < 64 || ctx_len > 262144) {
+            set_error_tls("quma_engine_create: ctx_len out of supported range [64..262144]");
             return QUMA_ERR_INVALID_ARG;
         }
         int32_t draft_n = (config->draft_n > 0) ? config->draft_n : 8;

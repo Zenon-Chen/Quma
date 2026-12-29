@@ -783,6 +783,59 @@ pub struct PreflightSummary {
     pub diagnostics: Vec<String>,
 }
 
+pub const QUMA_MIN_CTX_LEN: i32 = 64;
+pub const QUMA_MAX_CTX_LEN: i32 = 262_144;
+pub const QUMA_WDDM_HIP_OVERHEAD_GIB: f64 = 0.87;
+
+/// Estimate total GPU memory (GiB) required on AMD RDNA 3 / 3.5 (`gfx11xx`) for Qwen4-35B-A3B
+/// given `ctx_len`, whether DFlash2 speculative drafting is active, and whether the drafter is Q4_0.
+///
+/// Accounts for:
+/// - Target model arena + 30L GDN/PLE state + scratch (~9.711 GiB fixed)
+/// - Target 10-layer Full-Attn FP16 KV (`20 KiB / token`)
+/// - DFlash2 drafter weights/scratch (Q8_0 ~284.72 MiB; Q4_0 ~147.13 MiB)
+/// - DFlash2 5-layer SWA circular KV (`(ctx + 16) * 5 KiB` when `ctx <= 2048`, else fixed `4096 * 5 KiB = 20.00 MiB`)
+pub fn estimate_gfx11_vram_gib(ctx_len: i32, has_draft: bool, draft_is_q4: bool) -> f64 {
+    let ctx = (ctx_len.max(QUMA_MIN_CTX_LEN)) as f64;
+    let target_fixed_gib = 9.711_f64;
+    let target_kv_gib = (ctx * 20.0) / (1024.0 * 1024.0);
+    let draft_gib = if has_draft {
+        let draft_fixed_mib = if draft_is_q4 { 147.13_f64 } else { 284.72_f64 };
+        let draft_kv_mib = if ctx_len <= 2048 {
+            ((ctx + 16.0) * 5.0) / 1024.0
+        } else {
+            20.00_f64
+        };
+        (draft_fixed_mib + draft_kv_mib) / 1024.0
+    } else {
+        0.0
+    };
+    ((target_fixed_gib + target_kv_gib + draft_gib) * 100.0).round() / 100.0
+}
+
+/// Recommend a safe `--ctx` ceiling (floored to 2048-token steps in `[2048..=262144]`)
+/// for a machine with `combined_gpu_mem_gib` (Dedicated + Shared WDDM budget).
+pub fn recommend_safe_max_ctx(
+    combined_gpu_mem_gib: f64,
+    has_draft: bool,
+    draft_is_q4: bool,
+) -> i32 {
+    let avail_hip_gib = (combined_gpu_mem_gib - QUMA_WDDM_HIP_OVERHEAD_GIB).max(0.0);
+    // Reserve ~0.20 GiB for desktop/DWM jitter on shared UMA
+    let usable_gib = (avail_hip_gib - 0.20).max(0.0);
+    let fixed_base_gib = 9.711_f64
+        + if has_draft {
+            let draft_fixed_mib = if draft_is_q4 { 147.13_f64 } else { 284.72_f64 };
+            (draft_fixed_mib + 20.00_f64) / 1024.0
+        } else {
+            0.0
+        };
+    let rem_kv_gib = (usable_gib - fixed_base_gib).max(0.0);
+    let raw_tokens = (rem_kv_gib * 1024.0 * 1024.0 / 20.0).floor() as i32;
+    let stepped = (raw_tokens / 2048) * 2048;
+    stepped.clamp(2048, QUMA_MAX_CTX_LEN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,5 +935,25 @@ mod tests {
             .expect("0x1902 should hit planned profile");
         assert_eq!(k2e.status, "planned");
         assert_eq!(k2e.diagnostic_code.as_deref(), Some("GPU_UNSUPPORTED_PLANNED"));
+    }
+
+    #[test]
+    fn vram_estimation_and_safe_ctx_recommendations() {
+        // Empirical 2K points match measured HIP allocations
+        assert!((estimate_gfx11_vram_gib(2048, true, false) - 10.04).abs() <= 0.02);
+        assert!((estimate_gfx11_vram_gib(2048, true, true) - 9.90).abs() <= 0.02);
+        assert!((estimate_gfx11_vram_gib(2048, false, false) - 9.75).abs() <= 0.02);
+
+        // Long context scaling with circular DF2 SWA KV (20 MiB cap > 2K)
+        assert!((estimate_gfx11_vram_gib(32_768, true, false) - 10.63).abs() <= 0.03);
+        assert!((estimate_gfx11_vram_gib(65_536, true, false) - 11.26).abs() <= 0.03);
+        assert!((estimate_gfx11_vram_gib(131_072, true, false) - 12.51).abs() <= 0.03);
+        assert!((estimate_gfx11_vram_gib(262_144, true, false) - 15.01).abs() <= 0.03);
+
+        // 16G/8G UMA (11.74 GiB combined -> ~10.87 GiB HIP budget) should cap below 64K
+        let safe_16g = recommend_safe_max_ctx(11.74, true, false);
+        assert!(safe_16g >= 16_384 && safe_16g <= 32_768, "safe_16g={safe_16g}");
+        // 32G/4G UMA (17.81 GiB combined -> ~16.94 GiB HIP budget) comfortably reaches 256K
+        assert_eq!(recommend_safe_max_ctx(17.81, true, false), QUMA_MAX_CTX_LEN);
     }
 }

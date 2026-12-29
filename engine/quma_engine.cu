@@ -351,10 +351,19 @@ struct QumaEngine {
         const size_t ssm_b  = 30ULL * 32 * 128 * 128 * 4;     // 60 MiB
         const size_t conv_b = 30ULL * 3 * 8192 * 4;           // 2.81 MiB
         const size_t pconv_b= 9ULL * 8192 * 4;                // 0.28 MiB
-        const size_t kv_one = (size_t) max_ctx * 2 * 256 * 2; // 4 MiB @ 4096 ctx
-        const size_t kv_b   = 10ULL * 2 * kv_one;             // 80 MiB @ 4096 ctx
+        const size_t kv_one = (size_t) max_ctx * 2 * 256 * 2; // 1 KiB/tok per K/V per Full-Attn layer
+        const size_t kv_b   = 10ULL * 2 * kv_one;             // 20 KiB/tok across 10 Full-Attn layers
         const size_t state_total = ssm_b + conv_b + pconv_b + kv_b + 65536;
-        quma_check(hipMalloc(&d_state, state_total), "hipMalloc d_state");
+        hipError_t e_st = hipMalloc(&d_state, state_total);
+        if (e_st != hipSuccess) {
+            size_t fb = 0, tb = 0; (void) hipMemGetInfo(&fb, &tb);
+            std::fprintf(stderr,
+                "[Quma] Out of GPU memory allocating KV state for ctx_len=%d (KV=%.1f MiB, State=%.1f MiB, "
+                "VRAM Free=%.2f / %.2f GiB): %s\n",
+                max_ctx, kv_b / 1048576.0, state_total / 1048576.0,
+                fb / 1073741824.0, tb / 1073741824.0, hipGetErrorString(e_st));
+            return false;
+        }
         quma_check(hipMemset(d_state, 0, state_total), "zero d_state");
         uint8_t * stp = (uint8_t *) d_state;
         auto st_alloc = [&](size_t bytes) -> void * {
@@ -672,7 +681,7 @@ struct QumaEngine {
                 });
                 t_qsa_att += t_ms([&]{
                     k_quma_attn_prep_imrope_kv<<<dim3(18, N), 256, 0, stream>>>(d_qkvz, lw.attn_q_norm, lw.attn_k_norm, d_pos, d_kv_len, d_attn_tmp, d_kv_k[ai], d_kv_v[ai], hdr.rms_eps, hdr.rope_theta);
-                    k_quma_gqa_attn_gated<<<dim3(4, N), 128, 0, stream>>>(d_attn_tmp, d_qkvz, d_kv_k[ai], d_kv_v[ai], nullptr, d_kv_len, d_attn_o, N);
+                    quma_launch_gqa_attn_gated(stream, d_attn_tmp, d_qkvz, d_kv_k[ai], d_kv_v[ai], nullptr, d_kv_len, d_attn_o, d_logits, N);
                 });
                 t_qsa_mm += t_ms([&]{
                     k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
@@ -803,7 +812,7 @@ struct QumaEngine {
                     plan.project(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N);
                     k_quma_attn_prep_imrope_kv<<<dim3(18, N), 256, 0, stream>>>(d_qkvz, lw.attn_q_norm, lw.attn_k_norm, d_pos, d_kv_len, d_attn_tmp, d_kv_k[ai], d_kv_v[ai], hdr.rms_eps, hdr.rope_theta);
                     snap(p + "qsa_q", d_attn_tmp, N * 4096);
-                    k_quma_gqa_attn_gated<<<dim3(4, N), 128, 0, stream>>>(d_attn_tmp, d_qkvz, d_kv_k[ai], d_kv_v[ai], nullptr, d_kv_len, d_attn_o, N);
+                    quma_launch_gqa_attn_gated(stream, d_attn_tmp, d_qkvz, d_kv_k[ai], d_kv_v[ai], nullptr, d_kv_len, d_attn_o, d_logits, N);
                     snap(p + "qsa_att", d_attn_o, N * 4096);
                     k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
                     plan.project(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
@@ -981,6 +990,10 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    if (ctx_len < 64 || ctx_len > 262144) {
+        std::fprintf(stderr, "[Quma] --ctx out of supported range [64..262144] (got %d)\n", ctx_len);
+        return 1;
+    }
     if (draft_n < 2) draft_n = 2;
     if (draft_n > 8) draft_n = 8;
 
@@ -1003,7 +1016,7 @@ int main(int argc, char ** argv) {
     QumaDFlash2 df2;
     bool has_draft = false;
     if (draft_path && draft_path[0]) {
-        if (!df2.init(draft_path, std::max(2048, ctx_len))) return 1;
+        if (!df2.init(draft_path, ctx_len)) return 1;
         df2.adapt_enabled = use_adapt;
         has_draft = true;
         eng.tap_enabled = true;

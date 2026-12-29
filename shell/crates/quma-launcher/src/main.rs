@@ -22,7 +22,8 @@ use download::{
 use job::JobObject;
 use quma_core::blob::is_valid_sha256_hex;
 use quma_core::{
-    sha256_file, BlobStore, BundleManifest, Catalog, MirrorSpec, Preset, ProbeReport,
+    estimate_gfx11_vram_gib, recommend_safe_max_ctx, sha256_file, BlobStore, BundleManifest,
+    Catalog, MirrorSpec, Preset, ProbeReport, QUMA_WDDM_HIP_OVERHEAD_GIB,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -142,6 +143,21 @@ enum Commands {
         /// HIP GPU device ordinal (`-1` = `QUMA_DEVICE_AUTO`, auto-selecting the first AMD gfx11 APU).
         #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
         device_id: i32,
+        /// Override context length (`64..=262144`, defaults to preset `2048`).
+        #[arg(long, value_parser = clap::value_parser!(i32).range(64..=262_144))]
+        ctx: Option<i32>,
+        /// Unlock stochastic sampling (`temperature > 0`) even when DFlash2 drafter is loaded (falls back to pure batch-1).
+        #[arg(long)]
+        allow_sampling: bool,
+        /// Override default reasoning effort (`off`, `low`, `high`, `xhigh`) when client omits thinking controls.
+        #[arg(long)]
+        default_thinking: Option<String>,
+        /// Override per-request HTTP timeout in seconds (`0` = unlimited; auto-scales for `ctx > 8192`).
+        #[arg(long)]
+        request_timeout: Option<u64>,
+        /// Explicitly allow wildcard `*` CORS origins (default restricts to localhost).
+        #[arg(long)]
+        cors_allow_all: bool,
         /// Disable DFlash2 speculative drafter (pure batch-1 decode).
         #[arg(long)]
         no_draft: bool,
@@ -1017,6 +1033,21 @@ async fn wait_shutdown_signal() {
     }
 }
 
+/// Evaluate whether requested `--ctx` exceeds estimated available HIP GPU memory
+/// (`combined_gpu_mem_gib - 0.87 GiB`). Returns `(estimated_vram_gib, avail_hip_gib, recommended_safe_ctx)`
+/// along with `exceeds_budget`.
+pub fn check_serve_vram_guardrail(
+    combined_gpu_mem_gib: f64,
+    ctx_len: i32,
+    has_draft: bool,
+    draft_is_q4: bool,
+) -> (f64, f64, i32, bool) {
+    let est = estimate_gfx11_vram_gib(ctx_len, has_draft, draft_is_q4);
+    let avail = (combined_gpu_mem_gib - QUMA_WDDM_HIP_OVERHEAD_GIB).max(0.0);
+    let safe_ctx = recommend_safe_max_ctx(combined_gpu_mem_gib, has_draft, draft_is_q4);
+    (est, avail, safe_ctx, est > avail)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_serve(
     dir_opt: Option<&Path>,
@@ -1030,6 +1061,11 @@ async fn cmd_serve(
     runtime_dir_opt: Option<&Path>,
     server_bin: Option<&Path>,
     device_id: i32,
+    ctx_opt: Option<i32>,
+    allow_sampling: bool,
+    default_thinking_opt: Option<&str>,
+    request_timeout_opt: Option<u64>,
+    cors_allow_all: bool,
     no_draft: bool,
     no_prewarm: bool,
     host: &str,
@@ -1114,6 +1150,37 @@ async fn cmd_serve(
     } else {
         None
     };
+
+    // Pre-launch VRAM guardrail for requested --ctx (non-blocking warning so power users can probe)
+    let effective_ctx = ctx_opt
+        .or_else(|| preset.as_ref().map(|p| p.engine_config.ctx_len))
+        .unwrap_or(2048);
+    let draft_asset = manifest.shared_asset_by_role("draft_model");
+    let has_draft_planned = !no_draft && draft_asset.is_some();
+    let draft_is_q4 = draft_asset
+        .map(|a| a.filename.to_ascii_lowercase().contains("q4"))
+        .unwrap_or(false);
+    let (est_vram_gib, avail_hip_gib, safe_ctx, exceeds_vram) = check_serve_vram_guardrail(
+        report.preflight.combined_gpu_mem_gib,
+        effective_ctx,
+        has_draft_planned,
+        draft_is_q4,
+    );
+    if exceeds_vram {
+        eprintln!(
+            "[quma] WARNING: --ctx {} estimated GPU memory is ~{:.2} GiB, exceeding estimated HIP budget ~{:.2} GiB (combined {:.2} GiB - {:.2} GiB WDDM overhead). Recommended safe --ctx <= {} (or pass --no-draft). Continuing launch...",
+            effective_ctx,
+            est_vram_gib,
+            avail_hip_gib,
+            report.preflight.combined_gpu_mem_gib,
+            QUMA_WDDM_HIP_OVERHEAD_GIB,
+            safe_ctx
+        );
+        eprintln!(
+            "[quma] 警告：--ctx {} 预计占用显存约 {:.2} GiB，超出本机估算 HIP 可用预算约 {:.2} GiB，可能触发显存不足或换页降速；建议调低至 --ctx {} 以内（或加 --no-draft）。仍继续尝试启动...",
+            effective_ctx, est_vram_gib, avail_hip_gib, safe_ctx
+        );
+    }
 
     let engine_path = if let Some(p) = engine_opt {
         p.to_path_buf()
@@ -1253,6 +1320,21 @@ async fn cmd_serve(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
+    if let Some(c) = ctx_opt {
+        cmd.arg("--ctx").arg(c.to_string());
+    }
+    if allow_sampling {
+        cmd.arg("--allow-sampling");
+    }
+    if let Some(dt) = default_thinking_opt {
+        cmd.arg("--default-thinking").arg(dt);
+    }
+    if let Some(rt) = request_timeout_opt {
+        cmd.arg("--request-timeout").arg(rt.to_string());
+    }
+    if cors_allow_all {
+        cmd.arg("--cors-allow-all");
+    }
     if no_draft {
         cmd.arg("--no-draft");
     }
@@ -1359,12 +1441,60 @@ async fn cmd_serve(
         .and_then(|v| v.as_u64())
         .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0))
         .unwrap_or(0.0);
+    let live_ctx = ready_body
+        .as_ref()
+        .and_then(|v| v.get("max_ctx"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32)
+        .unwrap_or(effective_ctx);
+    let live_has_draft = ready_body
+        .as_ref()
+        .and_then(|v| v.get("has_draft"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(has_draft_planned);
+    let live_spec_mode = ready_body
+        .as_ref()
+        .and_then(|v| v.get("spec_mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(if live_has_draft { "tree" } else { "disabled" });
+    let live_greedy_locked = ready_body
+        .as_ref()
+        .and_then(|v| v.get("greedy_locked"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(live_has_draft && !allow_sampling);
+    let live_use_graph = ready_body
+        .as_ref()
+        .and_then(|v| v.get("use_graph"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let live_est_vram = ready_body
+        .as_ref()
+        .and_then(|v| v.get("estimated_vram_gib"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(est_vram_gib);
+    let mode_line = if live_greedy_locked {
+        format!(
+            "DFlash2 {} (greedy locked: temperature=0, use_graph={}) | ctx={} (~{:.2} GiB)",
+            live_spec_mode, live_use_graph, live_ctx, live_est_vram
+        )
+    } else if live_has_draft {
+        format!(
+            "DFlash2 {} (sampling unlocked via --allow-sampling, use_graph={}) | ctx={} (~{:.2} GiB)",
+            live_spec_mode, live_use_graph, live_ctx, live_est_vram
+        )
+    } else {
+        format!(
+            "Pure Batch-1 (no drafter, sampling enabled, use_graph={}) | ctx={} (~{:.2} GiB)",
+            live_use_graph, live_ctx, live_est_vram
+        )
+    };
 
     println!("============================================================");
     println!("Quma Ready — OpenAI-Compatible Local Inference Service");
     println!("  Endpoint : http://{}:{}/v1", probe_host, port);
     println!("  Model ID : {}", manifest.model_id);
     println!("  Bundle   : {}", manifest.bundle_id);
+    println!("  Mode     : {}", mode_line);
     println!(
         "  Hardware : {} ({}, GPU Mem {:.2} GiB [UMA {:.2} GiB], VRAM Free {:.2} GiB)",
         gpu_name, gpu_arch, report.preflight.combined_gpu_mem_gib, report.preflight.uma_gib, vram_free_gib
@@ -1372,9 +1502,9 @@ async fn cmd_serve(
     if let Some(p) = &preset {
         println!(
             "  Preset   : ctx={} draft_n={} spec_mode={} adapt={}",
-            p.engine_config.ctx_len,
+            live_ctx,
             p.engine_config.draft_n,
-            p.engine_config.spec_mode,
+            live_spec_mode,
             p.engine_config.adapt
         );
     }
@@ -1486,6 +1616,11 @@ async fn main() -> Result<()> {
             runtime_dir,
             server_bin,
             device_id,
+            ctx,
+            allow_sampling,
+            default_thinking,
+            request_timeout,
+            cors_allow_all,
             no_draft,
             no_prewarm,
             host,
@@ -1504,6 +1639,11 @@ async fn main() -> Result<()> {
                 runtime_dir.as_deref(),
                 server_bin.as_deref(),
                 device_id,
+                ctx,
+                allow_sampling,
+                default_thinking.as_deref(),
+                request_timeout,
+                cors_allow_all,
                 no_draft,
                 no_prewarm,
                 &host,
@@ -1651,5 +1791,23 @@ mod tests {
         let (_, _, _, diag5) =
             resolve_manifest_from_catalog(&catalog_path, &catalog, &r5, None).unwrap();
         assert_eq!(diag5.as_deref(), Some("GPU_UNSUPPORTED_PLANNED"));
+    }
+
+    #[test]
+    fn test_serve_vram_guardrail_flags_64k_on_16g_and_passes_on_32g() {
+        // 16G/8G UMA (11.74 GiB combined -> 10.87 GiB HIP budget)
+        let (est_2k, avail_16g, _, warn_2k) = check_serve_vram_guardrail(11.74, 2048, true, false);
+        assert!(!warn_2k, "2K must fit 16G/8G UMA (est={est_2k}, avail={avail_16g})");
+
+        let (est_64k, _, safe_16g, warn_64k) =
+            check_serve_vram_guardrail(11.74, 65_536, true, false);
+        assert!(warn_64k, "64K must trigger VRAM guardrail on 16G/8G UMA (est={est_64k})");
+        assert!(safe_16g >= 16_384 && safe_16g <= 32_768);
+
+        // 32G/4G UMA (17.81 GiB combined -> 16.94 GiB HIP budget) passes even 256K
+        let (est_256k, _, safe_32g, warn_256k) =
+            check_serve_vram_guardrail(17.81, 262_144, true, false);
+        assert!(!warn_256k, "256K must fit 32G/4G UMA (est={est_256k})");
+        assert_eq!(safe_32g, 262_144);
     }
 }

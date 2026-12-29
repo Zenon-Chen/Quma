@@ -16,13 +16,15 @@ use clap::Parser;
 use dll::{EngineLaunchConfig, QumaDll, QumaEngineInstance};
 use quma_core::blob::{validate_safe_rel_path, BlobStore};
 use quma_core::capi::*;
-use quma_core::schema::{BundleManifest, Preset};
+use quma_core::schema::{
+    estimate_gfx11_vram_gib, BundleManifest, Preset, QUMA_MAX_CTX_LEN, QUMA_MIN_CTX_LEN,
+};
 use server::{build_router, AppState};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokenizer::Qwen4Tokenizer;
+use tokenizer::{normalize_thinking_controls, Qwen4Tokenizer};
 use tracing::{info, warn};
 use worker::WorkerHandle;
 
@@ -93,9 +95,21 @@ struct Cli {
     #[arg(long, allow_hyphen_values = true)]
     device_id: Option<i32>,
 
-    /// Override context length (--ctx)
-    #[arg(long)]
+    /// Override context length (64..=262144; defaults to preset 2048)
+    #[arg(long, value_parser = clap::value_parser!(i32).range(64..=262_144))]
     ctx: Option<i32>,
+
+    /// Unlock stochastic sampling (temperature > 0) even when a DFlash2 drafter is loaded (falls back to pure Batch=1)
+    #[arg(long)]
+    allow_sampling: bool,
+
+    /// Override default reasoning effort (`off`, `low`, `high`, `xhigh`) when client omits thinking controls
+    #[arg(long)]
+    default_thinking: Option<String>,
+
+    /// Override per-request HTTP timeout in seconds (0 = unlimited; auto-scales to 1800s for ctx > 8192 and 0 for ctx >= 65536 when omitted)
+    #[arg(long)]
+    request_timeout: Option<u64>,
 
     /// Disable startup hipGraph pre-warming (`QUMA_ENGINE_FLAG_PREWARM_GRAPHS`)
     #[arg(long)]
@@ -117,6 +131,25 @@ struct Cli {
 fn default_builtin_preset() -> Preset {
     serde_json::from_str(include_str!("../../../../bundles/presets/qwen4-35b-a3b-gfx11.json"))
         .expect("embedded default preset JSON must be valid")
+}
+
+/// Resolve effective request timeout: explicit CLI override wins; otherwise auto-scale
+/// long contexts (> 8K -> 1800s, >= 64K -> unlimited) so long prefill never trips HTTP 504.
+pub fn resolve_request_timeout_sec(
+    cli_override: Option<u64>,
+    ctx_len: i32,
+    preset_default: u64,
+) -> u64 {
+    if let Some(v) = cli_override {
+        return v;
+    }
+    if ctx_len >= 65_536 {
+        0
+    } else if ctx_len > 8_192 {
+        preset_default.max(1800)
+    } else {
+        preset_default
+    }
 }
 
 struct ResolvedPaths {
@@ -392,7 +425,27 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let resolved = resolve_inputs(&cli)?;
+    let mut resolved = resolve_inputs(&cli)?;
+
+    if let Some(ref dt) = cli.default_thinking {
+        let parsed = normalize_thinking_controls(None, Some(dt.as_str()), "high")
+            .with_context(|| format!("invalid --default-thinking '{dt}'"))?;
+        resolved
+            .preset
+            .tokenizer_config
+            .chat_protocol
+            .default_reasoning_effort = parsed.as_str().to_string();
+    }
+
+    let ctx_len = cli.ctx.unwrap_or(resolved.preset.engine_config.ctx_len);
+    if !(QUMA_MIN_CTX_LEN..=QUMA_MAX_CTX_LEN).contains(&ctx_len) {
+        bail!(
+            "--ctx {} out of supported range [{}..={}]",
+            ctx_len,
+            QUMA_MIN_CTX_LEN,
+            QUMA_MAX_CTX_LEN
+        );
+    }
 
     let t0 = Instant::now();
     info!(
@@ -418,7 +471,6 @@ async fn main() -> Result<()> {
     );
     let dll = QumaDll::load(&resolved.engine_dll, cli.runtime_dir.as_deref())?;
 
-    let ctx_len = cli.ctx.unwrap_or(resolved.preset.engine_config.ctx_len);
     let device_id = cli
         .device_id
         .unwrap_or(resolved.preset.engine_config.device_id);
@@ -485,12 +537,44 @@ async fn main() -> Result<()> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let has_draft = worker.static_info().has_draft != 0;
+    let greedy_locked = has_draft && !cli.allow_sampling;
+    let draft_is_q4 = resolved
+        .draft_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase().contains("q4"))
+        .unwrap_or(false);
+    let estimated_vram_gib = estimate_gfx11_vram_gib(ctx_len, has_draft, draft_is_q4);
+    let request_timeout_sec = resolve_request_timeout_sec(
+        cli.request_timeout,
+        ctx_len,
+        resolved.preset.server_defaults.request_timeout_sec,
+    );
+    let spec_mode_str = match spec_mode {
+        QUMA_SPEC_TREE if has_draft => "tree",
+        QUMA_SPEC_CHAIN if has_draft => "chain",
+        _ => "disabled",
+    }
+    .to_string();
+    let default_effort = resolved
+        .preset
+        .tokenizer_config
+        .chat_protocol
+        .default_reasoning_effort
+        .clone();
+
     let state = AppState {
         worker: worker.clone(),
         tokenizer,
         preset: Arc::new(resolved.preset),
         model_id: resolved.model_id.clone(),
         bundle_id: resolved.bundle_id.clone(),
+        spec_mode: spec_mode_str.clone(),
+        allow_sampling: cli.allow_sampling,
+        greedy_locked,
+        use_graph: eng_cfg.use_graph,
+        estimated_vram_gib,
+        request_timeout_sec,
         started_at: Instant::now(),
         created_ts,
         cors_allow_all: cli.cors_allow_all,
@@ -501,9 +585,34 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("failed to bind HTTP server to {addr}"))?;
 
+    let mode_banner = if greedy_locked {
+        format!(
+            "DFlash2 {} (greedy locked: temperature=0, use_graph={})",
+            spec_mode_str, eng_cfg.use_graph
+        )
+    } else if has_draft {
+        format!(
+            "DFlash2 {} (sampling unlocked via --allow-sampling, use_graph={})",
+            spec_mode_str, eng_cfg.use_graph
+        )
+    } else {
+        format!(
+            "Pure Batch-1 (no drafter, sampling enabled, use_graph={})",
+            eng_cfg.use_graph
+        )
+    };
+    let timeout_str = if request_timeout_sec == 0 {
+        "unlimited".to_string()
+    } else {
+        format!("{request_timeout_sec}s")
+    };
     info!(
         "Quma Service Shell listening on http://{addr}/v1 (model='{}', bundle='{}')",
         resolved.model_id, resolved.bundle_id
+    );
+    info!(
+        "Mode: {} | ctx={} (~{:.2} GiB) | default_thinking={} | timeout={}",
+        mode_banner, ctx_len, estimated_vram_gib, default_effort, timeout_str
     );
 
     let worker_for_sig = worker.clone();
@@ -557,6 +666,9 @@ mod tests {
             model_id: None,
             device_id: None,
             ctx: None,
+            allow_sampling: false,
+            default_thinking: None,
+            request_timeout: None,
             no_prewarm: false,
             cors_allow_all: false,
             host: None,
@@ -625,5 +737,22 @@ mod tests {
         assert!(resolve_manifest_preset_path(man, "../presets/p.json").is_ok());
         assert!(resolve_manifest_preset_path(man, "../../evil.json").is_err());
         assert!(resolve_manifest_preset_path(man, r"C:\evil.json").is_err());
+    }
+
+    #[test]
+    fn request_timeout_auto_scales_for_long_context() {
+        // Default short context keeps preset 300s
+        assert_eq!(resolve_request_timeout_sec(None, 2048, 300), 300);
+        assert_eq!(resolve_request_timeout_sec(None, 8192, 300), 300);
+        // > 8192 and < 65536 scales up to 1800s
+        assert_eq!(resolve_request_timeout_sec(None, 16_384, 300), 1800);
+        assert_eq!(resolve_request_timeout_sec(None, 32_768, 300), 1800);
+        assert_eq!(resolve_request_timeout_sec(None, 65_535, 300), 1800);
+        // >= 65536 becomes unlimited (0)
+        assert_eq!(resolve_request_timeout_sec(None, 65_536, 300), 0);
+        assert_eq!(resolve_request_timeout_sec(None, 262_144, 300), 0);
+        // Explicit CLI override always wins
+        assert_eq!(resolve_request_timeout_sec(Some(60), 131_072, 300), 60);
+        assert_eq!(resolve_request_timeout_sec(Some(0), 2048, 300), 0);
     }
 }

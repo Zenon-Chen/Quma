@@ -424,7 +424,20 @@ impl ReasoningEffort {
     }
 }
 
-/// Normalize `(enable_thinking, reasoning_effort)` strictly matching `Qwen4ChatEncoder::THINKING_MAPPING`.
+fn parse_reasoning_effort_token(raw: &str) -> Result<ReasoningEffort> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" | "false" => Ok(ReasoningEffort::Off),
+        "minimal" | "low" => Ok(ReasoningEffort::Low),
+        "medium" | "mid" | "default" | "high" => Ok(ReasoningEffort::High),
+        "xhigh" | "max" => Ok(ReasoningEffort::XHigh),
+        other => bail!(
+            "unsupported reasoning_effort '{other}'; expected one of off, none, low, minimal, medium, high, xhigh"
+        ),
+    }
+}
+
+/// Normalize `(enable_thinking, reasoning_effort)` with case-insensitive OpenAI-compatible
+/// aliases (`none/off/disabled/false`, `minimal/low`, `medium/mid/default/high`, `xhigh/max`).
 pub fn normalize_thinking_controls(
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
@@ -432,20 +445,9 @@ pub fn normalize_thinking_controls(
 ) -> Result<ReasoningEffort> {
     let parsed_effort = match reasoning_effort {
         None => None,
-        Some("xhigh") => Some(ReasoningEffort::XHigh),
-        Some("high") => Some(ReasoningEffort::High),
-        Some("low") => Some(ReasoningEffort::Low),
-        Some("off") => Some(ReasoningEffort::Off),
-        Some(other) => bail!(
-            "unsupported reasoning_effort '{other}'; expected one of xhigh, high, low, off"
-        ),
+        Some(raw) => Some(parse_reasoning_effort_token(raw)?),
     };
-    let fallback = match default_effort {
-        "xhigh" => ReasoningEffort::XHigh,
-        "low" => ReasoningEffort::Low,
-        "off" => ReasoningEffort::Off,
-        _ => ReasoningEffort::High,
-    };
+    let fallback = parse_reasoning_effort_token(default_effort).unwrap_or(ReasoningEffort::High);
 
     match (enable_thinking, parsed_effort) {
         (None, None) => Ok(fallback),
@@ -655,16 +657,18 @@ fn render_tool_call(segs: &mut Vec<EncodeSegment>, tc: &Value) -> Result<()> {
             if trimmed.is_empty() {
                 Vec::new()
             } else {
-                let parsed: Value = serde_json::from_str(trimmed)
-                    .with_context(|| format!("tool arguments not valid JSON: {s}"))?;
-                match parsed {
-                    Value::Object(map) => map.into_iter().collect(),
-                    _ => Vec::new(),
+                // Gracefully degrade malformed/truncated historical tool_call arguments instead
+                // of permanently returning HTTP 400 and bricking the conversation.
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(Value::Object(map)) => map.into_iter().collect(),
+                    Ok(_) | Err(_) => {
+                        vec![("raw".to_string(), Value::String(trimmed.to_string()))]
+                    }
                 }
             }
         }
         Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        _ => bail!("unsupported tool arguments type"),
+        Some(other) => vec![("raw".to_string(), Value::String(value_as_text(other)))],
     };
 
     let mut body = String::new();
@@ -1076,5 +1080,99 @@ mod tests {
             },
         )
         .is_ok());
+    }
+
+    #[test]
+    fn reasoning_effort_aliases_and_case_insensitivity() {
+        assert_eq!(
+            normalize_thinking_controls(None, Some("medium"), "high").unwrap(),
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            normalize_thinking_controls(None, Some("MEDIUM"), "low").unwrap(),
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            normalize_thinking_controls(None, Some("none"), "high").unwrap(),
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            normalize_thinking_controls(None, Some("disabled"), "high").unwrap(),
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            normalize_thinking_controls(None, Some("false"), "high").unwrap(),
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            normalize_thinking_controls(None, Some("minimal"), "high").unwrap(),
+            ReasoningEffort::Low
+        );
+        assert_eq!(
+            normalize_thinking_controls(None, Some("max"), "low").unwrap(),
+            ReasoningEffort::XHigh
+        );
+        assert_eq!(
+            normalize_thinking_controls(Some(false), Some("none"), "high").unwrap(),
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            normalize_thinking_controls(Some(true), Some("medium"), "off").unwrap(),
+            ReasoningEffort::High
+        );
+        assert!(normalize_thinking_controls(None, Some("bogus"), "high").is_err());
+    }
+
+    #[test]
+    fn malformed_historical_tool_call_arguments_degrade_without_error() {
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("check weather".into())),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"city\": \"Beijing"
+                    }
+                })]),
+                tool_call_id: None,
+                id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(Value::String("retry please".into())),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                id: None,
+            },
+        ];
+        let segs = build_qwen4_segments(
+            &msgs,
+            &Qwen4ChatOptions {
+                tools: None,
+                add_generation_prompt: true,
+                reasoning_effort: ReasoningEffort::Off,
+                preserve_thinking: true,
+            },
+        )
+        .expect("malformed historical tool arguments must not fail request");
+        assert!(segs
+            .iter()
+            .any(|s| s.text.contains("<function=get_weather>") && s.text.contains("<parameter=raw>")));
     }
 }

@@ -137,8 +137,9 @@ inline void enqueue_40L_body(Core & e, int N, bool compute_logits, bool tree_ver
             k_quma_attn_prep_imrope_kv<<<dim3(18, N), 256, 0, e.stream>>>(
                 e.d_qkvz, lw.attn_q_norm, lw.attn_k_norm, e.d_pos, e.d_kv_len, e.d_attn_tmp, e.d_kv_k[ai], e.d_kv_v[ai],
                 e.hdr.rms_eps, e.hdr.rope_theta);
-            k_quma_gqa_attn_gated<<<dim3(4, N), 128, 0, e.stream>>>(
-                e.d_attn_tmp, e.d_qkvz, e.d_kv_k[ai], e.d_kv_v[ai], tree_verify ? e.d_tmask : nullptr, e.d_kv_len, e.d_attn_o, N);
+            quma_launch_gqa_attn_gated(
+                e.stream, e.d_attn_tmp, e.d_qkvz, e.d_kv_k[ai], e.d_kv_v[ai],
+                tree_verify ? e.d_tmask : nullptr, e.d_kv_len, e.d_attn_o, e.d_logits, N);
         }
 
         if (!fused || lw.is_full_attn) {
