@@ -57,17 +57,7 @@ struct QumaLogger {
     }
 };
 
-static inline bool quma_utf8_to_wide(const char * utf8, std::wstring & out) {
-    if (!utf8 || !utf8[0]) { out.clear(); return false; }
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, nullptr, 0);
-    if (n <= 0) return false;
-    out.resize((size_t)(n - 1));
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, &out[0], n) <= 0) {
-        out.clear();
-        return false;
-    }
-    return true;
-}
+#include "quma_host_win.h"
 
 static inline QumaStatus quma_hip_err(hipError_t e, const char * where, std::string & err_out) {
     if (e == hipSuccess) return QUMA_OK;

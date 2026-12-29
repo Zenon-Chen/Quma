@@ -10,6 +10,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "quma_kernels.cuh"
+#include "quma_ple_win.h"
 #include "quma_dflash2.cuh"
 #include <cstdio>
 #include <cstdlib>
@@ -32,29 +33,6 @@ static inline void quma_check(hipError_t e, const char * msg) {
     }
 }
 
-static inline float fp16_bits_to_f32(uint16_t h) {
-    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
-    uint32_t e = (h >> 10) & 0x1Fu;
-    uint32_t m = h & 0x3FFu;
-    uint32_t out;
-    if (e == 0) {
-        if (m == 0) out = s;
-        else {
-            e = 1;
-            while ((m & 0x400u) == 0) { m <<= 1; e--; }
-            m &= 0x3FFu;
-            out = s | ((e + 112) << 23) | (m << 13);
-        }
-    } else if (e == 31) {
-        out = s | 0x7F800000u | (m << 13);
-    } else {
-        out = s | ((e + 112) << 23) | (m << 13);
-    }
-    float f;
-    std::memcpy(&f, &out, 4);
-    return f;
-}
-
 static void make_rademacher_host(float * out, int K, uint32_t seed) {
     uint32_t s = seed;
     for (int i = 0; i < K; ++i) {
@@ -65,264 +43,6 @@ static void make_rademacher_host(float * out, int K, uint32_t seed) {
     }
 }
 
-// ============================================================================
-// Fast Cached Parallel-NVMe IQ4_NL PLE Table Reader (reads directly from the Unsloth engram GGUF)
-//   - 64K direct-mapped RAM cache (5.0 MiB) -> <5 us on repeated tokens/ngrams
-//   - 4 independent Win32 FILE_FLAG_RANDOM_ACCESS handles + persistent worker burst
-//     for lockless parallel NVMe reads on cache misses (N=1..16)!
-// ============================================================================
-struct QumaPleReader {
-    static constexpr size_t CACHE_SIZE = 262144; // 20 MiB direct-mapped RAM cache (4x larger -> far fewer NVMe misses!)
-    static constexpr size_t CACHE_MASK = CACHE_SIZE - 1;
-    static constexpr int    N_IO       = 16;     // QD=16 concurrent NVMe random-access reads!
-    static constexpr int8_t KVALUES_IQ4NL[16] = {
-        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-    };
-
-    struct CacheSlot {
-        uint64_t row_id = ~0ULL;
-        uint8_t  raw[72];
-    };
-    struct MissReq {
-        int      out_idx;
-        uint64_t row_id;
-    };
-
-    HANDLE h_io[N_IO] = {
-        INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE,
-        INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE,
-        INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE,
-        INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE
-    };
-    uint64_t data_start = 0;
-    uint64_t n_rows = 0;
-    std::vector<CacheSlot> cache;
-
-    // Persistent 3-worker burst pool (main thread acts as worker 0 -> 4 concurrent handles!)
-    std::thread workers[N_IO - 1];
-    std::mutex mtx;
-    std::condition_variable cv_start, cv_done;
-    bool stop_pool = false;
-    uint64_t job_gen = 0;
-    int active_workers = 0;
-    const MissReq * cur_misses = nullptr;
-    uint8_t (*cur_bufs)[72] = nullptr;
-    int cur_n_miss = 0;
-    std::atomic<int> cur_next{0};
-
-    static inline bool pread72(HANDLE h, uint64_t off, uint8_t * dst) {
-        OVERLAPPED ov{};
-        ov.Offset     = (DWORD)(off & 0xFFFFFFFFu);
-        ov.OffsetHigh = (DWORD)(off >> 32);
-        DWORD br = 0;
-        return ReadFile(h, dst, 72, &br, &ov) && br == 72;
-    }
-
-    void worker_loop(int wid) {
-        uint64_t seen_gen = 0;
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                cv_start.wait(lk, [&] { return stop_pool || job_gen != seen_gen; });
-                if (stop_pool) return;
-                seen_gen = job_gen;
-            }
-            for (;;) {
-                int m = cur_next.fetch_add(1, std::memory_order_relaxed);
-                if (m >= cur_n_miss) break;
-                uint64_t off = data_start + cur_misses[m].row_id * 72ULL;
-                if (!pread72(h_io[wid], off, cur_bufs[m])) std::memset(cur_bufs[m], 0, 72);
-            }
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                if (--active_workers == 0) cv_done.notify_one();
-            }
-        }
-    }
-
-    bool open(const char * gguf_path) {
-        if (!gguf_path || !gguf_path[0]) return false;
-        FILE * fp = std::fopen(gguf_path, "rb");
-        if (!fp) return false;
-        char magic[4];
-        uint32_t ver = 0; uint64_t nt = 0, nkv = 0;
-        if (std::fread(magic, 1, 4, fp) != 4 || std::memcmp(magic, "GGUF", 4) != 0) { std::fclose(fp); return false; }
-        std::fread(&ver, 4, 1, fp);
-        std::fread(&nt, 8, 1, fp);
-        std::fread(&nkv, 8, 1, fp);
-        auto skip_str = [&]() {
-            uint64_t l = 0; std::fread(&l, 8, 1, fp);
-            _fseeki64(fp, (int64_t) l, SEEK_CUR);
-        };
-        auto skip_val = [&](auto & self, uint32_t vt) -> void {
-            static const int sz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
-            if (vt == 8) { skip_str(); return; }
-            if (vt == 9) {
-                uint32_t et = 0; uint64_t n = 0;
-                std::fread(&et, 4, 1, fp); std::fread(&n, 8, 1, fp);
-                if (et < 13 && sz[et] > 0) _fseeki64(fp, (int64_t)(n * (uint64_t) sz[et]), SEEK_CUR);
-                else for (uint64_t i = 0; i < n; ++i) self(self, et);
-                return;
-            }
-            if (vt < 13) _fseeki64(fp, sz[vt], SEEK_CUR);
-        };
-        for (uint64_t i = 0; i < nkv; ++i) {
-            skip_str();
-            uint32_t vt = 0; std::fread(&vt, 4, 1, fp);
-            skip_val(skip_val, vt);
-        }
-        uint64_t t_off = 0;
-        for (uint64_t i = 0; i < nt; ++i) {
-            skip_str();
-            uint32_t nd = 0; std::fread(&nd, 4, 1, fp);
-            uint64_t dims[4] = {1,1,1,1};
-            for (uint32_t d = 0; d < nd; ++d) std::fread(&dims[d], 8, 1, fp);
-            uint32_t tt = 0; uint64_t off = 0;
-            std::fread(&tt, 4, 1, fp); std::fread(&off, 8, 1, fp);
-            if (i == 0) { n_rows = dims[1]; t_off = off; }
-        }
-        int64_t pos = _ftelli64(fp);
-        std::fclose(fp);
-        data_start = (((uint64_t) pos + 31ULL) & ~31ULL) + t_off;
-
-        for (int i = 0; i < N_IO; ++i) {
-            h_io[i] = CreateFileA(gguf_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                  OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-            if (h_io[i] == INVALID_HANDLE_VALUE) { close(); return false; }
-        }
-        cache.assign(CACHE_SIZE, CacheSlot{});
-        stop_pool = false;
-        job_gen = 0;
-        for (int i = 0; i < N_IO - 1; ++i) {
-            workers[i] = std::thread(&QumaPleReader::worker_loop, this, i + 1);
-        }
-        return true;
-    }
-
-    void close() {
-        if (workers[0].joinable()) {
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                stop_pool = true;
-            }
-            cv_start.notify_all();
-            for (int i = 0; i < N_IO - 1; ++i) {
-                if (workers[i].joinable()) workers[i].join();
-            }
-        }
-        for (int i = 0; i < N_IO; ++i) {
-            if (h_io[i] != INVALID_HANDLE_VALUE) { CloseHandle(h_io[i]); h_io[i] = INVALID_HANDLE_VALUE; }
-        }
-        cache.clear();
-    }
-    ~QumaPleReader() { close(); }
-
-    static inline size_t slot_of(uint64_t row) {
-        return (size_t)((row * 11400714819323198485ULL) >> 46) & CACHE_MASK;
-    }
-
-    static inline void dequant_iq4nl_128(const uint8_t * blk_buf, float * dst) {
-        for (int b = 0; b < 4; ++b) {
-            const uint8_t * bp = blk_buf + b * 18;
-            uint16_t dh = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
-            float d = fp16_bits_to_f32(dh);
-            const uint8_t * qs = bp + 2;
-            for (int j = 0; j < 16; ++j) {
-                dst[b * 32 + j]      = d * (float) KVALUES_IQ4NL[qs[j] & 0x0F];
-                dst[b * 32 + 16 + j] = d * (float) KVALUES_IQ4NL[qs[j] >> 4];
-            }
-        }
-    }
-
-    void prefetch_one(const QumaHeader & hdr, int32_t tok, int32_t p2, int32_t p1) {
-        if (h_io[0] == INVALID_HANDLE_VALUE) return;
-        float dummy[2048];
-        read_batch_ple(hdr, &tok, 1, p2, p1, dummy, nullptr);
-    }
-
-    void read_batch_ple(const QumaHeader & hdr, const int32_t * tokens, int N, int32_t p2, int32_t p1, float * out_n2048, const int32_t * parent = nullptr) {
-        if (h_io[0] == INVALID_HANDLE_VALUE) { std::memset(out_n2048, 0, (size_t) N * 2048 * 4); return; }
-        constexpr int MAX_REQS = 16 * 16;
-        uint64_t req_rows[MAX_REQS];
-        MissReq  misses[MAX_REQS];
-        uint8_t  miss_bufs[MAX_REQS][72];
-        int n_miss = 0;
-
-        const int64_t eos = (int64_t) hdr.ple_eos_id;
-        int32_t seq_p2 = p2, seq_p1 = p1;
-        for (int t = 0; t < N; ++t) {
-            int32_t tok = tokens[t];
-            int32_t prev[2];
-            if (!parent) {
-                prev[0] = seq_p2; prev[1] = seq_p1;
-                seq_p2 = seq_p1; seq_p1 = tok;
-            } else {
-                int pi1 = parent[t];
-                int pi2 = (pi1 >= 0) ? parent[pi1] : -1;
-                prev[1] = (pi1 >= 0) ? tokens[pi1] : p1;
-                prev[0] = (pi2 >= 0) ? tokens[pi2] : ((pi1 >= 0) ? p1 : p2);
-            }
-            uint64_t mixed = (uint64_t)(int64_t) tok * hdr.ple_multipliers[0];
-            bool cut = false;
-            for (int s = 1; s < 3; ++s) {
-                int32_t pt = cut ? -1 : prev[2 - s];
-                cut = cut || (pt < 0) || (pt == (int32_t) eos);
-                mixed ^= (uint64_t)(cut ? eos : (int64_t) pt) * hdr.ple_multipliers[s];
-                int base = (s - 1) * 8;
-                for (int g = 0; g < 8; ++g) {
-                    uint64_t r = (uint64_t)(mixed % hdr.ple_vocab_sizes[base + g] + hdr.ple_offsets[base + g]);
-                    int idx = t * 16 + base + g;
-                    req_rows[idx] = r;
-                    const CacheSlot & sl = cache[slot_of(r)];
-                    if (sl.row_id == r) {
-                        dequant_iq4nl_128(sl.raw, out_n2048 + (size_t) idx * 128);
-                    } else {
-                        misses[n_miss++] = { idx, r };
-                    }
-                }
-            }
-        }
-
-        if (n_miss > 0) {
-            if (n_miss >= 6) {
-                {
-                    std::lock_guard<std::mutex> lk(mtx);
-                    cur_misses = misses;
-                    cur_bufs   = miss_bufs;
-                    cur_n_miss = n_miss;
-                    cur_next.store(0, std::memory_order_relaxed);
-                    active_workers = N_IO - 1;
-                    ++job_gen;
-                }
-                cv_start.notify_all();
-                // Main thread helps as worker 0!
-                for (;;) {
-                    int m = cur_next.fetch_add(1, std::memory_order_relaxed);
-                    if (m >= n_miss) break;
-                    uint64_t off = data_start + misses[m].row_id * 72ULL;
-                    if (!pread72(h_io[0], off, miss_bufs[m])) std::memset(miss_bufs[m], 0, 72);
-                }
-                {
-                    std::unique_lock<std::mutex> lk(mtx);
-                    cv_done.wait(lk, [&] { return active_workers == 0; });
-                }
-            } else {
-                for (int m = 0; m < n_miss; ++m) {
-                    uint64_t off = data_start + misses[m].row_id * 72ULL;
-                    if (!pread72(h_io[0], off, miss_bufs[m])) std::memset(miss_bufs[m], 0, 72);
-                }
-            }
-            for (int m = 0; m < n_miss; ++m) {
-                CacheSlot & sl = cache[slot_of(misses[m].row_id)];
-                sl.row_id = misses[m].row_id;
-                std::memcpy(sl.raw, miss_bufs[m], 72);
-                dequant_iq4nl_128(miss_bufs[m], out_n2048 + (size_t) misses[m].out_idx * 128);
-            }
-        }
-    }
-};
-
-// ============================================================================
 // Tensor Pointer Table for Fast O(1) Layer Dispatch
 // ============================================================================
 struct QumaW4 { const void * ptr = nullptr; uint64_t sc_off = 0; };
@@ -615,12 +335,13 @@ struct QumaEngine {
 
         // Open lazy PLE GGUF reader
         if (ple_gguf_path && ple_gguf_path[0]) {
-            if (ple_reader.open(ple_gguf_path)) {
-                std::printf("[Quma] Lazy PLE IQ4_NL reader opened (%llu rows, offset=%llu)\n",
-                            (unsigned long long) ple_reader.n_rows, (unsigned long long) ple_reader.data_start);
-            } else {
-                std::fprintf(stderr, "[Quma] WARN: Could not open PLE GGUF %s (PLE zeroed)\n", ple_gguf_path);
+            std::string error;
+            if (ple_reader.open(ple_gguf_path, hdr, error) != QUMA_OK) {
+                std::fprintf(stderr, "[Quma] %s\n", error.c_str());
+                return false;
             }
+            std::printf("[Quma] Lazy PLE %s reader opened (%llu rows)\n",
+                        ple_reader.format_name(), (unsigned long long) ple_reader.n_rows);
         }
 
         // Allocate static state arena (30L GDN SSM + Conv + PLE Conv + 10L FP16 KV cache)
@@ -900,7 +621,9 @@ struct QumaEngine {
             h_tmask_pin[t] = tree.mask[t];
             read_tok_embd_row(tree.tokens[t], h_embd_pin + (size_t) t * 2048);
         }
-        ple_reader.read_batch_ple(hdr, tree.tokens, N, last_tok[0], last_tok[1], h_ple_pin, tree.parent);
+        if (!ple_reader.read_batch_ple(hdr, tree.tokens, N, last_tok[0], last_tok[1], h_ple_pin, tree.parent)) {
+            std::fprintf(stderr, "[Quma] PLE: row read failed\n"); std::exit(1);
+        }
         if (out_io_ms) *out_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
 
         auto tg0 = std::chrono::steady_clock::now();
@@ -976,7 +699,9 @@ struct QumaEngine {
             h_pos_pin[t] = kv_len + t;
             read_tok_embd_row(tokens[t], h_embd_pin + (size_t) t * 2048);
         }
-        ple_reader.read_batch_ple(hdr, tokens, N, last_tok[0], last_tok[1], h_ple_pin);
+        if (!ple_reader.read_batch_ple(hdr, tokens, N, last_tok[0], last_tok[1], h_ple_pin)) {
+            std::fprintf(stderr, "[Quma] PLE: row read failed\n"); std::exit(1);
+        }
         for (int t = 0; t < N; ++t) { last_tok[0] = last_tok[1]; last_tok[1] = tokens[t]; }
         if (out_io_ms) *out_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
 
@@ -1134,7 +859,9 @@ struct QumaEngine {
                 h_pos_pin[t] = t;
                 read_tok_embd_row(toks[t], h_embd_pin + (size_t) t * 2048);
             }
-            ple_reader.read_batch_ple(hdr, toks.data(), N, -1, -1, h_ple_pin);
+            if (!ple_reader.read_batch_ple(hdr, toks.data(), N, -1, -1, h_ple_pin)) {
+                std::fprintf(stderr, "[Quma] PLE: row read failed\n"); std::exit(1);
+            }
             h_kv_pin[0] = 0;
             hipMemcpy(d_embd, h_embd_pin, (size_t) N * 2048 * 4, hipMemcpyHostToDevice);
             hipMemcpy(d_ple_emb, h_ple_pin, (size_t) N * 2048 * 4, hipMemcpyHostToDevice);
