@@ -891,12 +891,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn local_tiktoken() -> Option<PathBuf> {
-        let p = PathBuf::from(r"D:\models\qwen4\bf16\tiktoken.model");
-        if p.is_file() {
-            Some(p)
-        } else {
-            None
-        }
+        crate::test_weights().map(|root| root.join("tiktoken.model"))
     }
 
     #[test]
@@ -904,12 +899,12 @@ mod tests {
         let Some(p) = local_tiktoken() else {
             return;
         };
-        let cfg = PathBuf::from(r"D:\models\qwen4\bf16\tokenizer_config.json");
+        let cfg = p.with_file_name("tokenizer_config.json");
         let tok = Qwen4Tokenizer::from_tiktoken_file(&p, Some(&cfg)).expect("load tiktoken.model");
         assert_eq!(tok.num_base_tokens(), 248_044);
         assert_eq!(tok.vocab_size(), 248_320);
 
-        // Exact example from D:\models\qwen4\bf16\README-tokenizer.md!
+        // Exact example from the Qwen4 tokenizer README.
         let msgs = vec![ChatMessage {
             role: "user".to_string(),
             content: Some(Value::String(

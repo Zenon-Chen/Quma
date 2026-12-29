@@ -19,6 +19,7 @@
 #define QUMA_BUILD_DLL 1
 #include "quma_capi.h"
 #include "quma_kernels.cuh"
+#include "quma_gfx11_plan.cuh"
 #include "quma_ple_win.h"
 #include "quma_dflash2_lib.cuh"
 
@@ -204,6 +205,7 @@ struct QumaEngineCore {
     int32_t  * d_top1 = nullptr;
     float    * d_top1_v = nullptr;
 
+    QumaGfx11Plan plan;
     bool use_graph = true;
     bool tap_enabled = false;
     hipGraphExec_t graph_exec[17] = {};
@@ -331,6 +333,7 @@ struct QumaEngineCore {
         (void) hipDeviceGetAttribute(&wgp, hipDeviceAttributeMultiprocessorCount, device_id);
         hipDeviceProp_t prop{};
         (void) hipGetDeviceProperties(&prop, device_id);
+        plan = QumaGfx11Plan::for_device(prop.gcnArchName);
         std::snprintf(gpu_name, sizeof(gpu_name), "%s", prop.name);
         std::snprintf(gpu_arch, sizeof(gpu_arch), "%s", prop.gcnArchName);
         gpu_cu_count = wgp * 2;
@@ -703,7 +706,7 @@ struct QumaEngineCore {
         quma_launch_dense_w4a8_splitk<16>(stream, w_down.ptr, w_down.sc_off, d_xlo4, d_xhi4, d_xds, d_splitk_buf, 256, 8192, N, false);
         k_quma_hc_lo_reduce_silu_split4_g32<16><<<dim3(1, N), 256, 0, stream>>>(
             d_splitk_buf, d_hc_inj_part, w_inj ? d_hc_inj : nullptr, d_xlo4, d_xhi4, d_xds, N);
-        quma_launch_hc_up_pre_gated(stream, w_up.ptr, w_up.sc_off, d_xlo4, d_xhi4, d_xds, d_xn, d_mixed, N);
+        plan.hc_up(stream, w_up.ptr, w_up.sc_off, d_xlo4, d_xhi4, d_xds, d_xn, d_mixed, N);
     }
 
     void enqueue_40L_body(int N, bool compute_logits, bool tree_verify = false) {
@@ -735,9 +738,9 @@ struct QumaEngineCore {
 
             if (!lw.is_full_attn) {
                 const int gi = gdn_idx[L];
-                quma_launch_dense_w4a8(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N, true);
+                plan.project(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N);
                 if (tree_verify) {
-                    quma_launch_matvec_f16(stream, lw.gdn_ba, d_mixed, d_gdn_ba_save[gi], 64, 2048, N);
+                    plan.gate(stream, lw.gdn_ba, d_mixed, d_gdn_ba_save[gi], 64, N);
                     k_quma_gdn_conv_silu_tree<<<32, 256, 0, stream>>>(
                         d_qkvz, lw.gdn_conv1d, d_gdn_conv[gi], d_gdn_conv_save[gi], d_gdn_qkv_save[gi], d_parent, N);
                     if (N <= 6) {
@@ -750,37 +753,37 @@ struct QumaEngineCore {
                             d_dfs_ops, d_dfs_n_ops, hdr.rms_eps);
                     }
                 } else {
-                    quma_launch_matvec_f16(stream, lw.gdn_ba, d_mixed, d_ba, 64, 2048, N);
+                    plan.gate(stream, lw.gdn_ba, d_mixed, d_ba, 64, N);
                     k_quma_gdn_conv_silu<<<32, 256, 0, stream>>>(d_qkvz, lw.gdn_conv1d, d_gdn_conv[gi], d_conv_out, N, 1);
                     k_quma_gdn_recurrence<<<dim3(32, 16), 64, 0, stream>>>(
                         d_conv_out, d_ba, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm[gi], d_attn_tmp, N, 1, hdr.rms_eps);
                 }
                 k_quma_gdn_norm_gated<<<dim3(32, N), 128, 0, stream>>>(d_attn_tmp, d_qkvz, lw.gdn_norm, d_attn_o, hdr.rms_eps);
                 k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                quma_launch_dense_w4a8(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, true);
+                plan.project(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
             } else {
                 const int ai = attn_idx[L];
-                quma_launch_dense_w4a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N, true);
+                plan.project(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N);
                 k_quma_attn_prep_imrope_kv<<<dim3(18, N), 256, 0, stream>>>(
                     d_qkvz, lw.attn_q_norm, lw.attn_k_norm, d_pos, d_kv_len, d_attn_tmp, d_kv_k[ai], d_kv_v[ai],
                     hdr.rms_eps, hdr.rope_theta);
                 k_quma_gqa_attn_gated<<<dim3(4, N), 128, 0, stream>>>(
                     d_attn_tmp, d_qkvz, d_kv_k[ai], d_kv_v[ai], tree_verify ? d_tmask : nullptr, d_kv_len, d_attn_o, N);
                 k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                quma_launch_dense_w4a8(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, true);
+                plan.project(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
             }
             k_quma_hc_post_combine<<<dim3(8, N), 256, 0, stream>>>(d_res_hc, d_block_out, d_hc_inj);
 
             run_hc_mix(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, N);
-            quma_launch_matvec_f16(stream, lw.router, d_mixed, d_router_l, 256, 2048, N);
-            k_quma_router_topk_dedup<<<1, 256, 0, stream>>>(d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq, N);
+            plan.gate(stream, lw.router, d_mixed, d_router_l, 256, N);
+            plan.route(stream, N, d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq);
             k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
             const int max_grid_u = N * 8;
             k_quma_moe_gu_4a_soa_dedup<<<dim3(8, max_grid_u), 64, 0, stream>>>(
                 lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
             k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
-            k_quma_moe_dn_base5_soa_dedup<<<dim3(16, max_grid_u), 128, 0, stream>>>(
-                d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw, d_hq8p, d_hsc, d_moe_pairs);
+            plan.moe_down(stream, N, d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw,
+                          d_hq8p, d_hsc, d_moe_pairs);
             k_quma_moe_reduce_det<<<dim3(8, N), 256, 0, stream>>>(d_moe_pairs, d_tpid, d_block_out);
 
             k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
@@ -796,11 +799,11 @@ struct QumaEngineCore {
             if (N <= 8) {
                 k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
                 quma_launch_dense_w4a8(stream, lm_head.ptr, lm_head.sc_off, d_xlo4, d_xhi4, d_xds, d_logits, (int) hdr.vocab_size, 2048, N, true);
-                k_quma_argmax_vocab<<<N, 256, 0, stream>>>(d_logits, d_top1, d_top1_v, (int) hdr.vocab_size);
+                plan.argmax(stream, d_logits, hdr.vocab_size, N, d_top1, d_top1_v, d_splitk_buf);
             } else {
                 k_quma_quant_split4_g32<<<dim3(8, 1), 256, 0, stream>>>(d_mixed + (size_t)(N - 1) * 2048, d_xlo4, d_xhi4, d_xds, 2048);
                 quma_launch_dense_w4a8(stream, lm_head.ptr, lm_head.sc_off, d_xlo4, d_xhi4, d_xds, d_logits, (int) hdr.vocab_size, 2048, 1, true);
-                k_quma_argmax_vocab<<<1, 256, 0, stream>>>(d_logits, d_top1 + (N - 1), d_top1_v + (N - 1), (int) hdr.vocab_size);
+                plan.argmax(stream, d_logits, hdr.vocab_size, 1, d_top1 + N - 1, d_top1_v + N - 1, d_splitk_buf);
             }
         }
     }
@@ -905,11 +908,11 @@ struct QumaEngineCore {
         if ((e = hipMemcpyAsync(d_pos,     h_pos_pin,  (size_t) N * 4,        hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd pos", err_out);
         if ((e = hipMemcpyAsync(d_kv_len,  h_kv_pin,   4,                     hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd kvlen", err_out);
 
-        if (use_graph && allow_graph && compute_logits && N >= 1 && N <= 8) {
+        if (use_graph && allow_graph && plan.cache_forward(N, compute_logits)) {
             if (graph_exec[N] == nullptr) {
                 hipGraph_t g = nullptr;
                 if ((e = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal)) != hipSuccess) return quma_hip_err(e, "begin cap", err_out);
-                enqueue_40L_body(N, true, false);
+                enqueue_40L_body(N, compute_logits, false);
                 if ((e = hipStreamEndCapture(stream, &g)) != hipSuccess) return quma_hip_err(e, "end cap", err_out);
                 e = hipGraphInstantiate(&graph_exec[N], g, nullptr, nullptr, 0);
                 (void) hipGraphDestroy(g);
@@ -1733,7 +1736,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     prompt_ids + off, n, want_logits,
                     want_logits ? top1 : nullptr,
                     (want_logits && !is_greedy) ? engine->h_logits.data() : nullptr,
-                    false, err);
+                    !is_last, err);
                 if (status != QUMA_OK) return fail_midflight(status, err);
 
                 if (engine->has_draft) {
@@ -2000,6 +2003,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
             }
 
             if (st_out.finish_reason == QUMA_FINISH_NONE) {
+                int pending_taps = 0;
                 while (st_out.n_generated < gp.max_new_tokens) {
                     if (engine->cancel_flag.load(std::memory_order_acquire)) {
                         st_out.finish_reason = QUMA_FINISH_CANCELLED;
@@ -2017,7 +2021,11 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     if (status != QUMA_OK) return fail_midflight(status, err);
 
                     if (engine->has_draft) {
-                        status = engine->df2.inject_features(engine->eng.stream, engine->eng.d_tap_feats, nullptr, 1, err);
+                        status = engine->eng.plan.strix_point
+                            ? engine->df2.append_target_features(engine->eng.stream, engine->eng.d_tap_feats,
+                                                                  pending_taps, err)
+                            : engine->df2.inject_features(engine->eng.stream, engine->eng.d_tap_feats,
+                                                          nullptr, 1, err);
                         if (status != QUMA_OK) return fail_midflight(status, err);
                         engine->cur_draft_vocab = engine->choose_vocab_for(engine->cur_draft_vocab, anchor_tok);
                     }
@@ -2047,6 +2055,10 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     anchor_tok = next_tok;
                 }
                 if (engine->has_draft) {
+                    // Includes EOS, length, stop IDs and cancellation. A future
+                    // strict prefix extension may immediately resume speculation.
+                    status = engine->df2.flush_target_features(engine->eng.stream, pending_taps, err);
+                    if (status != QUMA_OK) return fail_midflight(status, err);
                     hipError_t e = hipStreamSynchronize(engine->eng.stream);
                     if (e != hipSuccess) return fail_midflight(quma_hip_err(e, "b1 end sync", err), err);
                 }

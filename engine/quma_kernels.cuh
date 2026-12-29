@@ -302,7 +302,7 @@ k_quma_quant_split4_g32(
 //    - M <= 4096 uses block=64 (2 waves -> M=2048 launches 32 blocks saturating all 12 CUs instead of 8!)
 //    - M >  4096 uses block=128 (4 waves -> 4x LDS X sharing!)
 // ============================================================================
-template<int NT, bool USE_NT, int BLK>
+template<int NT, bool USE_NT, int BLK, int FixedGroups = 0, int Unroll = 2>
 static __global__ void __launch_bounds__(BLK)
 k_quma_dense_w4a8_g32_soa_v2(
         const uint4  * __restrict__ W_qs,
@@ -318,7 +318,7 @@ k_quma_dense_w4a8_g32_soa_v2(
     const int wave_g = blockIdx.x * WPB + (tid >> 5);
     const bool valid = (wave_g < (M >> 5));
     const int row    = wave_g * 32 + lane;
-    const int K_g    = K >> 5;
+    const int K_g    = FixedGroups ? FixedGroups : K >> 5;
 
     float acc[NT];
     #pragma unroll
@@ -329,7 +329,7 @@ k_quma_dense_w4a8_g32_soa_v2(
 
     if constexpr (NT <= 2) {
         if (!valid) return;
-        #pragma unroll 2
+        #pragma unroll Unroll
         for (int g = 0; g < K_g; ++g) {
             const uint4 q  = USE_NT ? quma_nt_load_u4(w_blk + (size_t) g * 32) : w_blk[(size_t) g * 32];
             const float dw = __half2float(sc_blk[(size_t) g * 32]);
@@ -347,7 +347,7 @@ k_quma_dense_w4a8_g32_soa_v2(
             }
         }
     } else {
-        constexpr int GT = 8; // 8 * NT * 40B <= 2560B LDS -> 16 waves/SIMD max occupancy, 0 SGPR spills!
+        constexpr int GT = 8; // 8 * NT * 40 bytes of LDS, up to 5120 bytes for prompt tiles.
         __shared__ uint4  s_xlo[GT][NT];
         __shared__ uint4  s_xhi[GT][NT];
         __shared__ float2 s_xds[GT][NT];
@@ -650,7 +650,7 @@ k_quma_hc_lo_reduce_silu_split4_g32(
 // Fused ZERO-SPILL 4-Wave-Parallel HC_UP [8192, 256] W4A8_G32_SOA + Sigmoid Gate + 4-Stream Mean -> d_mixed [N, 2048]!
 //   - grid = 64 blocks x 128 threads (4 waves = 4 streams st=0..3 for same 32 dims!) = 256 waves across all 12 CUs (4x old!)
 //   - Union LDS <= 3.0 KiB -> ZERO SGPR spills (down from 676!), ZERO VGPR spills (down from 18!), 16 waves/SIMD!
-template<int NT>
+template<int NT, int Unroll = 1>
 static __global__ void __launch_bounds__(128)
 k_quma_hc_up_pre_gated_g32_soa(
         const uint4  * __restrict__ W_qs,  // [256 blks][8 g][32 lane]
@@ -695,7 +695,7 @@ k_quma_hc_up_pre_gated_g32_soa(
     #pragma unroll
     for (int t = 0; t < NT; ++t) gate_v[t] = 0.0f;
 
-    #pragma unroll 1
+    #pragma unroll Unroll
     for (int g = 0; g < 8; ++g) {
         const uint4 q  = w_blk[g * 32];
         const float dw = __half2float(sc_blk[g * 32]);
@@ -935,7 +935,7 @@ static inline void quma_launch_matvec_f16_wide(
 // LDS-Tiled 12-CU-Saturating FP16 MatVec (Router [256,2048], gdn_ba [64,2048], DF2 conv_proj/sel_hidden)
 //   - M <= 128 uses BLK=64 (2 waves -> gdn_ba launches 32 blocks saturating ALL 12 CUs instead of 8!)
 //   - M >  128 uses BLK=128 (4 waves -> 4x LDS X sharing across waves, 0 spills, 16 waves/SIMD!)
-template<int NT, int BLK>
+template<int NT, int BLK, int FixedK = 0, int Unroll = 1>
 static __global__ void __launch_bounds__(BLK)
 k_quma_matvec_f16_nt(
         const half  * __restrict__ W, // [M, K] (K multiple of 128)
@@ -957,8 +957,8 @@ k_quma_matvec_f16_nt(
         if (!valid) return;
         // Exact same K4 (stride-128 uint2) accumulation order as NT >= 3 -> 100% BIT-EXACT BATCH == SEQ parity!
         const uint2 * wp = (const uint2 *)(W + (size_t) row * K);
-        const int K4 = K >> 2;
-        #pragma unroll 1
+        const int K4 = (FixedK ? FixedK : K) >> 2;
+        #pragma unroll Unroll
         for (int k0 = 0; k0 < K4; k0 += 32) {
             const uint2 wv = wp[k0 + lane];
             const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&wv.x));
@@ -1555,6 +1555,7 @@ k_quma_gqa_attn_gated(
 // ============================================================================
 // 8a. 1-Barrier Parallel-Token Wave32 Softmax -> Top-8 -> Renormalize -> Deduplicate Experts!
 //     ALL N <= 8 tokens run in parallel across 8 Wave32s in registers (160 barriers -> 1 barrier!)
+template<bool SingleToken = false>
 static __global__ void __launch_bounds__(256)
 k_quma_router_topk_dedup(
         const float * __restrict__ logits,        // [N, 256]
@@ -1574,9 +1575,9 @@ k_quma_router_topk_dedup(
     __shared__ int32_t s_cnt[256];
     __shared__ int32_t s_off[256];
 
-    s_cnt[tid] = 0;
+    if constexpr (!SingleToken) s_cnt[tid] = 0;
 
-    for (int tb = 0; tb < N; tb += 8) {
+    for (int tb = 0; tb < (SingleToken ? 1 : N); tb += 8) {
         const int t = tb + wave;
         if (t < N) {
             const float * row = logits + (size_t) t * 256;
@@ -1628,6 +1629,26 @@ k_quma_router_topk_dedup(
         }
     }
     __syncthreads();
+
+    if constexpr (SingleToken) {
+        // A single top-8 has no duplicates. Compute the same ascending
+        // expert order as the histogram path, retaining the top-k reduction
+        // order via tok_pair_id. Do not reorder floating-point sums.
+        if (tid < 8) {
+            const int expert = s_top_id[tid];
+            int rank = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) rank += s_top_id[j] < expert;
+            uniq_exp_id[rank] = expert;
+            uniq_pair_off[rank] = rank;
+            uniq_pair_cnt[rank] = 1;
+            pair_tok[rank] = 0;
+            pair_w[rank] = s_top_w[tid];
+            tok_pair_id[tid] = rank;
+            if (tid == 0) out_n_uniq[0] = 8;
+        }
+        return;
+    }
 
     if (tid == 0) {
         const int tot_p = N * 8;
@@ -1888,8 +1909,9 @@ k_quma_moe_mid_fwht_quant_pad(
     }
 }
 
-// 8e. Micro-Kernel 3: Deduplicated Down (Base-5 LUT125 G256, Lane-32 SoA, 35 VGPRs, 16 waves!)
-static __global__ void __launch_bounds__(128)
+// 8e. Deduplicated Down (Base-5 LUT125 G256, Lane-32 SoA).
+template<int Block>
+static __global__ void __launch_bounds__(Block)
 k_quma_moe_dn_base5_soa_dedup(
         const uint32_t * __restrict__ lut125,
         const uint8_t  * __restrict__ W_dn,
@@ -1902,13 +1924,18 @@ k_quma_moe_dn_base5_soa_dedup(
         const int32_t  * __restrict__ H_q8_pad,
         const float    * __restrict__ H_sc,
         float          * __restrict__ Y_out) {
-    __shared__ uint32_t s_lut[128];
-    s_lut[threadIdx.x] = lut125[threadIdx.x];
-    __syncthreads();
-
+    static_assert(Block == 64 || Block == 128);
+    constexpr int unroll_chunks = Block == 64 ? 2 : 1;
+    // Uniform per block: inactive experts never need a lookup table.
     const int u_idx = blockIdx.y;
     if (u_idx >= d_n_uniq[0]) return;
-    const int blk  = blockIdx.x * 4 + (threadIdx.x >> 5); // 0..63
+    __shared__ uint32_t s_lut[128];
+    s_lut[threadIdx.x] = lut125[threadIdx.x];
+    if constexpr (Block == 64)
+        s_lut[threadIdx.x + 64] = lut125[threadIdx.x + 64];
+    __syncthreads();
+
+    const int blk  = blockIdx.x * (Block / 32) + (threadIdx.x >> 5); // 0..63
     const int lane = threadIdx.x & 31;
     const int row  = blk * 32 + lane;
 
@@ -1928,7 +1955,7 @@ k_quma_moe_dn_base5_soa_dedup(
             const float dw = __half2float(sc[grp * 32]);
             int s = 0;
             const int32_t * xp_g = H_q8_pad + (size_t) p0 * 140 + grp * 70;
-            #pragma unroll 1
+            #pragma unroll unroll_chunks
             for (int u = 0; u < 10; ++u) {
                 const uint64_t v = __builtin_nontemporal_load(qs + (grp * 10 + u) * 32);
                 const uint32_t c0 = s_lut[(v >>  0) & 0x7Fu];
@@ -1973,7 +2000,7 @@ k_quma_moe_dn_base5_soa_dedup(
             int s0 = 0, s1 = 0;
             const int32_t * xp0_g = H_q8_pad + (size_t) pid0 * 140 + grp * 70;
             const int32_t * xp1_g = H_q8_pad + (size_t) pid1 * 140 + grp * 70;
-            #pragma unroll 1
+            #pragma unroll unroll_chunks
             for (int u = 0; u < 10; ++u) {
                 const uint64_t v = __builtin_nontemporal_load(qs + (grp * 10 + u) * 32);
                 const uint32_t c0 = s_lut[(v >>  0) & 0x7Fu];
@@ -2128,7 +2155,9 @@ k_quma_shexp_gate_add(
 // ============================================================================
 // 10. EXACT W4A8_G32 LM_HEAD GPU ARGMAX!
 // ============================================================================
-// Fast GPU Argmax over [N, V] logits -> top1_id[N] + top1_val[N]
+// One or more independent stripes per token. Each stripe visits IDs in
+// increasing order, preserving the lowest-ID tie break of the full scan.
+template<int STRIPES = 1>
 static __global__ void __launch_bounds__(256)
 k_quma_argmax_vocab(
         const float * __restrict__ logits,
@@ -2145,7 +2174,8 @@ k_quma_argmax_vocab(
     const float * row = logits + (size_t) tok * V;
     float bv = -1e30f;
     int   bi = 0;
-    for (int i = tid; i < V; i += 256) {
+    const int stripe = blockIdx.y;
+    for (int i = stripe * 256 + tid; i < V; i += 256 * STRIPES) {
         float v = row[i];
         if (v > bv) { bv = v; bi = i; }
     }
@@ -2162,8 +2192,32 @@ k_quma_argmax_vocab(
         for (int w = 1; w < 8; ++w) {
             if (s_mv[w] > fv || (s_mv[w] == fv && s_mi[w] < fi)) { fv = s_mv[w]; fi = s_mi[w]; }
         }
-        out_id[tok] = fi;
-        if (out_val) out_val[tok] = fv;
+        out_id[tok * STRIPES + stripe] = fi;
+        if (out_val) out_val[tok * STRIPES + stripe] = fv;
+    }
+}
+
+template<int STRIPES>
+static __global__ void __launch_bounds__(32)
+k_quma_merge_argmax(const int32_t * ids, const float * vals, int32_t * out_id, float * out_val) {
+    const int base = blockIdx.x * STRIPES;
+    float best = -1e30f;
+    int id = 0;
+    #pragma unroll
+    for (int i = threadIdx.x; i < STRIPES; i += 32) {
+        const float v = vals[base + i];
+        const int k = ids[base + i];
+        if (v > best || (v == best && k < id)) { best = v; id = k; }
+    }
+    #pragma unroll
+    for (int off = 16; off; off >>= 1) {
+        const float v = __shfl_xor(best, off, 32);
+        const int k = __shfl_xor(id, off, 32);
+        if (v > best || (v == best && k < id)) { best = v; id = k; }
+    }
+    if (threadIdx.x == 0) {
+        out_id[blockIdx.x] = id;
+        out_val[blockIdx.x] = best;
     }
 }
 

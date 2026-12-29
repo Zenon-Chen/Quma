@@ -10,6 +10,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "quma_kernels.cuh"
+#include "quma_gfx11_plan.cuh"
 #include "quma_ple_win.h"
 #include "quma_dflash2.cuh"
 #include <cstdio>
@@ -186,6 +187,7 @@ struct QumaEngine {
     int32_t  * d_top1 = nullptr;      // [N]
     float    * d_top1_v = nullptr;    // [N]
 
+    QumaGfx11Plan plan;
     bool use_graph = true;
     bool tap_enabled = false;
     hipGraphExec_t graph_exec[17] = {};      // cached static hipGraph per N (1..16) for normal sequential forward!
@@ -219,6 +221,7 @@ struct QumaEngine {
 
         int wgp = 0; hipDeviceGetAttribute(&wgp, hipDeviceAttributeMultiprocessorCount, 0);
         hipDeviceProp_t prop{}; hipGetDeviceProperties(&prop, 0);
+        plan = QumaGfx11Plan::for_device(prop.gcnArchName);
         size_t free_b = 0, tot_b = 0; hipMemGetInfo(&free_b, &tot_b);
         std::printf("[Quma] Device: %s (%s, %d WGPs = %d CUs) | VRAM Free: %.2f / %.2f GiB\n",
                     prop.name, prop.gcnArchName, wgp, wgp * 2, free_b / 1073741824.0, tot_b / 1073741824.0);
@@ -505,7 +508,7 @@ struct QumaEngine {
         quma_launch_dense_w4a8_splitk<16>(stream, w_down.ptr, w_down.sc_off, d_xlo4, d_xhi4, d_xds, d_splitk_buf, 256, 8192, N, false);
         k_quma_hc_lo_reduce_silu_split4_g32<16><<<dim3(1, N), 256, 0, stream>>>(
             d_splitk_buf, d_hc_inj_part, w_inj ? d_hc_inj : nullptr, d_xlo4, d_xhi4, d_xds, N);
-        quma_launch_hc_up_pre_gated(stream, w_up.ptr, w_up.sc_off, d_xlo4, d_xhi4, d_xds, d_xn, d_mixed, N);
+        plan.hc_up(stream, w_up.ptr, w_up.sc_off, d_xlo4, d_xhi4, d_xds, d_xn, d_mixed, N);
     }
 
     // Record the complete 40-layer + head GPU execution body on `stream` (100% hipGraph-capturable!)
@@ -540,9 +543,9 @@ struct QumaEngine {
 
             if (!lw.is_full_attn) {
                 const int gi = gdn_idx[L];
-                quma_launch_dense_w4a8(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N, true);
+                plan.project(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N);
                 if (tree_verify) {
-                    quma_launch_matvec_f16(stream, lw.gdn_ba, d_mixed, d_gdn_ba_save[gi], 64, 2048, N);
+                    plan.gate(stream, lw.gdn_ba, d_mixed, d_gdn_ba_save[gi], 64, N);
                     k_quma_gdn_conv_silu_tree<<<32, 256, 0, stream>>>(
                         d_qkvz, lw.gdn_conv1d, d_gdn_conv[gi], d_gdn_conv_save[gi], d_gdn_qkv_save[gi], d_parent, N);
                     if (N <= 6) {
@@ -555,37 +558,37 @@ struct QumaEngine {
                             d_dfs_ops, d_dfs_n_ops, hdr.rms_eps);
                     }
                 } else {
-                    quma_launch_matvec_f16(stream, lw.gdn_ba, d_mixed, d_ba, 64, 2048, N);
+                    plan.gate(stream, lw.gdn_ba, d_mixed, d_ba, 64, N);
                     k_quma_gdn_conv_silu<<<32, 256, 0, stream>>>(d_qkvz, lw.gdn_conv1d, d_gdn_conv[gi], d_conv_out, N, 1);
                     k_quma_gdn_recurrence<<<dim3(32, 16), 64, 0, stream>>>(
                         d_conv_out, d_ba, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm[gi], d_attn_tmp, N, 1, hdr.rms_eps);
                 }
                 k_quma_gdn_norm_gated<<<dim3(32, N), 128, 0, stream>>>(d_attn_tmp, d_qkvz, lw.gdn_norm, d_attn_o, hdr.rms_eps);
                 k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                quma_launch_dense_w4a8(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, true);
+                plan.project(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
             } else {
                 const int ai = attn_idx[L];
-                quma_launch_dense_w4a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N, true);
+                plan.project(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N);
                 k_quma_attn_prep_imrope_kv<<<dim3(18, N), 256, 0, stream>>>(
                     d_qkvz, lw.attn_q_norm, lw.attn_k_norm, d_pos, d_kv_len, d_attn_tmp, d_kv_k[ai], d_kv_v[ai],
                     hdr.rms_eps, hdr.rope_theta);
                 k_quma_gqa_attn_gated<<<dim3(4, N), 128, 0, stream>>>(
                     d_attn_tmp, d_qkvz, d_kv_k[ai], d_kv_v[ai], tree_verify ? d_tmask : nullptr, d_kv_len, d_attn_o, N);
                 k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                quma_launch_dense_w4a8(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, true);
+                plan.project(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
             }
             k_quma_hc_post_combine<<<dim3(8, N), 256, 0, stream>>>(d_res_hc, d_block_out, d_hc_inj);
 
             run_hc_mix(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, N);
-            quma_launch_matvec_f16(stream, lw.router, d_mixed, d_router_l, 256, 2048, N);
-            k_quma_router_topk_dedup<<<1, 256, 0, stream>>>(d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq, N);
+            plan.gate(stream, lw.router, d_mixed, d_router_l, 256, N);
+            plan.route(stream, N, d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq);
             k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
             const int max_grid_u = N * 8;
             k_quma_moe_gu_4a_soa_dedup<<<dim3(8, max_grid_u), 64, 0, stream>>>(
                 lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
             k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
-            k_quma_moe_dn_base5_soa_dedup<<<dim3(16, max_grid_u), 128, 0, stream>>>(
-                d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw, d_hq8p, d_hsc, d_moe_pairs);
+            plan.moe_down(stream, N, d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw,
+                          d_hq8p, d_hsc, d_moe_pairs);
             k_quma_moe_reduce_det<<<dim3(8, N), 256, 0, stream>>>(d_moe_pairs, d_tpid, d_block_out);
 
             k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
@@ -601,12 +604,12 @@ struct QumaEngine {
             if (N <= 8) {
                 k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
                 quma_launch_dense_w4a8(stream, lm_head.ptr, lm_head.sc_off, d_xlo4, d_xhi4, d_xds, d_logits, (int) hdr.vocab_size, 2048, N, true);
-                k_quma_argmax_vocab<<<N, 256, 0, stream>>>(d_logits, d_top1, d_top1_v, (int) hdr.vocab_size);
+                plan.argmax(stream, d_logits, hdr.vocab_size, N, d_top1, d_top1_v, d_splitk_buf);
             } else {
                 // Prefill chunk (N > 8): only last token needs lm_head (halves d_logits VRAM & speeds up prefill!)
                 k_quma_quant_split4_g32<<<dim3(8, 1), 256, 0, stream>>>(d_mixed + (size_t)(N - 1) * 2048, d_xlo4, d_xhi4, d_xds, 2048);
                 quma_launch_dense_w4a8(stream, lm_head.ptr, lm_head.sc_off, d_xlo4, d_xhi4, d_xds, d_logits, (int) hdr.vocab_size, 2048, 1, true);
-                k_quma_argmax_vocab<<<1, 256, 0, stream>>>(d_logits, d_top1 + (N - 1), d_top1_v + (N - 1), (int) hdr.vocab_size);
+                plan.argmax(stream, d_logits, hdr.vocab_size, 1, d_top1 + N - 1, d_top1_v + N - 1, d_splitk_buf);
             }
         }
     }
@@ -711,11 +714,11 @@ struct QumaEngine {
         quma_check(hipMemcpyAsync(d_pos, h_pos_pin, (size_t) N * 4, hipMemcpyHostToDevice, stream), "pos");
         quma_check(hipMemcpyAsync(d_kv_len, h_kv_pin, 4, hipMemcpyHostToDevice, stream), "kvlen");
 
-        if (use_graph && allow_graph && compute_logits && N >= 1 && N <= 8) {
+        if (use_graph && allow_graph && plan.cache_forward(N, compute_logits)) {
             if (graph_exec[N] == nullptr) {
                 hipGraph_t g = nullptr;
                 quma_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "begin cap");
-                enqueue_40L_body(N, true);
+                enqueue_40L_body(N, compute_logits);
                 quma_check(hipStreamEndCapture(stream, &g), "end cap");
                 quma_check(hipGraphInstantiate(&graph_exec[N], g, nullptr, nullptr, 0), "inst graph");
                 (void) hipGraphDestroy(g);
@@ -760,8 +763,8 @@ struct QumaEngine {
                 const int gi = gdn_idx[L];
                 t_gdn_mm += t_ms([&]{
                     k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
-                    quma_launch_dense_w4a8(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N, true);
-                    quma_launch_matvec_f16(stream, lw.gdn_ba, d_mixed, d_ba, 64, 2048, N);
+                    plan.project(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N);
+                    plan.gate(stream, lw.gdn_ba, d_mixed, d_ba, 64, N);
                 });
                 t_gdn_rec += t_ms([&]{
                     k_quma_gdn_conv_silu<<<32, 256, 0, stream>>>(d_qkvz, lw.gdn_conv1d, d_gdn_conv[gi], d_conv_out, N, 0);
@@ -770,13 +773,13 @@ struct QumaEngine {
                 });
                 t_gdn_mm += t_ms([&]{
                     k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                    quma_launch_dense_w4a8(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, true);
+                    plan.project(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
                 });
             } else {
                 const int ai = attn_idx[L];
                 t_qsa_mm += t_ms([&]{
                     k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
-                    quma_launch_dense_w4a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N, true);
+                    plan.project(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N);
                 });
                 t_qsa_att += t_ms([&]{
                     k_quma_attn_prep_imrope_kv<<<dim3(18, N), 256, 0, stream>>>(d_qkvz, lw.attn_q_norm, lw.attn_k_norm, d_pos, d_kv_len, d_attn_tmp, d_kv_k[ai], d_kv_v[ai], hdr.rms_eps, hdr.rope_theta);
@@ -784,7 +787,7 @@ struct QumaEngine {
                 });
                 t_qsa_mm += t_ms([&]{
                     k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                    quma_launch_dense_w4a8(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, true);
+                    plan.project(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
                 });
             }
             t_hc += t_ms([&]{
@@ -792,8 +795,8 @@ struct QumaEngine {
                 run_hc_mix(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, N);
             });
             t_router += t_ms([&]{
-                quma_launch_matvec_f16(stream, lw.router, d_mixed, d_router_l, 256, 2048, N);
-                k_quma_router_topk_dedup<<<1, 256, 0, stream>>>(d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq, N);
+                plan.gate(stream, lw.router, d_mixed, d_router_l, 256, N);
+                plan.route(stream, N, d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq);
                 k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
             });
             t_moe_gu += t_ms([&]{
@@ -803,7 +806,8 @@ struct QumaEngine {
                 k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
             });
             t_moe_dn += t_ms([&]{
-                k_quma_moe_dn_base5_soa_dedup<<<dim3(16, N * 8), 128, 0, stream>>>(d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw, d_hq8p, d_hsc, d_moe_pairs);
+                plan.moe_down(stream, N, d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw,
+                              d_hq8p, d_hsc, d_moe_pairs);
                 k_quma_moe_reduce_det<<<dim3(8, N), 256, 0, stream>>>(d_moe_pairs, d_tpid, d_block_out);
             });
             t_shexp += t_ms([&]{
@@ -818,7 +822,7 @@ struct QumaEngine {
             run_hc_mix(head_hc_norm, head_hc_down, head_hc_up, nullptr, N);
             k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
             quma_launch_dense_w4a8(stream, lm_head.ptr, lm_head.sc_off, d_xlo4, d_xhi4, d_xds, d_logits, (int) hdr.vocab_size, 2048, N, true);
-            k_quma_argmax_vocab<<<N, 256, 0, stream>>>(d_logits, d_top1, d_top1_v, (int) hdr.vocab_size);
+            plan.argmax(stream, d_logits, hdr.vocab_size, N, d_top1, d_top1_v, d_splitk_buf);
         });
         double sum = t_hc + t_gdn_mm + t_gdn_rec + t_qsa_mm + t_qsa_att + t_router + t_moe_gu + t_moe_mid + t_moe_dn + t_shexp + t_head;
         std::printf("\n=== Quma 40-Layer Real GPU X-Ray Profile (W4A8_G32, N=%d) ===\n", N);
@@ -893,9 +897,9 @@ struct QumaEngine {
                 k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
                 if (!lw.is_full_attn) {
                     const int gi = gdn_idx[L];
-                    quma_launch_dense_w4a8(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N, true);
+                    plan.project(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N);
                     snap(p + "gdn_qkvz", d_qkvz, N * 12288);
-                    quma_launch_matvec_f16(stream, lw.gdn_ba, d_mixed, d_ba, 64, 2048, N);
+                    plan.gate(stream, lw.gdn_ba, d_mixed, d_ba, 64, N);
                     k_quma_gdn_conv_silu<<<32, 256, 0, stream>>>(d_qkvz, lw.gdn_conv1d, d_gdn_conv[gi], d_conv_out, N, 1);
                     snap(p + "gdn_conv", d_conv_out, N * 8192);
                     k_quma_gdn_recurrence<<<dim3(32, 16), 64, 0, stream>>>(d_conv_out, d_ba, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm[gi], d_attn_tmp, N, 1, hdr.rms_eps);
@@ -903,29 +907,30 @@ struct QumaEngine {
                     k_quma_gdn_norm_gated<<<dim3(32, N), 128, 0, stream>>>(d_attn_tmp, d_qkvz, lw.gdn_norm, d_attn_o, hdr.rms_eps);
                     snap(p + "gdn_norm", d_attn_o, N * 4096);
                     k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                    quma_launch_dense_w4a8(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, true);
+                    plan.project(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
                     snap(p + "gdn_out", d_block_out, N * 2048);
                 } else {
                     const int ai = attn_idx[L];
-                    quma_launch_dense_w4a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N, true);
+                    plan.project(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N);
                     k_quma_attn_prep_imrope_kv<<<dim3(18, N), 256, 0, stream>>>(d_qkvz, lw.attn_q_norm, lw.attn_k_norm, d_pos, d_kv_len, d_attn_tmp, d_kv_k[ai], d_kv_v[ai], hdr.rms_eps, hdr.rope_theta);
                     snap(p + "qsa_q", d_attn_tmp, N * 4096);
                     k_quma_gqa_attn_gated<<<dim3(4, N), 128, 0, stream>>>(d_attn_tmp, d_qkvz, d_kv_k[ai], d_kv_v[ai], nullptr, d_kv_len, d_attn_o, N);
                     snap(p + "qsa_att", d_attn_o, N * 4096);
                     k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                    quma_launch_dense_w4a8(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, true);
+                    plan.project(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
                     snap(p + "qsa_out", d_block_out, N * 2048);
                 }
                 k_quma_hc_post_combine<<<dim3(8, N), 256, 0, stream>>>(d_res_hc, d_block_out, d_hc_inj);
                 run_hc_mix(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, N);
                 snap(p + "hc_ffn_mixed", d_mixed, N * 2048);
-                quma_launch_matvec_f16(stream, lw.router, d_mixed, d_router_l, 256, 2048, N);
-                k_quma_router_topk_dedup<<<1, 256, 0, stream>>>(d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq, N);
+                plan.gate(stream, lw.router, d_mixed, d_router_l, 256, N);
+                plan.route(stream, N, d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq);
                 k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
                 k_quma_moe_gu_4a_soa_dedup<<<dim3(8, N * 8), 64, 0, stream>>>(lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
                 snap(p + "moe_hmid", d_hmid, N * 8 * 512);
                 k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
-                k_quma_moe_dn_base5_soa_dedup<<<dim3(16, N * 8), 128, 0, stream>>>(d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw, d_hq8p, d_hsc, d_moe_pairs);
+                plan.moe_down(stream, N, d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw,
+                              d_hq8p, d_hsc, d_moe_pairs);
                 k_quma_moe_reduce_det<<<dim3(8, N), 256, 0, stream>>>(d_moe_pairs, d_tpid, d_block_out);
                 snap(p + "moe_out", d_block_out, N * 2048);
                 k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
@@ -1094,6 +1099,10 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Usage: %s -m <weights.quma> --ple <ple.gguf> [--draft <dflash2 weights>] [-n <tokens>] [options]\n", argv[0]);
         return 1;
     }
+    if (do_verify_spec && (!draft_path || !draft_path[0])) {
+        std::fprintf(stderr, "[Quma] --verify-spec requires --draft\n");
+        return 1;
+    }
 
     QumaEngine eng;
     if (!eng.init(model_path, ple_path, ctx_len, 16)) return 1;
@@ -1122,7 +1131,7 @@ int main(int argc, char ** argv) {
             bool is_last = (off + n == prompt.size());
             int32_t top1[16] = {};
             eng.forward_batch(prompt.data() + off, n, is_last, is_last ? top1 : nullptr,
-                              (is_last && !dump_logits_path.empty()) ? last_logits.data() : nullptr, nullptr, false);
+                              (is_last && !dump_logits_path.empty()) ? last_logits.data() : nullptr, nullptr, !is_last);
             if (is_last) next_tok = top1[n - 1];
             off += n;
         }
@@ -1179,7 +1188,7 @@ int main(int argc, char ** argv) {
             int n = (int) std::min<size_t>(16, prompt.size() - off);
             bool is_last = (off + n == prompt.size());
             int32_t top1[16] = {};
-            eng.forward_batch(prompt.data() + off, n, is_last, is_last ? top1 : nullptr, nullptr, nullptr, false);
+            eng.forward_batch(prompt.data() + off, n, is_last, is_last ? top1 : nullptr, nullptr, nullptr, !is_last);
             df2.inject_features(eng.stream, eng.d_tap_feats, nullptr, n);
             if (is_last) anchor_tok = top1[n - 1];
             off += n;
@@ -1316,6 +1325,7 @@ int main(int argc, char ** argv) {
         std::printf("  Match: %s (len_b1=%zu, len_spec=%zu, first_diff=%d) | Speedup: %.2fx (%.2f -> %.2f tok/s)\n",
                     exact ? "100% BIT-EXACT PASS!" : "MISMATCH!", gen_b1.size(), gen_sp.size(), first_diff,
                     s_b1 > 0 ? (s_sp / s_b1) : 0.0, s_b1, s_sp);
+        if (!exact) return 2;
         gen = gen_sp;
     } else if (has_draft) {
         run_speculative(gen, toks_s);

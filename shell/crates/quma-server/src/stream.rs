@@ -368,15 +368,10 @@ pub fn parse_qwen4_tool_call(body: &str, req_id: u64, index: usize) -> Option<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn load_local_tok() -> Option<Qwen4Tokenizer> {
-        let p = PathBuf::from(r"D:\models\qwen4\bf16\tiktoken.model");
-        if p.is_file() {
-            Some(Qwen4Tokenizer::from_tiktoken_file(&p, None).unwrap())
-        } else {
-            None
-        }
+        let path = crate::test_weights()?.join("tiktoken.model");
+        Some(Qwen4Tokenizer::from_tiktoken_file(&path, None).unwrap())
     }
 
     #[test]
