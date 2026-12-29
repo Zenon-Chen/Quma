@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "quma_format.h"
+#include "quma_gdn_updates.cuh"
 
 typedef uint32_t quma_u32x4 __attribute__((ext_vector_type(4)));
 
@@ -302,7 +303,16 @@ k_quma_quant_split4_g32(
 //    - M <= 4096 uses block=64 (2 waves -> M=2048 launches 32 blocks saturating all 12 CUs instead of 8!)
 //    - M >  4096 uses block=128 (4 waves -> 4x LDS X sharing!)
 // ============================================================================
-template<int NT, bool USE_NT, int BLK, int FixedGroups = 0, int Unroll = 2>
+// Keep the accumulator in registers through the final pointwise operation.
+// The default store also serves the unfused verification and diagnostic paths.
+struct QumaStoreFloat {
+    __device__ __forceinline__ void operator()(float * dst, size_t i, float x) const {
+        dst[i] = x;
+    }
+};
+
+template<int NT, bool USE_NT, int BLK, int FixedGroups = 0, int Unroll = 2,
+         class Store = QumaStoreFloat>
 static __global__ void __launch_bounds__(BLK)
 k_quma_dense_w4a8_g32_soa_v2(
         const uint4  * __restrict__ W_qs,
@@ -311,7 +321,7 @@ k_quma_dense_w4a8_g32_soa_v2(
         const uint4  * __restrict__ X_hi4,
         const float2 * __restrict__ X_ds,
         float        * __restrict__ Y,
-        int M, int K, int tok_off) {
+        int M, int K, int tok_off, Store store = {}) {
     constexpr int WPB = BLK >> 5;
     const int tid    = threadIdx.x;
     const int lane   = tid & 31;
@@ -392,7 +402,7 @@ k_quma_dense_w4a8_g32_soa_v2(
     if (valid) {
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            Y[(size_t)(tok_off + t) * M + row] = acc[t];
+            store(Y, (size_t)(tok_off + t) * M + row, acc[t]);
         }
     }
 }
@@ -650,7 +660,7 @@ k_quma_hc_lo_reduce_silu_split4_g32(
 // Fused ZERO-SPILL 4-Wave-Parallel HC_UP [8192, 256] W4A8_G32_SOA + Sigmoid Gate + 4-Stream Mean -> d_mixed [N, 2048]!
 //   - grid = 64 blocks x 128 threads (4 waves = 4 streams st=0..3 for same 32 dims!) = 256 waves across all 12 CUs (4x old!)
 //   - Union LDS <= 3.0 KiB -> ZERO SGPR spills (down from 676!), ZERO VGPR spills (down from 18!), 16 waves/SIMD!
-template<int NT, int Unroll = 1>
+template<int NT, int Unroll = 1, class Store = QumaStoreFloat>
 static __global__ void __launch_bounds__(128)
 k_quma_hc_up_pre_gated_g32_soa(
         const uint4  * __restrict__ W_qs,  // [256 blks][8 g][32 lane]
@@ -660,7 +670,7 @@ k_quma_hc_up_pre_gated_g32_soa(
         const float2 * __restrict__ X_ds,  // [N][8]
         const float  * __restrict__ xn,    // [N][4][2048]
         float        * __restrict__ mixed, // [N][2048]
-        int tok_off) {
+        int tok_off, Store store = {}) {
     union SharedBuf {
         struct {
             uint4  lo[8][NT];
@@ -728,7 +738,7 @@ k_quma_hc_up_pre_gated_g32_soa(
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const float tot = prod[t] + u.part[0][t][lane] + u.part[1][t][lane] + u.part[2][t][lane];
-            mixed[(size_t)(tok_off + t) * 2048 + d] = tot * 0.25f;
+            store(mixed, (size_t)(tok_off + t) * 2048 + d, tot * 0.25f);
         }
     }
 }
@@ -1297,6 +1307,7 @@ k_quma_gdn_conv_silu(
 //     Exact match to native HF BF16 order & gated_delta_net.cu!
 //     grid = dim3(32 V-heads, 16 col-blocks), block = 64 (2 waves -> 8 cols/block, 8 lanes/col, 16 rows/lane!)
 //     State layout: S[32][128 col][128 row] FP32 (transposed so row dim is contiguous!)
+template<bool Consecutive = false>
 static __global__ void __launch_bounds__(64)
 k_quma_gdn_recurrence(
         const float * __restrict__ conv_out, // [N, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
@@ -1305,11 +1316,15 @@ k_quma_gdn_recurrence(
         const float * __restrict__ dt_bias,  // [32]
         float       * __restrict__ state,    // [32, 128, 128]
         float       * __restrict__ out,      // [N, 4096]
-        int N, int commit_state, float eps) {
-    const int vh = blockIdx.x;       // 0..31
+        int N, int commit_state, float eps,
+        float * __restrict__ scratch = nullptr, const int32_t * pending = nullptr) {
+    using namespace quma_gfx11;
+    // One block updates eight columns (4 KiB). On the decode path put
+    // adjacent blocks in the same head to avoid a 64 KiB stride.
+    const int vh = Consecutive ? (blockIdx.y * 2 + blockIdx.x / 16) : blockIdx.x;       // 0..31
     const int kh = vh >> 1;          // 0..15 (native HF [16, 2] grouping!)
     const int tid = threadIdx.x;     // 0..63
-    const int col = blockIdx.y * 8 + (tid >> 3); // 0..127 (8 cols per block!)
+    const int col = (Consecutive ? blockIdx.x % 16 : blockIdx.y) * 8 + (tid >> 3); // 0..127 (8 cols per block!)
     const int lane8 = tid & 7;       // 0..7 (each lane owns 16 rows: r*8 + lane8!)
 
     __shared__ float s_q[128];
@@ -1320,6 +1335,12 @@ k_quma_gdn_recurrence(
     float4 s4[4];
     #pragma unroll
     for (int r = 0; r < 4; ++r) s4[r] = sp4[r * 8 + lane8]; // 100% 128-byte coalesced float4 loads!
+
+    const int prior = Consecutive ? *pending : -1;
+    const bool defer = prior >= 0 && prior < GDN_WINDOW - 1;
+    if constexpr (Consecutive) {
+        replay_gdn(s4, scratch + vh * GDN_HEAD_STRIDE, prior, col, lane8);
+    }
 
     const float a_h  = gdn_a[vh];
     const float dt_h = dt_bias[vh];
@@ -1360,6 +1381,16 @@ k_quma_gdn_recurrence(
         for (int off = 4; off > 0; off >>= 1) kv += __shfl_xor(kv, off, 8);
 
         const float delta = (v_col - g_val * kv) * beta;
+        if (defer) {
+            float * row = scratch + vh * GDN_HEAD_STRIDE + prior * GDN_RECORD;
+            if (col < 8) {
+                // Block zero owns the common, normalized key for this head.
+                row[tid] = s_k[tid];
+                row[tid + 64] = s_k[tid + 64];
+                if (tid == 0) row[256] = g_val;
+            }
+            if (lane8 == 0) row[128 + col] = delta;
+        }
         float att = 0.0f;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -1378,7 +1409,7 @@ k_quma_gdn_recurrence(
         __syncthreads();
     }
 
-    if (commit_state) {
+    if (commit_state && !defer) {
         #pragma unroll
         for (int r = 0; r < 4; ++r) sp4[r * 8 + lane8] = s4[r];
     }
@@ -1386,13 +1417,14 @@ k_quma_gdn_recurrence(
 
 // 6c. Fused GDN Gated RMSNorm: out[t, h, d] = rms_norm(o[t, h, :], ssm_norm[128]) * sigmoid(z[t, h, d])
 //     grid = dim3(32, N), block = 128
+template<class Store = QumaStoreFloat>
 static __global__ void __launch_bounds__(128)
 k_quma_gdn_norm_gated(
         const float * __restrict__ o_in,     // [N, 4096]
         const float * __restrict__ qkvz,     // [N, 12288] (z starts at col 8192!)
         const float * __restrict__ ssm_norm, // [128]
         float       * __restrict__ dst,      // [N, 4096]
-        float eps) {
+        float eps, Store store = {}) {
     const int h   = blockIdx.x; // 0..31
     const int tok = blockIdx.y;
     const int tid = threadIdx.x; // 0..127
@@ -1403,7 +1435,7 @@ k_quma_gdn_norm_gated(
     __syncthreads();
     const float inv = rsqrtf((s_w[0] + s_w[1] + s_w[2] + s_w[3]) * (1.0f / 128.0f) + eps);
     const float z = qkvz[(size_t) tok * 12288 + 8192 + h * 128 + tid];
-    dst[(size_t) tok * 4096 + h * 128 + tid] = (v * inv * ssm_norm[tid]) * quma_sigmoid(z);
+    store(dst, (size_t) tok * 4096 + h * 128 + tid, (v * inv * ssm_norm[tid]) * quma_sigmoid(z));
 }
 
 // ============================================================================

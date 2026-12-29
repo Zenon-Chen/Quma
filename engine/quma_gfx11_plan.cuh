@@ -13,6 +13,10 @@ struct QumaGfx11Plan {
         return {std::strncmp(arch, "gfx1150", 7) == 0 && (arch[7] == 0 || arch[7] == ':')};
     }
 
+    bool fuse_decode(int n, bool tree_verify) const {
+        return strix_point && n == 1 && !tree_verify;
+    }
+
     bool cache_forward(int n, bool logits) const {
         // Non-overlapping keys in graph_exec[17]. Partial prefills and
         // the final chunk with an LM head must never replay slot 16.

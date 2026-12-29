@@ -4,6 +4,10 @@
 
 The launch plan lives in `engine/quma_gfx11_plan.cuh`. Both the CLI and DLL select it once from the HIP device architecture. It reuses the existing Qwen4 weights, W4A8 kernel and C ABI.
 
+Both entry points record their production graph through `quma_forward.cuh`. On gfx1150, the sequential single-token path fuses the HC output with activation packing, the GDN input projection with causal convolution, the GDN gated normalization with activation packing, and the attention output projection with the residual update. Tree verification keeps its non-mutating history and separate graph cache. The CLI's diagnostic `--profile` and `--debug-det` passes retain the intermediate tensors for inspection. Use end-to-end runs to measure the fused path.
+
+During single-token decode, `quma_gdn_updates.cuh` keeps the last zero to three rank-one updates as FP32 operands in otherwise idle tree scratch. It replays the multiplications in the original order and writes the full 60 MiB state every fourth step. The decode loop flushes any partial window before returning a reusable session, including early stops. Prefill and graph warmup always request immediate writeback. The number of pending updates is a device input, so the graph does not need to be recaptured for each position.
+
 * Prompt tiles of 9 through 16 tokens use a single 64-thread projection for each GDN and attention matrix. Dispatching the exact width avoids reading the weights twice and requires no padded rows. The K reduction order stays the same.
 * The Base5 expert down projection uses two Wave32s per workgroup, with two chunks unrolled per iteration. The grid covers the same 2048 output rows. Each thread loads two lookup entries after the block checks for an active expert. The other GFX11 targets retain four Wave32s per workgroup.
 * Single-token decoding specializes the GDN/GQA output projections, the HC up projection and the FP16 GDN/router gates. The router ranks the eight distinct selected experts directly. It preserves ascending expert order and the permutation for the final top-eight sum.
@@ -33,7 +37,13 @@ $sdk = $env:ROCM_PATH
   "--rocm-path=$sdk" "--rocm-device-lib-path=$sdk\lib\llvm\amdgcn\bitcode" `
   -I "$sdk\include" -L "$sdk\lib" -lamdhip64 engine\tests\test_gfx11_plan.cu -o test-plan.exe
 .\test-plan.exe
+& "$sdk\lib\llvm\bin\clang++.exe" -x hip -std=c++17 -O3 --offload-arch=gfx1150 `
+  "--rocm-path=$sdk" "--rocm-device-lib-path=$sdk\lib\llvm\amdgcn\bitcode" `
+  -I "$sdk\include" -L "$sdk\lib" -lamdhip64 engine\tests\test_gdn_updates.cu -o test-gdn.exe
+.\test-gdn.exe
 ```
+
+The GDN test compares each output and the entire 30-layer state byte for byte against immediate updates. It includes complete and partial windows. Run this test with the same compiler and flags as the engine, since fused multiply-add contraction can change rounding.
 
 The host test uses small synthetic GGUF files. The HIP test compares both plans on the same GPU without model weights. It covers projection widths 1 and 8 through 16, untouched tail rows, HC up, both FP16 gate shapes, routing arrays including equal scores, repeated expert hits and argmax ties. Set the target architecture to the GPU that will run the test. The optional Rust asset tests expect an unpacked weights directory with `tiktoken.model` at its root and a built DLL in `engine/`.
 
