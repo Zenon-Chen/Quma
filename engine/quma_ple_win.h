@@ -108,14 +108,21 @@ struct QumaPleReader {
         char magic[4];
         uint32_t ver = 0; uint64_t nt = 0, nkv = 0;
         if (!rd(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
-            !rd(&ver, 4) || !rd(&nt, 8) || !rd(&nkv, 8) || (ver != 2 && ver != 3) || nt != 1 || nkv > 100000) {
+            !rd(&ver, 4) || !rd(&nt, 8) || !rd(&nkv, 8) || (ver != 2 && ver != 3) || nkv > 100000) {
             std::fclose(fp);
             err_out = "PLE: invalid GGUF header";
+            return QUMA_ERR_INVALID_FORMAT;
+        }
+        if (nt != 1) {
+            std::fclose(fp);
+            err_out = "PLE: expected a single-tensor GGUF (got " + std::to_string(nt) + " tensors)";
             return QUMA_ERR_INVALID_FORMAT;
         }
         auto skip_str = [&]() -> bool {
             uint64_t l = 0;
             if (!rd(&l, 8) || l > (16ULL * 1024 * 1024)) return false;
+            int64_t cur_pos = _ftelli64(fp);
+            if (cur_pos < 0 || (uint64_t) cur_pos > file_size || l > file_size - (uint64_t) cur_pos) return false;
             return _fseeki64(fp, (int64_t) l, SEEK_CUR) == 0;
         };
         auto skip_val = [&](auto & self, uint32_t vt, int depth) -> bool {
@@ -142,14 +149,36 @@ struct QumaPleReader {
         uint32_t alignment = 32;
         for (uint64_t i = 0; i < nkv; ++i) {
             uint64_t len = 0;
-            char key[256];
-            uint32_t vt = 0;
-            if (!rd(&len, 8) || len >= sizeof(key) || !rd(key, (size_t)len) || !rd(&vt, 4)) {
+            if (!rd(&len, 8) || len > (16ULL * 1024 * 1024)) {
                 std::fclose(fp);
                 err_out = "PLE: invalid GGUF key";
                 return QUMA_ERR_INVALID_FORMAT;
             }
-            if (std::string(key, (size_t)len) == "general.alignment") {
+            bool is_alignment = false;
+            if (len == 17) {
+                char key[17];
+                if (!rd(key, sizeof(key))) {
+                    std::fclose(fp);
+                    err_out = "PLE: invalid GGUF key";
+                    return QUMA_ERR_INVALID_FORMAT;
+                }
+                is_alignment = (std::memcmp(key, "general.alignment", 17) == 0);
+            } else {
+                int64_t cur_pos = _ftelli64(fp);
+                if (cur_pos < 0 || (uint64_t) cur_pos > file_size || len > file_size - (uint64_t) cur_pos ||
+                    _fseeki64(fp, (int64_t) len, SEEK_CUR) != 0) {
+                    std::fclose(fp);
+                    err_out = "PLE: invalid GGUF key";
+                    return QUMA_ERR_INVALID_FORMAT;
+                }
+            }
+            uint32_t vt = 0;
+            if (!rd(&vt, 4)) {
+                std::fclose(fp);
+                err_out = "PLE: invalid GGUF key";
+                return QUMA_ERR_INVALID_FORMAT;
+            }
+            if (is_alignment) {
                 if (vt != 4 || !rd(&alignment, 4) || !alignment || (alignment & (alignment - 1))) {
                     std::fclose(fp);
                     err_out = "PLE: invalid GGUF alignment";
@@ -168,9 +197,9 @@ struct QumaPleReader {
             uint64_t len = 0;
             uint32_t nd = 0;
             if (!rd(&len, 8) || len != sizeof(name) || !rd(name, sizeof(name)) ||
-                std::memcmp(name, tensor, sizeof(name)) || !rd(&nd, 4) || nd != 2) {
+                std::memcmp(name, tensor, sizeof(name)) || !rd(&nd, 4) || nd < 2 || nd > 4) {
                 std::fclose(fp);
-                err_out = "PLE: expected a two-dimensional per_layer_token_embd.weight";
+                err_out = "PLE: expected a 2D..4D per_layer_token_embd.weight tensor";
                 return QUMA_ERR_INVALID_FORMAT;
             }
             uint64_t dims[4] = {1,1,1,1};
@@ -179,10 +208,15 @@ struct QumaPleReader {
             }
             uint32_t tt = 0; uint64_t off = 0;
             if (!rd(&tt, 4) || !rd(&off, 8)) { std::fclose(fp); err_out = "PLE: truncated tensor entry"; return QUMA_ERR_INVALID_FORMAT; }
-            if (dims[0] != 128 || (tt != 20 && tt != 8)) {
+            if (dims[0] != 128 || dims[2] != 1 || dims[3] != 1) {
                 std::fclose(fp);
-                err_out = "PLE: expected a single IQ4_NL or Q8_0 GGUF tensor with 128 columns";
+                err_out = "PLE: expected per_layer_token_embd.weight with shape [128, rows(, 1, 1)]";
                 return QUMA_ERR_INVALID_FORMAT;
+            }
+            if (tt != 20 && tt != 8) {
+                std::fclose(fp);
+                err_out = "PLE: unsupported tensor quantization type " + std::to_string(tt) + " (expected IQ4_NL=20 or Q8_0=8)";
+                return QUMA_ERR_UNSUPPORTED;
             }
             row_bytes = tt == 8 ? Q8_BYTES : IQ4_BYTES;
             n_rows = dims[1];
@@ -204,7 +238,9 @@ struct QumaPleReader {
 
         data_start = base + t_off;
         for (int g = 0; g < 16; ++g) {
-            if (!hdr.ple_vocab_sizes[g] || uint64_t(hdr.ple_offsets[g]) + hdr.ple_vocab_sizes[g] > n_rows) {
+            if (!hdr.ple_vocab_sizes[g] ||
+                (uint64_t) hdr.ple_offsets[g] > n_rows ||
+                (uint64_t) hdr.ple_vocab_sizes[g] > n_rows - (uint64_t) hdr.ple_offsets[g]) {
                 err_out = "PLE: hash range exceeds GGUF rows";
                 return QUMA_ERR_INVALID_FORMAT;
             }

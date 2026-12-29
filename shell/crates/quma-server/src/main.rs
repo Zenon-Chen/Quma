@@ -527,7 +527,12 @@ async fn main() -> Result<()> {
 /// Set QUMA_TEST_WEIGHTS to the unpacked Qwen4 bundle to enable asset tests.
 #[cfg(test)]
 fn test_weights() -> Option<PathBuf> {
-    std::env::var_os("QUMA_TEST_WEIGHTS").map(PathBuf::from)
+    let raw = std::env::var_os("QUMA_TEST_WEIGHTS")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    p.is_dir().then_some(p)
 }
 
 #[cfg(test)]
@@ -567,6 +572,13 @@ mod tests {
             return;
         };
         let tok = weights.join("tiktoken.model");
+        let has_quma = weights.join("qwen4-35b-a3b-gfx11.quma").is_file()
+            || weights
+                .join("Qwen4-35B-A3B-gfx11/qwen4-35b-a3b-gfx11.quma")
+                .is_file();
+        if !tok.is_file() || !has_quma {
+            return;
+        }
         let mut cli = empty_cli();
         cli.manifest = Some(manifest);
         cli.weights_root = Some(weights);

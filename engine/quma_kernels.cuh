@@ -1397,10 +1397,10 @@ k_quma_gdn_recurrence(
             const int idx = r * 8 + lane8;
             const float4 kk = sk4[idx];
             const float4 qq = sq4[idx];
-            s4[r].x = g_val * s4[r].x + kk.x * delta;
-            s4[r].y = g_val * s4[r].y + kk.y * delta;
-            s4[r].z = g_val * s4[r].z + kk.z * delta;
-            s4[r].w = g_val * s4[r].w + kk.w * delta;
+            s4[r].x = __fmaf_rn(kk.x, delta, __fmul_rn(g_val, s4[r].x));
+            s4[r].y = __fmaf_rn(kk.y, delta, __fmul_rn(g_val, s4[r].y));
+            s4[r].z = __fmaf_rn(kk.z, delta, __fmul_rn(g_val, s4[r].z));
+            s4[r].w = __fmaf_rn(kk.w, delta, __fmul_rn(g_val, s4[r].w));
             att += s4[r].x * qq.x + s4[r].y * qq.y + s4[r].z * qq.z + s4[r].w * qq.w;
         }
         #pragma unroll
@@ -1670,7 +1670,8 @@ k_quma_router_topk_dedup(
             const int expert = s_top_id[tid];
             int rank = 0;
             #pragma unroll
-            for (int j = 0; j < 8; ++j) rank += s_top_id[j] < expert;
+            for (int j = 0; j < 8; ++j)
+                rank += (s_top_id[j] < expert) || (s_top_id[j] == expert && j < tid);
             uniq_exp_id[rank] = expert;
             uniq_pair_off[rank] = rank;
             uniq_pair_cnt[rank] = 1;
@@ -2249,7 +2250,7 @@ k_quma_merge_argmax(const int32_t * ids, const float * vals, int32_t * out_id, f
     }
     if (threadIdx.x == 0) {
         out_id[blockIdx.x] = id;
-        out_val[blockIdx.x] = best;
+        if (out_val) out_val[blockIdx.x] = best;
     }
 }
 
@@ -2496,10 +2497,10 @@ k_quma_gdn_recurrence_tree(
             const int idx = r * 8 + lane8;
             const float4 kk = sk4[idx];
             const float4 qq = sq4[idx];
-            s4[r].x = g_val * s4[r].x + kk.x * delta;
-            s4[r].y = g_val * s4[r].y + kk.y * delta;
-            s4[r].z = g_val * s4[r].z + kk.z * delta;
-            s4[r].w = g_val * s4[r].w + kk.w * delta;
+            s4[r].x = __fmaf_rn(kk.x, delta, __fmul_rn(g_val, s4[r].x));
+            s4[r].y = __fmaf_rn(kk.y, delta, __fmul_rn(g_val, s4[r].y));
+            s4[r].z = __fmaf_rn(kk.z, delta, __fmul_rn(g_val, s4[r].z));
+            s4[r].w = __fmaf_rn(kk.w, delta, __fmul_rn(g_val, s4[r].w));
             att += s4[r].x * qq.x + s4[r].y * qq.y + s4[r].z * qq.z + s4[r].w * qq.w;
         }
         #pragma unroll
@@ -2662,10 +2663,10 @@ k_quma_gdn_rec_commit_all30(
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const float4 kk = sk4[r * 8 + lane8];
-            s4[r].x = g_val * s4[r].x + kk.x * delta;
-            s4[r].y = g_val * s4[r].y + kk.y * delta;
-            s4[r].z = g_val * s4[r].z + kk.z * delta;
-            s4[r].w = g_val * s4[r].w + kk.w * delta;
+            s4[r].x = __fmaf_rn(kk.x, delta, __fmul_rn(g_val, s4[r].x));
+            s4[r].y = __fmaf_rn(kk.y, delta, __fmul_rn(g_val, s4[r].y));
+            s4[r].z = __fmaf_rn(kk.z, delta, __fmul_rn(g_val, s4[r].z));
+            s4[r].w = __fmaf_rn(kk.w, delta, __fmul_rn(g_val, s4[r].w));
         }
         __syncthreads();
     }

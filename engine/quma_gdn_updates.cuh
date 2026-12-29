@@ -63,9 +63,18 @@ struct GdnUpdates {
     template<class Core>
     hipError_t finish(Core & e) {
         if (!pending) return hipSuccess;
+        if constexpr (sizeof(e.d_gdn_ssm) / sizeof(e.d_gdn_ssm[0]) >= 30) {
+            constexpr size_t layer_elems = 32ULL * 128ULL * 128ULL;
+            for (int l = 1; l < 30; ++l) {
+                if (e.d_gdn_ssm[l] != e.d_gdn_ssm[0] + (size_t) l * layer_elems)
+                    return hipErrorInvalidValue;
+            }
+        }
         k_flush_gdn<<<dim3(32 * 16, 30), 64, 0, e.stream>>>(
             e.d_gdn_ssm[0], e.d_gdn_qkv_save_all, pending);
         pending = 0;
+        hipError_t launch_err = hipPeekAtLastError();
+        if (launch_err != hipSuccess) return launch_err;
         return hipStreamSynchronize(e.stream);
     }
 };

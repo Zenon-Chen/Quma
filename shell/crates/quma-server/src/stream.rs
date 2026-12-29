@@ -371,6 +371,9 @@ mod tests {
 
     fn load_local_tok() -> Option<Qwen4Tokenizer> {
         let path = crate::test_weights()?.join("tiktoken.model");
+        if !path.is_file() {
+            return None;
+        }
         Some(Qwen4Tokenizer::from_tiktoken_file(&path, None).unwrap())
     }
 

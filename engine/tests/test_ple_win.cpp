@@ -10,19 +10,34 @@
 
 namespace fs = std::filesystem;
 
-static void fixture(const fs::path & path, uint32_t dtype, bool truncate = false) {
+static void fixture(const fs::path & path, uint32_t dtype, bool truncate = false,
+                    uint32_t nd = 2, uint64_t d2 = 1, bool add_long_key = false, uint64_t nt = 1) {
     std::ofstream f(path, std::ios::binary);
     auto put = [&](auto v) { f.write(reinterpret_cast<const char *>(&v), sizeof(v)); };
     auto str = [&](const char * s) { put(uint64_t(std::strlen(s))); f << s; };
     f << "GGUF";
     put(uint32_t(3));
-    put(uint64_t(1));
-    put(uint64_t(1));
+    put(nt);
+    put(uint64_t(add_long_key ? 2 : 1));
+    if (add_long_key) {
+        std::string long_key(300, 'k');
+        put(uint64_t(long_key.size())); f.write(long_key.data(), (std::streamsize)long_key.size());
+        put(uint32_t(4)); put(uint32_t(42));
+    }
     str("general.alignment"); put(uint32_t(4)); put(uint32_t(256));
     str("per_layer_token_embd.weight");
-    put(uint32_t(2)); put(uint64_t(128)); put(uint64_t(16));
+    put(nd); put(uint64_t(128)); put(uint64_t(16));
+    if (nd >= 3) put(d2);
+    if (nd >= 4) put(uint64_t(1));
     put(dtype); put(uint64_t(0));
-    f.seekp(256);
+    if (nt > 1) {
+        str("extra.weight");
+        put(uint32_t(2)); put(uint64_t(128)); put(uint64_t(1));
+        put(dtype); put(uint64_t(0));
+    }
+    const auto cur = (uint64_t) f.tellp();
+    const uint64_t base = (cur + 255ULL) & ~255ULL;
+    f.seekp((std::streamoff) base);
     for (int r = 0; r < (truncate ? 15 : 16); ++r) {
         for (int b = 0; b < 4; ++b) {
             put(uint16_t(0x3800)); // scale = 0.5
@@ -68,7 +83,26 @@ int main() {
         assert(reader.open(path.u8string().c_str(), h, error) == QUMA_ERR_INVALID_FORMAT);
     }
     fixture(path, 2);
+    assert(reader.open(path.u8string().c_str(), h, error) == QUMA_ERR_UNSUPPORTED);
+
+    // 4D GGUF [128, 16, 1, 1] + >256-byte unrelated KV key must succeed and match 2D output.
+    fixture(path, 20, false, 2, 1, false, 1);
+    assert(reader.open(path.u8string().c_str(), h, error) == QUMA_OK);
+    assert(reader.read_batch_ple(h, ids, 3, -1, -1, a.data()));
+    reader.close();
+    fixture(path, 20, false, 4, 1, true, 1);
+    assert(reader.open(path.u8string().c_str(), h, error) == QUMA_OK);
+    assert(reader.read_batch_ple(h, ids, 3, -1, -1, b.data()));
+    assert(a == b);
+    reader.close();
+
+    // Non-unit trailing 4D dim and multi-tensor GGUF must be rejected cleanly.
+    fixture(path, 20, false, 4, 2, false, 1);
     assert(reader.open(path.u8string().c_str(), h, error) == QUMA_ERR_INVALID_FORMAT);
+    fixture(path, 20, false, 2, 1, false, 2);
+    assert(reader.open(path.u8string().c_str(), h, error) == QUMA_ERR_INVALID_FORMAT);
+    assert(error.find("single-tensor") != std::string::npos);
+
     fs::remove(path);
-    std::puts("PLE IQ4_NL/Q8_0, cache, alignment and format checks passed");
+    std::puts("PLE IQ4_NL/Q8_0, 4D, long-key, cache, alignment and format checks passed");
 }

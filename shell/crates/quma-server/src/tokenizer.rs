@@ -891,7 +891,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn local_tiktoken() -> Option<PathBuf> {
-        crate::test_weights().map(|root| root.join("tiktoken.model"))
+        let path = crate::test_weights()?.join("tiktoken.model");
+        path.is_file().then_some(path)
     }
 
     #[test]
