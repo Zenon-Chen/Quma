@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 #[derive(Parser, Debug)]
 #[command(
     name = "quma",
-    version = "0.1.0",
-    about = "Quma Launcher — Hardware/UMA preflight, bundle installer, and supervised service runner"
+    version,
+    about = "Quma Launcher — Hardware/GPU memory preflight, bundle installer, and supervised service runner"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -264,7 +264,13 @@ fn resolve_manifest_from_catalog(
         .and_then(|i| probe_report.gpus.get(i as usize));
 
     let matched_profile = selected_gpu.and_then(|g| {
-        catalog.match_gpu(&g.vendor_id, &g.device_id, g.dedicated_video_memory_bytes)
+        catalog.match_gpu_with_memory(
+            &g.vendor_id,
+            &g.device_id,
+            Some(&g.quma_arch.arch_id),
+            g.dedicated_video_memory_bytes,
+            g.combined_gpu_memory_bytes(),
+        )
     });
 
     let Some(profile) = matched_profile else {
@@ -333,38 +339,48 @@ fn resolve_manifest_from_catalog(
 
 fn print_catalog_diagnostic(catalog: &Catalog, code: &str, report: &ProbeReport) {
     if let Some(d) = catalog.preflight_diagnostics.get(code) {
-        let gpu_name = report
+        let selected_gpu = report
             .preflight
             .selected_gpu_index
-            .and_then(|i| report.gpus.get(i as usize))
+            .and_then(|i| report.gpus.get(i as usize));
+        let gpu_name = selected_gpu
             .map(|g| g.description.as_str())
             .unwrap_or("Unknown GPU");
-        let msg_en = d
-            .message_en
-            .replace("{gpu_name}", gpu_name)
-            .replace("{detected_uma_gib}", &format!("{:.2}", report.preflight.uma_gib))
-            .replace(
-                "{physical_ram_gib}",
-                &format!("{:.2}", report.memory.installed_physical_ram_gib),
-            )
-            .replace(
-                "{os_visible_ram_gib}",
-                &format!("{:.2}", report.memory.os_visible_ram_gib),
-            )
-            .replace("{os_build}", &report.os.build_number.to_string());
-        let msg_zh = d
-            .message_zh
-            .replace("{gpu_name}", gpu_name)
-            .replace("{detected_uma_gib}", &format!("{:.2}", report.preflight.uma_gib))
-            .replace(
-                "{physical_ram_gib}",
-                &format!("{:.2}", report.memory.installed_physical_ram_gib),
-            )
-            .replace(
-                "{os_visible_ram_gib}",
-                &format!("{:.2}", report.memory.os_visible_ram_gib),
-            )
-            .replace("{os_build}", &report.os.build_number.to_string());
+        let shared_gpu_gib = selected_gpu
+            .map(|g| g.shared_system_memory_gib)
+            .unwrap_or(0.0);
+        let vendor_id = selected_gpu.map(|g| g.vendor_id.as_str()).unwrap_or("0x0000");
+        let device_id = selected_gpu.map(|g| g.device_id.as_str()).unwrap_or("0x0000");
+        let family = selected_gpu
+            .map(|g| g.quma_arch.family.as_str())
+            .unwrap_or("Unknown GPU");
+        let combined_gib = if report.preflight.combined_gpu_mem_gib > 0.0 {
+            report.preflight.combined_gpu_mem_gib
+        } else {
+            selected_gpu
+                .map(|g| g.combined_gpu_budget_gib)
+                .unwrap_or(report.preflight.uma_gib)
+        };
+        let fill = |tpl: &str| {
+            tpl.replace("{gpu_name}", gpu_name)
+                .replace("{detected_uma_gib}", &format!("{:.2}", report.preflight.uma_gib))
+                .replace("{shared_gpu_mem_gib}", &format!("{:.2}", shared_gpu_gib))
+                .replace("{combined_gpu_mem_gib}", &format!("{:.2}", combined_gib))
+                .replace("{vendor_id}", vendor_id)
+                .replace("{device_id}", device_id)
+                .replace("{family}", family)
+                .replace(
+                    "{physical_ram_gib}",
+                    &format!("{:.2}", report.memory.installed_physical_ram_gib),
+                )
+                .replace(
+                    "{os_visible_ram_gib}",
+                    &format!("{:.2}", report.memory.os_visible_ram_gib),
+                )
+                .replace("{os_build}", &report.os.build_number.to_string())
+        };
+        let msg_en = fill(&d.message_en);
+        let msg_zh = fill(&d.message_zh);
 
         eprintln!("\n[{}] {} / {}", code, d.title_en, d.title_zh);
         eprintln!("  EN: {}", msg_en);
@@ -441,14 +457,17 @@ fn print_human_probe(report: &ProbeReport) {
         );
     }
     println!(
-        "  Status  : {} (arch={}, uma_ok={}, ram_ok={}, os_ok={}, hip7_ready={})",
+        "  Status  : {} (arch={}, gpu_mem_ok={} [combined={:.2} GiB >= {:.1} GiB, uma={:.2} GiB], ram_ok={}, os_ok={}, hip7_ready={})",
         report.preflight.status,
         report
             .preflight
             .recommended_arch
             .as_deref()
             .unwrap_or("none"),
-        report.preflight.uma_ok,
+        report.preflight.gpu_mem_ok,
+        report.preflight.combined_gpu_mem_gib,
+        probe::MIN_COMBINED_GPU_MEM_GIB,
+        report.preflight.uma_gib,
         report.preflight.ram_ok,
         report.preflight.os_ok,
         report.preflight.system_hip7_ready
@@ -1055,9 +1074,13 @@ async fn cmd_serve(
                 .selected_gpu_index
                 .and_then(|i| report.gpus.get(i as usize))
             {
-                if let Some(prof) =
-                    catalog.match_gpu(&g.vendor_id, &g.device_id, g.dedicated_video_memory_bytes)
-                {
+                if let Some(prof) = catalog.match_gpu_with_memory(
+                    &g.vendor_id,
+                    &g.device_id,
+                    Some(&g.quma_arch.arch_id),
+                    g.dedicated_video_memory_bytes,
+                    g.combined_gpu_memory_bytes(),
+                ) {
                     if let Some(code) = &prof.diagnostic_code {
                         print_catalog_diagnostic(catalog, code, &report);
                     }
@@ -1065,8 +1088,9 @@ async fn cmd_serve(
             }
         }
         bail!(
-            "preflight failed (status={}, uma={:.2} GiB); aborting launch",
+            "preflight failed (status={}, combined_gpu_mem={:.2} GiB, uma={:.2} GiB); aborting launch",
             report.preflight.status,
+            report.preflight.combined_gpu_mem_gib,
             report.preflight.uma_gib
         );
     }
@@ -1257,7 +1281,7 @@ async fn cmd_serve(
     }
 
     eprintln!(
-        "[quma] launching {} (bundle={}, arch={}, device_id={}, uma={:.2} GiB, hip7_system32={}, runtime_dir={:?})",
+        "[quma] launching {} (bundle={}, arch={}, device_id={}, combined_gpu_mem={:.2} GiB, uma={:.2} GiB, hip7_system32={}, runtime_dir={:?})",
         server_exe.display(),
         manifest.bundle_id,
         report
@@ -1266,6 +1290,7 @@ async fn cmd_serve(
             .as_deref()
             .unwrap_or("unknown"),
         device_id,
+        report.preflight.combined_gpu_mem_gib,
         report.preflight.uma_gib,
         report.system_runtime.system_hip7_ready,
         resolved_runtime_dir
@@ -1341,8 +1366,8 @@ async fn cmd_serve(
     println!("  Model ID : {}", manifest.model_id);
     println!("  Bundle   : {}", manifest.bundle_id);
     println!(
-        "  Hardware : {} ({}, BIOS UMA {:.2} GiB, VRAM Free {:.2} GiB)",
-        gpu_name, gpu_arch, report.preflight.uma_gib, vram_free_gib
+        "  Hardware : {} ({}, GPU Mem {:.2} GiB [UMA {:.2} GiB], VRAM Free {:.2} GiB)",
+        gpu_name, gpu_arch, report.preflight.combined_gpu_mem_gib, report.preflight.uma_gib, vram_free_gib
     );
     if let Some(p) = &preset {
         println!(
@@ -1512,5 +1537,119 @@ mod tests {
         assert!(err.unwrap_err().to_string().contains("already in use"));
         drop(listener);
         precheck_port_available("127.0.0.1", port).expect("released port should pass precheck");
+    }
+
+    #[test]
+    fn test_resolve_manifest_from_live_catalog_issues_1_and_2() {
+        let catalog_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../bundles/catalog.json");
+        let catalog = Catalog::load(&catalog_path).expect("load live catalog.json");
+
+        let make_report = |vid: u32, did: u32, desc: &str, uma_gib: f64, shared_gib: f64, ram_gib: f64, os_ram_gib: f64| -> ProbeReport {
+            let uma_b = (uma_gib * 1024.0 * 1024.0 * 1024.0).round() as u64;
+            let shared_b = (shared_gib * 1024.0 * 1024.0 * 1024.0).round() as u64;
+            let os = quma_core::OsInfo {
+                major: 10,
+                minor: 0,
+                build_number: 26_300,
+                ubr: 0,
+                display_version: "26H2".into(),
+                edition_id: "Professional".into(),
+                is_windows_11: true,
+                arch: "x64".into(),
+            };
+            let memory = quma_core::MemoryInfo {
+                installed_physical_ram_bytes: (ram_gib * 1024.0 * 1024.0 * 1024.0).round() as u64,
+                installed_physical_ram_gib: ram_gib,
+                os_visible_ram_bytes: (os_ram_gib * 1024.0 * 1024.0 * 1024.0).round() as u64,
+                os_visible_ram_gib: os_ram_gib,
+                os_available_ram_bytes: 8 * 1024 * 1024 * 1024,
+                os_available_ram_gib: 8.0,
+                estimated_uma_carveout_gib: (ram_gib - os_ram_gib).max(0.0),
+            };
+            let ok_dll = quma_core::DllProbeInfo {
+                present: true,
+                size_bytes: 1024,
+                version: "1.0.0.0".into(),
+            };
+            let rt = quma_core::SystemRuntimeInfo {
+                system_hip7_ready: true,
+                vcredist_ready: true,
+                amdhip64_7_dll: ok_dll.clone(),
+                rocm_kpack_dll: ok_dll.clone(),
+                amd_comgr_3_dll: ok_dll.clone(),
+                amdhip64_6_dll: ok_dll,
+            };
+            let gpus = vec![quma_core::GpuAdapterInfo {
+                index: 0,
+                description: desc.into(),
+                vendor_id: format!("0x{:04X}", vid),
+                vendor_name: probe::vendor_name(vid).into(),
+                device_id: format!("0x{:04X}", did),
+                subsys_id: "0x00000000".into(),
+                revision: 0,
+                is_software: false,
+                dedicated_video_memory_bytes: uma_b,
+                dedicated_video_memory_gib: probe::bytes_to_gib(uma_b),
+                dedicated_system_memory_bytes: 0,
+                shared_system_memory_bytes: shared_b,
+                shared_system_memory_gib: probe::bytes_to_gib(shared_b),
+                combined_gpu_budget_gib: probe::bytes_to_gib(uma_b + shared_b),
+                quma_arch: probe::classify_gpu_with_description(vid, did, desc),
+            }];
+            let preflight = probe::evaluate_preflight(&os, &memory, None, &rt, &gpus);
+            ProbeReport {
+                probe_version: probe::PROBE_VERSION.into(),
+                os,
+                memory,
+                system_runtime: rt,
+                gpus,
+                storage: None,
+                preflight,
+            }
+        };
+
+        // 1. Issue #1/#2 exact machine: 0x1002:0x1900, 32G RAM, 3.91G UMA + 13.90G Shared = 17.81G
+        let r1 = make_report(0x1002, 0x1900, "AMD Radeon 780M Graphics", 3.91, 13.90, 32.0, 27.81);
+        assert_eq!(r1.preflight.status, "READY");
+        let (prof1, bundle1, mpath1, diag1) =
+            resolve_manifest_from_catalog(&catalog_path, &catalog, &r1, None).unwrap();
+        assert_eq!(prof1.as_deref(), Some("amd-rdna3-35-apu-16g-combined"));
+        assert_eq!(bundle1.as_deref(), Some("qwen4-35b-a3b-gfx11-q8df2"));
+        assert!(mpath1.as_deref().map(|p| p.is_file()).unwrap_or(false));
+        assert!(diag1.is_none());
+
+        // 2. 32G / 512M Auto UMA (16.06 GiB combined) -> resolves supported + local manifest
+        let r2 = make_report(0x1002, 0x1900, "AMD Radeon 780M Graphics", 0.41, 15.65, 32.0, 31.31);
+        assert_eq!(r2.preflight.status, "READY");
+        let (_, bundle2, mpath2, diag2) =
+            resolve_manifest_from_catalog(&catalog_path, &catalog, &r2, None).unwrap();
+        assert_eq!(bundle2.as_deref(), Some("qwen4-35b-a3b-gfx11-q8df2"));
+        assert!(mpath2.as_deref().map(|p| p.is_file()).unwrap_or(false));
+        assert!(diag2.is_none());
+
+        // 3. Unlisted OEM 0x1002:0x19FF matched via Radeon 780M name fallback -> resolves supported
+        let r3 = make_report(0x1002, 0x19FF, "AMD Radeon 780M Graphics", 7.91, 3.83, 16.0, 7.66);
+        assert_eq!(r3.preflight.status, "READY");
+        let (prof3, bundle3, mpath3, diag3) =
+            resolve_manifest_from_catalog(&catalog_path, &catalog, &r3, None).unwrap();
+        assert_eq!(prof3.as_deref(), Some("amd-rdna3-35-apu-11g-combined"));
+        assert_eq!(bundle3.as_deref(), Some("qwen4-35b-a3b-gfx11-q8df2"));
+        assert!(mpath3.as_deref().map(|p| p.is_file()).unwrap_or(false));
+        assert!(diag3.is_none());
+
+        // 4. 16G / 6G UMA (10.74 GiB combined) -> blocked with UMA_TOO_LOW
+        let r4 = make_report(0x1002, 0x1900, "AMD Radeon 780M Graphics", 5.91, 4.83, 16.0, 9.66);
+        assert_eq!(r4.preflight.status, "WARN_LOW_GPU_MEM");
+        let (_, _, _, diag4) =
+            resolve_manifest_from_catalog(&catalog_path, &catalog, &r4, None).unwrap();
+        assert_eq!(diag4.as_deref(), Some("UMA_TOO_LOW"));
+
+        // 5. Krackan Point 2e (0x1002:0x1902, gfx1153) -> blocked with GPU_UNSUPPORTED_PLANNED
+        let r5 = make_report(0x1002, 0x1902, "AMD Radeon 820M Graphics", 3.91, 13.90, 32.0, 27.81);
+        assert_eq!(r5.preflight.status, "COMING_SOON_GPU");
+        let (_, _, _, diag5) =
+            resolve_manifest_from_catalog(&catalog_path, &catalog, &r5, None).unwrap();
+        assert_eq!(diag5.as_deref(), Some("GPU_UNSUPPORTED_PLANNED"));
     }
 }

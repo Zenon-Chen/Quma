@@ -36,7 +36,7 @@
 
 | Architecture | Representative CPUs / iGPUs | Status |
 | :--- | :--- | :---: |
-| **AMD RDNA 3 / 3.5 (`GFX11xx`)** | Ryzen 7040 / 8040 / AI 300 / AI Max (Phoenix Point, Hawk Point, Strix Point, Strix Halo) | ✅ Supported |
+| **AMD RDNA 3 / 3.5 (`GFX11xx`)** | Ryzen 7040 / 8040 / 200 / AI 300 / AI Max (Phoenix Point, Hawk Point, Strix Point, Strix Halo, Krackan Point) | ✅ Supported |
 | **Intel Xe-LP** | 11th / 12th / 13th-gen Core H45 platforms (e.g., i7-12700H) | 🚧 Coming soon |
 | **AMD GCN 5.1 (Vega, `GFX90C`)** | Ryzen 4000 / 5000 H45 platforms (e.g., R7-5800H, Linux `/dev/kfd`) | ✅ Supported |
 
@@ -130,7 +130,7 @@ Install directory: pick it yourself (see step 2)
 
 2. Hardware Probe, Download & Preflight
 1) Pick an NVMe/SSD drive with >= 30 GB free as <install directory>.
-2) Run quma.exe probe --json to auto-detect the local iGPU architecture, memory/UMA configuration, and runtime status. If the probe reports missing BIOS UMA or unsupported hardware/driver requirements, stop and share the full diagnostic with me.
+2) Run quma.exe probe --json to auto-detect the local iGPU architecture, combined GPU memory, and runtime status. If the probe reports insufficient GPU memory (< 11 GiB combined dedicated + shared) or unsupported hardware/driver requirements, stop and share the full diagnostic with me.
 3) Run quma.exe install --catalog bundles\catalog.json --dir <install directory> to race mirrors and install the verified bundle (and runtime if needed) matched to this machine.
 4) Run quma.exe doctor to confirm hardware, weights, and runtime status are READY.
 
@@ -231,7 +231,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 
 ### Platform-Specific Notes
 
-- **AMD `GFX11xx` (RDNA 3 / 3.5 — `gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`)**: BIOS UMA frame buffer of 8 GiB or more; modern AMD Adrenalin drivers already include WHQL HIP 7 in `System32` (0 MiB extra runtime download), and older drivers work out of the box with the ~48 MiB Fallback HIP Runtime ZIP attached to GitHub Releases.
+- **AMD `GFX11xx` (RDNA 3 / 3.5 — `gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`)**: Combined GPU-accessible memory (BIOS dedicated UMA + WDDM shared memory) of **11 GiB or more** (24 GB / 32 GB+ RAM laptops work out of the box even with Auto / 512M / 4G UMA; 16 GB RAM machines still require 8 GiB BIOS UMA to reach ~11.74 GiB combined); modern AMD Adrenalin drivers already include WHQL HIP 7 in `System32` (0 MiB extra runtime download), and older drivers work out of the box with the ~48 MiB Fallback HIP Runtime ZIP attached to GitHub Releases.
 - **AMD `GFX90C` (GCN 5.1 / Vega 8, Linux `/dev/kfd`)**: Linux 6.12+ with read/write access to `/dev/kfd` and `/dev/dri/renderD*`, 32 GiB RAM and 16 GiB BIOS UMA recommended; zero ROCm / HIP / Vulkan runtime dependency.
 
 <!-- Add platform-specific notes for upcoming Intel Xe-LP backends here -->
@@ -316,7 +316,7 @@ Test platform: Ryzen 7 5800H / Radeon Vega 8 (`gfx90c`, 8 CU) / 32 GB DDR4-3200 
 
 ## Known Limitations
 
-- **`GFX11xx` (RDNA 3 / 3.5)**: The APU must expose at least 8 GiB of BIOS UMA frame buffer (~7.91 GiB in DXGI), with `>= 16 GB` physical RAM recommended; under 8 GiB UMA, inference runs strictly single-flight — avoid running other heavy GPU workloads concurrently.
+- **`GFX11xx` (RDNA 3 / 3.5)**: The APU must expose at least **11 GiB** of combined GPU-accessible memory (`DedicatedVideoMemory + SharedSystemMemory`, with `>= 16 GB` physical RAM recommended; 24 GB / 32 GB+ RAM machines work even with 4 GiB or Auto/512M UMA, whereas 16 GB RAM machines still require 8 GiB BIOS UMA to reach ~11.74 GiB combined). Inference runs strictly single-flight — avoid running other heavy GPU workloads concurrently.
 - **`GFX90C` (GCN 5.1 / Vega 8)**: `0.2.1` provides the Linux `/dev/kfd` source-built CLI engine and converters (`engine/gfx90c/`); the Windows launcher, OpenAI service shell, and pre-built bundles remain `GFX11xx`-only.
 - **Speculative decoding**: DFlash2 tree speculative decoding applies to greedy decoding (`temperature = 0`); `temperature > 0` falls back to pure batch-1 sampling.
 

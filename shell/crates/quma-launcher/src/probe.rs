@@ -13,9 +13,9 @@ use quma_core::{
 };
 use std::path::{Path, PathBuf};
 
-pub const PROBE_VERSION: &str = "0.1.0";
-pub const MIN_UMA_GIB_8G_PROFILE: f64 = 7.5;
-pub const MIN_UMA_BYTES_8G_PROFILE: u64 = 8_053_063_680; // 7.5 GiB (8 GiB BIOS UMA reports ~7.91 GiB in DXGI)
+pub const PROBE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MIN_COMBINED_GPU_MEM_GIB: f64 = 11.0;
+pub const MIN_COMBINED_GPU_MEM_BYTES: u64 = 11_811_160_064; // 11.0 GiB (binary) Dedicated + Shared WDDM budget
 pub const MIN_PHYSICAL_RAM_GIB: f64 = 15.0;
 pub const MIN_OS_VISIBLE_RAM_GIB: f64 = 6.5;
 pub const MIN_DISK_FREE_GIB: f64 = 30.0;
@@ -96,8 +96,100 @@ pub fn resolve_storage_probe_target(
 }
 
 /// Maps PCI VendorID + DeviceID to Quma's supported (gfx1103/1150/1151/1152)
-/// and planned (AMD GCN 5.1 gfx90c, Intel Xe-LP) APU targets.
+/// and planned (gfx1153, AMD GCN 5.1 gfx90c, Intel Xe-LP) APU targets.
+#[allow(dead_code)]
 pub fn classify_gpu(vendor_id: u32, device_id: u32) -> QumaArchMatch {
+    classify_gpu_with_description(vendor_id, device_id, "")
+}
+
+fn classify_amd_description_fallback(description: &str) -> Option<QumaArchMatch> {
+    let upper = description.to_ascii_uppercase();
+    if !upper.contains("RADEON") {
+        return None;
+    }
+
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |tok: &str| tokens.iter().any(|&t| t == tok);
+
+    // Exclude discrete GPUs (Radeon RX ..., Radeon PRO Wxxxx, Instinct, FirePro, WX)
+    // while NOT falsely excluding "Ryzen 7 PRO 8840U w/ Radeon 780M Graphics".
+    let is_pro_workstation_dgpu = has("PRO")
+        && tokens.iter().any(|t| {
+            t.starts_with('W')
+                && t.len() >= 4
+                && t[1..].chars().all(|c| c.is_ascii_digit())
+        });
+    if has("RX")
+        || has("INSTINCT")
+        || has("FIREPRO")
+        || has("WX")
+        || is_pro_workstation_dgpu
+    {
+        return None;
+    }
+
+    let mk = |arch_id: &str, family: &str, backend: &str, status: &str| QumaArchMatch {
+        arch_id: arch_id.to_string(),
+        family: family.to_string(),
+        backend: backend.to_string(),
+        support_status: status.to_string(),
+        match_confidence: "name_fallback".to_string(),
+    };
+
+    if has("780M") || has("760M") || has("740M") {
+        return Some(mk(
+            "gfx1103",
+            "AMD RDNA 3 APU (Adapter Name Fallback - Radeon 780M/760M/740M)",
+            "hip_gfx11",
+            "supported",
+        ));
+    }
+    if has("890M") || has("880M") {
+        return Some(mk(
+            "gfx1150",
+            "AMD RDNA 3.5 APU (Adapter Name Fallback - Radeon 890M/880M)",
+            "hip_gfx11",
+            "supported",
+        ));
+    }
+    if has("8065S") || has("8060S") || has("8050S") || has("8040S") {
+        return Some(mk(
+            "gfx1151",
+            "AMD RDNA 3.5 APU (Adapter Name Fallback - Radeon 8065S/8060S/8050S/8040S)",
+            "hip_gfx11",
+            "supported",
+        ));
+    }
+    if has("860M") || has("840M") {
+        return Some(mk(
+            "gfx1152",
+            "AMD RDNA 3.5 APU (Adapter Name Fallback - Radeon 860M/840M)",
+            "hip_gfx11",
+            "supported",
+        ));
+    }
+    if has("820M") {
+        return Some(mk(
+            "gfx1153",
+            "AMD RDNA 3.5 APU (Krackan Point 2e - Radeon 820M, gfx1153 coming soon)",
+            "planned_gfx1153",
+            "coming_soon",
+        ));
+    }
+
+    None
+}
+
+/// Maps PCI VendorID + DeviceID (with adapter description fallback for unlisted OEM/refresh
+/// AMD RDNA 3 / 3.5 APUs) to Quma's supported and planned APU targets.
+pub fn classify_gpu_with_description(
+    vendor_id: u32,
+    device_id: u32,
+    description: &str,
+) -> QumaArchMatch {
     let mk = |arch_id: &str, family: &str, backend: &str, status: &str, conf: &str| QumaArchMatch {
         arch_id: arch_id.to_string(),
         family: family.to_string(),
@@ -108,17 +200,31 @@ pub fn classify_gpu(vendor_id: u32, device_id: u32) -> QumaArchMatch {
 
     match vendor_id {
         0x1002 => match device_id {
-            // Supported AMD RDNA 3 APUs (gfx1103)
+            // Supported AMD RDNA 3 APUs (gfx1103) — cross-verified against Adrenalin U0206916.INF
             0x15BF => mk(
                 "gfx1103",
-                "AMD RDNA 3 APU (Phoenix / Hawk Point - Radeon 780M/760M)",
+                "AMD RDNA 3 APU (Phoenix / Hawk Point - Radeon 780M/760M/740M)",
                 "hip_gfx11",
                 "supported",
                 "exact_pci_id",
             ),
             0x15C8 => mk(
                 "gfx1103",
-                "AMD RDNA 3 APU (Phoenix2 / Hawk Point2 - Radeon 740M)",
+                "AMD RDNA 3 APU (Phoenix 2 - Radeon 740M)",
+                "hip_gfx11",
+                "supported",
+                "exact_pci_id",
+            ),
+            0x1900 => mk(
+                "gfx1103",
+                "AMD RDNA 3 APU (Hawk Point / Ryzen 8040 & 200 - Radeon 780M/760M)",
+                "hip_gfx11",
+                "supported",
+                "exact_pci_id",
+            ),
+            0x1901 => mk(
+                "gfx1103",
+                "AMD RDNA 3 APU (Hawk Point 2 / Ryzen 200 - Radeon 740M)",
                 "hip_gfx11",
                 "supported",
                 "exact_pci_id",
@@ -126,14 +232,14 @@ pub fn classify_gpu(vendor_id: u32, device_id: u32) -> QumaArchMatch {
             // Supported AMD RDNA 3.5 APUs (gfx1150 / gfx1151 / gfx1152)
             0x150E => mk(
                 "gfx1150",
-                "AMD RDNA 3.5 APU (Strix Point - Radeon 890M/880M)",
+                "AMD RDNA 3.5 APU (Strix Point / Gorgon Point - Radeon 890M/880M/860M)",
                 "hip_gfx11",
                 "supported",
                 "exact_pci_id",
             ),
             0x1586 => mk(
                 "gfx1151",
-                "AMD RDNA 3.5 APU (Strix Halo - Radeon 8060S/8050S)",
+                "AMD RDNA 3.5 APU (Strix Halo / Gorgon Halo - Radeon 8065S/8060S/8050S/8040S)",
                 "hip_gfx11",
                 "supported",
                 "exact_pci_id",
@@ -145,7 +251,15 @@ pub fn classify_gpu(vendor_id: u32, device_id: u32) -> QumaArchMatch {
                 "supported",
                 "exact_pci_id",
             ),
-            // Planned AMD GCN 5.1 Vega APUs (gfx90c - Ryzen 4000 / 5000 H45 & U)
+            // Krackan Point 2e (gfx1153) is not yet compiled into the gfx11 engine fat binary
+            0x1902 => mk(
+                "gfx1153",
+                "AMD RDNA 3.5 APU (Krackan Point 2e - Radeon 820M/840M/860M)",
+                "planned_gfx1153",
+                "coming_soon",
+                "exact_pci_id",
+            ),
+            // AMD GCN 5.1 Vega APUs (gfx90c - Linux /dev/kfd supported; Windows launcher coming soon)
             0x1636 => mk(
                 "gfx90c",
                 "AMD GCN 5.1 APU (Renoir - Ryzen 4000 Vega iGPU)",
@@ -174,13 +288,15 @@ pub fn classify_gpu(vendor_id: u32, device_id: u32) -> QumaArchMatch {
                 "coming_soon",
                 "exact_pci_id",
             ),
-            _ => mk(
-                "amd_other",
-                "AMD GPU (Unmapped PCI Device ID)",
-                "unknown",
-                "unsupported",
-                "none",
-            ),
+            _ => classify_amd_description_fallback(description).unwrap_or_else(|| {
+                mk(
+                    "amd_other",
+                    "AMD GPU (Unmapped PCI Device ID)",
+                    "unknown",
+                    "unsupported",
+                    "none",
+                )
+            }),
         },
         0x8086 => match device_id {
             // Planned Intel Xe-LP (11th / 12th / 13th Gen Core H45 / P / U)
@@ -262,7 +378,8 @@ pub fn evaluate_preflight(
 
     let mut diagnostics = Vec::new();
     let mut uma_gib = 0.0;
-    let mut uma_ok = false;
+    let mut combined_gpu_mem_gib = 0.0;
+    let mut gpu_mem_ok = false;
     let mut recommended_arch = None;
     let mut status = "UNSUPPORTED_GPU".to_string();
 
@@ -270,27 +387,52 @@ pub fn evaluate_preflight(
         let g = &gpus[idx as usize];
         recommended_arch = Some(g.quma_arch.arch_id.clone());
         uma_gib = g.dedicated_video_memory_gib;
+        let combined_bytes = g.combined_gpu_memory_bytes();
+        combined_gpu_mem_gib = if combined_bytes > 0 {
+            bytes_to_gib(combined_bytes)
+        } else {
+            g.combined_gpu_budget_gib
+        };
+
+        if g.quma_arch.match_confidence == "name_fallback" {
+            diagnostics.push(format!(
+                "[GPU_NAME_FALLBACK] Matched '{}' ({}:{}) as {} via adapter description fallback (unlisted OEM/refresh PCI ID); please open a GitHub issue with this PCI ID so it can be added to the static table. / 通过显卡名称回退匹配到 {}（未收录的 PCI ID {}:{}），欢迎提交 Issue 补充收录。",
+                g.description, g.vendor_id, g.device_id, g.quma_arch.arch_id, g.quma_arch.arch_id, g.vendor_id, g.device_id
+            ));
+        }
 
         match g.quma_arch.support_status.as_str() {
             "supported" => {
-                // Empirical threshold: 8 GiB BIOS UMA reports 7.91 GiB (8,496,537,600 B) in DXGI.
-                uma_ok = g.dedicated_video_memory_bytes >= MIN_UMA_BYTES_8G_PROFILE
-                    || g.dedicated_video_memory_gib >= MIN_UMA_GIB_8G_PROFILE;
-                if uma_ok {
+                // Gate on combined WDDM GPU-accessible memory (Dedicated + Shared) >= 11.0 GiB (binary).
+                // Passes 16G/8G UMA (11.74 GiB), 24G/512M (12.04 GiB), 32G/512M (16.06 GiB), 32G/4G (17.81 GiB);
+                // blocks 16G/4G (9.74 GiB) and 16G/6G (10.74 GiB) which would OOM the ~10.04 GiB HIP allocation.
+                gpu_mem_ok = if combined_bytes > 0 {
+                    combined_bytes >= MIN_COMBINED_GPU_MEM_BYTES
+                } else {
+                    combined_gpu_mem_gib >= MIN_COMBINED_GPU_MEM_GIB
+                };
+                if gpu_mem_ok {
                     status = "READY".to_string();
                 } else {
-                    status = "WARN_LOW_UMA".to_string();
+                    status = "WARN_LOW_GPU_MEM".to_string();
                     diagnostics.push(format!(
-                        "[UMA_TOO_LOW] BIOS UMA DedicatedVideoMemory is {:.2} GiB (< {:.1} GiB effective / 8 GiB BIOS required). / 核显 BIOS UMA 专用显存仅为 {:.2} GiB（需在 BIOS 中设置 UMA Frame Buffer Size >= 8G，例如 AMD CBS -> GFX Configuration -> UMA_SPECIFIED -> 8G，或 ThinkPad Config -> Display -> 8G）。",
-                        uma_gib, MIN_UMA_GIB_8G_PROFILE, uma_gib
+                        "[UMA_TOO_LOW] Combined GPU-accessible memory is {:.2} GiB (Dedicated UMA {:.2} GiB + Shared {:.2} GiB < {:.1} GiB required for ~10.04 GiB HIP allocation). On 16 GB RAM machines, set BIOS UMA Frame Buffer Size >= 8G (~11.74 GiB combined); on 24 GB / 32 GB+ RAM machines even Auto/512M/4G UMA already meets >= 11.0 GiB. / 核显可用总显存为 {:.2} GiB（专用 UMA {:.2} GiB + 共享 {:.2} GiB，低于所需的 {:.1} GiB）。若为 16 GB 物理内存，请在 BIOS 中将 UMA Frame Buffer Size 设为 8G（例如 AMD CBS -> GFX Configuration -> UMA_SPECIFIED -> 8G，或 ThinkPad Config -> Display -> 8G）。",
+                        combined_gpu_mem_gib,
+                        uma_gib,
+                        g.shared_system_memory_gib,
+                        MIN_COMBINED_GPU_MEM_GIB,
+                        combined_gpu_mem_gib,
+                        uma_gib,
+                        g.shared_system_memory_gib,
+                        MIN_COMBINED_GPU_MEM_GIB
                     ));
                 }
             }
             "coming_soon" => {
                 status = "COMING_SOON_GPU".to_string();
                 diagnostics.push(format!(
-                    "[GPU_UNSUPPORTED_PLANNED] Detected {} ({}:{}), planned on Quma roadmap; v0.1.0 currently supports AMD RDNA 3/3.5 (gfx1103/1150/1151/1152). / 检测到即将支持的平台 {}。",
-                    g.quma_arch.family, g.vendor_id, g.device_id, g.quma_arch.family
+                    "[GPU_UNSUPPORTED_PLANNED] Detected {} ({}:{}), planned on Quma Windows roadmap; v{} Windows launcher currently supports AMD RDNA 3/3.5 (gfx1103/1150/1151/1152). / 检测到即将支持的 Windows 平台 {}。",
+                    g.quma_arch.family, g.vendor_id, g.device_id, PROBE_VERSION, g.quma_arch.family
                 ));
             }
             _ => {
@@ -383,7 +525,9 @@ pub fn evaluate_preflight(
         selected_gpu_index,
         recommended_arch,
         uma_gib,
-        uma_ok,
+        combined_gpu_mem_gib,
+        gpu_mem_ok,
+        uma_ok: gpu_mem_ok,
         ram_ok,
         os_ok,
         system_hip7_ready: runtime.system_hip7_ready,
@@ -930,14 +1074,16 @@ mod win32 {
 
                 let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
                 if get_desc1(adapter, &mut desc) >= 0 {
+                    let description = wide_buf_to_string(&desc.description);
                     let ded_vram = desc.dedicated_video_memory as u64;
                     let ded_sys = desc.dedicated_system_memory as u64;
                     let shared_sys = desc.shared_system_memory as u64;
-                    let arch = classify_gpu(desc.vendor_id, desc.device_id);
+                    let arch =
+                        classify_gpu_with_description(desc.vendor_id, desc.device_id, &description);
 
                     gpus.push(GpuAdapterInfo {
                         index: idx,
-                        description: wide_buf_to_string(&desc.description),
+                        description,
                         vendor_id: format!("0x{:04X}", desc.vendor_id),
                         vendor_name: vendor_name(desc.vendor_id).into(),
                         device_id: format!("0x{:04X}", desc.device_id),
@@ -986,8 +1132,17 @@ mod win32 {
 mod tests {
     use super::*;
 
-    fn mock_env_with_runtime(
+    fn gib_to_bytes(gib: f64) -> u64 {
+        (gib * 1024.0 * 1024.0 * 1024.0).round() as u64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mock_env_custom(
+        vendor_id: u32,
+        device_id: u32,
+        description: &str,
         uma_bytes: u64,
+        shared_bytes: u64,
         phys_ram_gib: f64,
         os_ram_gib: f64,
         build: u32,
@@ -1004,11 +1159,11 @@ mod tests {
             arch: "x64".into(),
         };
         let memory = MemoryInfo {
-            installed_physical_ram_bytes: (phys_ram_gib * 1024.0 * 1024.0 * 1024.0) as u64,
+            installed_physical_ram_bytes: gib_to_bytes(phys_ram_gib),
             installed_physical_ram_gib: phys_ram_gib,
-            os_visible_ram_bytes: (os_ram_gib * 1024.0 * 1024.0 * 1024.0) as u64,
+            os_visible_ram_bytes: gib_to_bytes(os_ram_gib),
             os_visible_ram_gib: os_ram_gib,
-            os_available_ram_bytes: (4.0 * 1024.0 * 1024.0 * 1024.0) as u64,
+            os_available_ram_bytes: gib_to_bytes(4.0),
             os_available_ram_gib: 4.0,
             estimated_uma_carveout_gib: (phys_ram_gib - os_ram_gib).max(0.0),
         };
@@ -1020,22 +1175,43 @@ mod tests {
         };
         let gpus = vec![GpuAdapterInfo {
             index: 0,
-            description: "AMD Radeon Graphics".into(),
-            vendor_id: "0x1002".into(),
-            vendor_name: "AMD".into(),
-            device_id: "0x15BF".into(),
+            description: description.into(),
+            vendor_id: format!("0x{:04X}", vendor_id),
+            vendor_name: vendor_name(vendor_id).into(),
+            device_id: format!("0x{:04X}", device_id),
             subsys_id: "0x231817AA".into(),
             revision: 221,
             is_software: false,
             dedicated_video_memory_bytes: uma_bytes,
             dedicated_video_memory_gib: bytes_to_gib(uma_bytes),
             dedicated_system_memory_bytes: 0,
-            shared_system_memory_bytes: 4_110_043_136,
-            shared_system_memory_gib: 3.83,
-            combined_gpu_budget_gib: bytes_to_gib(uma_bytes + 4_110_043_136),
-            quma_arch: classify_gpu(0x1002, 0x15BF),
+            shared_system_memory_bytes: shared_bytes,
+            shared_system_memory_gib: bytes_to_gib(shared_bytes),
+            combined_gpu_budget_gib: bytes_to_gib(uma_bytes.saturating_add(shared_bytes)),
+            quma_arch: classify_gpu_with_description(vendor_id, device_id, description),
         }];
         evaluate_preflight(&os, &memory, Some(&storage), &runtime, &gpus)
+    }
+
+    fn mock_env_with_runtime(
+        uma_bytes: u64,
+        shared_bytes: u64,
+        phys_ram_gib: f64,
+        os_ram_gib: f64,
+        build: u32,
+        runtime: SystemRuntimeInfo,
+    ) -> PreflightSummary {
+        mock_env_custom(
+            0x1002,
+            0x15BF,
+            "AMD Radeon Graphics",
+            uma_bytes,
+            shared_bytes,
+            phys_ram_gib,
+            os_ram_gib,
+            build,
+            runtime,
+        )
     }
 
     fn ready_runtime() -> SystemRuntimeInfo {
@@ -1054,8 +1230,27 @@ mod tests {
         }
     }
 
-    fn mock_env(uma_bytes: u64, phys_ram_gib: f64, os_ram_gib: f64, build: u32) -> PreflightSummary {
-        mock_env_with_runtime(uma_bytes, phys_ram_gib, os_ram_gib, build, ready_runtime())
+    fn mock_env(
+        uma_bytes: u64,
+        shared_bytes: u64,
+        phys_ram_gib: f64,
+        os_ram_gib: f64,
+        build: u32,
+    ) -> PreflightSummary {
+        mock_env_with_runtime(
+            uma_bytes,
+            shared_bytes,
+            phys_ram_gib,
+            os_ram_gib,
+            build,
+            ready_runtime(),
+        )
+    }
+
+    #[test]
+    fn test_probe_version_matches_cargo_pkg_version() {
+        assert_eq!(PROBE_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_ne!(PROBE_VERSION, "0.1.0");
     }
 
     #[test]
@@ -1063,9 +1258,15 @@ mod tests {
         assert_eq!(classify_gpu(0x1002, 0x15BF).arch_id, "gfx1103");
         assert_eq!(classify_gpu(0x1002, 0x15BF).support_status, "supported");
         assert_eq!(classify_gpu(0x1002, 0x15C8).arch_id, "gfx1103");
+        assert_eq!(classify_gpu(0x1002, 0x1900).arch_id, "gfx1103");
+        assert_eq!(classify_gpu(0x1002, 0x1900).support_status, "supported");
+        assert_eq!(classify_gpu(0x1002, 0x1901).arch_id, "gfx1103");
+        assert_eq!(classify_gpu(0x1002, 0x1901).support_status, "supported");
         assert_eq!(classify_gpu(0x1002, 0x150E).arch_id, "gfx1150");
         assert_eq!(classify_gpu(0x1002, 0x1586).arch_id, "gfx1151");
         assert_eq!(classify_gpu(0x1002, 0x1114).arch_id, "gfx1152");
+        assert_eq!(classify_gpu(0x1002, 0x1902).arch_id, "gfx1153");
+        assert_eq!(classify_gpu(0x1002, 0x1902).support_status, "coming_soon");
         assert_eq!(classify_gpu(0x1002, 0x1636).arch_id, "gfx90c");
         assert_eq!(classify_gpu(0x1002, 0x1638).support_status, "coming_soon");
         assert_eq!(classify_gpu(0x1002, 0x15E7).arch_id, "gfx90c");
@@ -1077,9 +1278,123 @@ mod tests {
     }
 
     #[test]
-    fn test_empirical_8g_uma_7_91_gib_passes() {
-        let pf = mock_env(8_496_537_600, 16.0, 7.66, 26_200);
+    fn test_amd_adapter_description_fallback_and_discrete_exclusions() {
+        let m1 = classify_gpu_with_description(0x1002, 0x19FF, "AMD Radeon 780M Graphics");
+        assert_eq!(m1.arch_id, "gfx1103");
+        assert_eq!(m1.support_status, "supported");
+        assert_eq!(m1.match_confidence, "name_fallback");
+
+        let m2 = classify_gpu_with_description(0x1002, 0x19FE, "AMD Radeon(TM)  860M");
+        assert_eq!(m2.arch_id, "gfx1152");
+        assert_eq!(m2.support_status, "supported");
+        assert_eq!(m2.match_confidence, "name_fallback");
+
+        let m3 = classify_gpu_with_description(
+            0x1002,
+            0x19FD,
+            "AMD Ryzen 7 PRO 8840U w/ RadeonT 780M Graphics",
+        );
+        assert_eq!(m3.arch_id, "gfx1103");
+        assert_eq!(m3.support_status, "supported");
+
+        let m4 = classify_gpu_with_description(0x1002, 0x19FC, "AMD Radeon 8065S Graphics");
+        assert_eq!(m4.arch_id, "gfx1151");
+        assert_eq!(m4.support_status, "supported");
+
+        let m5 = classify_gpu_with_description(0x1002, 0x19FB, "AMD Radeon 890M Graphics");
+        assert_eq!(m5.arch_id, "gfx1150");
+        assert_eq!(m5.support_status, "supported");
+
+        // 820M (gfx1153) must NOT be classified as supported yet
+        let k2e = classify_gpu_with_description(0x1002, 0x19FA, "AMD Radeon 820M Graphics");
+        assert_eq!(k2e.arch_id, "gfx1153");
+        assert_eq!(k2e.support_status, "coming_soon");
+
+        // Discrete GPUs must be excluded even if a synthetic string mentions an iGPU-like token
+        let dgpu_rx = classify_gpu_with_description(0x1002, 0x7480, "AMD Radeon RX 780M Test");
+        assert_eq!(dgpu_rx.support_status, "unsupported");
+        let dgpu_pro = classify_gpu_with_description(0x1002, 0x7448, "AMD Radeon PRO W7800");
+        assert_eq!(dgpu_pro.support_status, "unsupported");
+        let dgpu_instinct =
+            classify_gpu_with_description(0x1002, 0x740F, "AMD Instinct Radeon 780M");
+        assert_eq!(dgpu_instinct.support_status, "unsupported");
+        // Non-AMD vendor never triggers AMD fallback
+        let non_amd = classify_gpu_with_description(0x10DE, 0x19FF, "AMD Radeon 780M Graphics");
+        assert_eq!(non_amd.support_status, "unsupported");
+    }
+
+    #[test]
+    fn test_issue1_and_issue2_hawk_point_0x1900_32g_4g_uma_passes() {
+        // Exact Issue #1/#2 user machine: Ryzen 7 8845H (0x1002:0x1900), 32 GiB RAM,
+        // 3.91 GiB dedicated UMA + 13.90 GiB shared = 17.81 GiB combined.
+        let pf = mock_env_custom(
+            0x1002,
+            0x1900,
+            "AMD Radeon 780M Graphics",
+            gib_to_bytes(3.91),
+            gib_to_bytes(13.90),
+            32.0,
+            27.81,
+            26_300,
+            ready_runtime(),
+        );
         assert_eq!(pf.status, "READY");
+        assert!(pf.gpu_mem_ok);
+        assert!(pf.uma_ok);
+        assert!(pf.ram_ok);
+        assert!(pf.os_ok);
+        assert_eq!(pf.recommended_arch.as_deref(), Some("gfx1103"));
+        assert!((pf.combined_gpu_mem_gib - 17.81).abs() < 0.02);
+        assert!(!pf.diagnostics.iter().any(|d| d.contains("UMA_TOO_LOW")));
+    }
+
+    #[test]
+    fn test_32g_512m_auto_uma_passes_combined_gate() {
+        // 32 GiB RAM + 512 MiB Auto UMA: 0.41 GiB UMA + 15.65 GiB shared = 16.06 GiB combined -> READY
+        let pf = mock_env_custom(
+            0x1002,
+            0x1900,
+            "AMD Radeon 780M Graphics",
+            gib_to_bytes(0.41),
+            gib_to_bytes(15.65),
+            32.0,
+            31.31,
+            26_200,
+            ready_runtime(),
+        );
+        assert_eq!(pf.status, "READY");
+        assert!(pf.gpu_mem_ok);
+        assert!(pf.uma_ok);
+        assert!(pf.ram_ok);
+    }
+
+    #[test]
+    fn test_unknown_amd_pci_id_with_780m_name_fallback_passes_with_note() {
+        let pf = mock_env_custom(
+            0x1002,
+            0x19FF,
+            "AMD Radeon 780M Graphics",
+            gib_to_bytes(3.91),
+            gib_to_bytes(13.90),
+            32.0,
+            27.81,
+            26_200,
+            ready_runtime(),
+        );
+        assert_eq!(pf.status, "READY");
+        assert_eq!(pf.recommended_arch.as_deref(), Some("gfx1103"));
+        assert!(pf
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("GPU_NAME_FALLBACK")));
+    }
+
+    #[test]
+    fn test_empirical_16g_8g_uma_11_74_gib_combined_passes() {
+        // 16 GiB RAM / 8 GiB BIOS UMA: 7.91 GiB UMA + 3.83 GiB shared = 11.74 GiB combined -> READY
+        let pf = mock_env(8_496_537_600, 4_110_043_136, 16.0, 7.66, 26_200);
+        assert_eq!(pf.status, "READY");
+        assert!(pf.gpu_mem_ok);
         assert!(pf.uma_ok);
         assert!(pf.ram_ok);
         assert!(pf.os_ok);
@@ -1087,23 +1402,35 @@ mod tests {
     }
 
     #[test]
-    fn test_low_uma_triggers_bilingual_bios_guidance() {
-        let pf = mock_env(4 * 1024 * 1024 * 1024, 16.0, 11.66, 26_200);
-        assert_eq!(pf.status, "WARN_LOW_UMA");
+    fn test_16g_4g_uma_blocked_with_bilingual_bios_guidance() {
+        // 16 GiB RAM / 4 GiB UMA: 3.91 + 5.83 = 9.74 GiB combined (< 11.0 GiB) -> BLOCKED
+        let pf = mock_env(gib_to_bytes(3.91), gib_to_bytes(5.83), 16.0, 11.66, 26_200);
+        assert_eq!(pf.status, "WARN_LOW_GPU_MEM");
+        assert!(!pf.gpu_mem_ok);
         assert!(!pf.uma_ok);
         assert!(pf
             .diagnostics
             .iter()
-            .any(|d| d.contains("UMA_TOO_LOW") && d.contains("BIOS")));
+            .any(|d| d.contains("UMA_TOO_LOW") && d.contains("BIOS") && d.contains("11.0")));
+    }
+
+    #[test]
+    fn test_16g_6g_uma_blocked_strict_binary_11_gib_boundary() {
+        // 16 GiB RAM / 6 GiB UMA: 5.91 + 4.83 = 10.74 GiB (11.53 decimal GB!) -> MUST STILL BLOCK
+        let pf = mock_env(gib_to_bytes(5.91), gib_to_bytes(4.83), 16.0, 9.66, 26_200);
+        assert_eq!(pf.status, "WARN_LOW_GPU_MEM");
+        assert!(!pf.gpu_mem_ok);
+        assert!(!pf.uma_ok);
+        assert!(pf.diagnostics.iter().any(|d| d.contains("UMA_TOO_LOW")));
     }
 
     #[test]
     fn test_ram_and_win10_gates() {
-        let low_ram = mock_env(8_496_537_600, 12.0, 4.0, 26_200);
+        let low_ram = mock_env(8_496_537_600, 4_110_043_136, 12.0, 4.0, 26_200);
         assert_eq!(low_ram.status, "BLOCKED");
         assert!(!low_ram.ram_ok);
 
-        let win10 = mock_env(8_496_537_600, 16.0, 7.66, 19_045);
+        let win10 = mock_env(8_496_537_600, 4_110_043_136, 16.0, 7.66, 19_045);
         assert_eq!(win10.status, "READY");
         assert!(win10.os_ok);
         assert!(win10.diagnostics.iter().any(|d| d.contains("OS_WIN10_UNTESTED")));
@@ -1114,7 +1441,7 @@ mod tests {
         let mut rt = ready_runtime();
         rt.system_hip7_ready = false;
         rt.vcredist_ready = false;
-        let pf = mock_env_with_runtime(8_496_537_600, 16.0, 7.66, 26_200, rt);
+        let pf = mock_env_with_runtime(8_496_537_600, 4_110_043_136, 16.0, 7.66, 26_200, rt);
         assert!(pf
             .diagnostics
             .iter()

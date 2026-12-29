@@ -1,10 +1,10 @@
 {
   "schema_version": "quma.manifest.v1",
   "bundle_id": "qwen4-35b-a3b-gfx11-q8df2",
-  "bundle_version": "0.2.0",
+  "bundle_version": "0.2.2",
   "model_id": "qwen4-35b-a3b",
   "display_name": "Qwen4-35B-A3B (AMD RDNA 3 / 3.5 · DFlash2 Q8_0)",
-  "created_at": "2026-12-28T00:00:00Z",
+  "created_at": "2026-12-29T00:00:00Z",
   "target_hardware": {
     "vendor_id": "0x1002",
     "gfx_arches": [
@@ -13,9 +13,10 @@
       "gfx1151",
       "gfx1152"
     ],
-    "min_uma_gib": 7.5,
+    "min_combined_gpu_mem_gib": 11.0,
+    "min_combined_gpu_mem_bytes": 11811160064,
+    "min_uma_gib": 0.0,
     "bios_target_uma_gib": 8.0,
-    "min_uma_bytes_effective": 8053063680,
     "min_physical_ram_gib": 15.0,
     "recommended_physical_ram_gib": 16.0,
     "os": "windows-x64"
@@ -70,7 +71,7 @@
             {
               "name": "github_releases",
               "region": "global",
-              "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.0/quma_engine-win-x64-gfx11.dll"
+              "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.2/quma_engine-win-x64-gfx11.dll"
             },
             {
               "name": "modelscope_release_mirror",
@@ -128,7 +129,7 @@
           {
             "name": "github_releases",
             "region": "global",
-            "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.0/runtime-therock-10.2.0-win-x64-min3.zip"
+            "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.2/runtime-therock-10.2.0-win-x64-min3.zip"
           }
         ]
       },

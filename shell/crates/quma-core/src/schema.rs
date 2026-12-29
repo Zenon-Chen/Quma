@@ -75,6 +75,12 @@ pub struct HardwareMatch {
     #[serde(default)]
     pub max_uma_bytes_exclusive: Option<u64>,
     #[serde(default)]
+    pub min_combined_gpu_mem_gib: Option<f64>,
+    #[serde(default)]
+    pub min_combined_gpu_mem_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_combined_gpu_mem_bytes_exclusive: Option<u64>,
+    #[serde(default)]
     pub min_physical_ram_gib: Option<f64>,
     #[serde(default)]
     pub recommended_physical_ram_gib: Option<f64>,
@@ -135,19 +141,43 @@ impl Catalog {
             .with_context(|| format!("failed to parse catalog JSON: {}", p.display()))
     }
 
-    /// Match a probed GPU + UMA byte count against ordered `hardware_profiles`.
-    pub fn match_gpu(&self, vendor_id: &str, device_id: &str, uma_bytes: u64) -> Option<&HardwareProfile> {
-        self.match_gpu_with_arch(vendor_id, device_id, None, uma_bytes)
+    /// Match a probed GPU + combined GPU-accessible memory byte count against ordered `hardware_profiles`.
+    pub fn match_gpu(
+        &self,
+        vendor_id: &str,
+        device_id: &str,
+        combined_gpu_bytes: u64,
+    ) -> Option<&HardwareProfile> {
+        self.match_gpu_with_memory(vendor_id, device_id, None, combined_gpu_bytes, combined_gpu_bytes)
     }
 
     /// Match a probed GPU against ordered `hardware_profiles` using PCI Device ID
-    /// (or optional `gfx_arch` fallback for unlisted OEM SKUs).
+    /// (or optional `gfx_arch` fallback for unlisted OEM SKUs) and combined GPU memory.
     pub fn match_gpu_with_arch(
         &self,
         vendor_id: &str,
         device_id: &str,
         gfx_arch: Option<&str>,
+        combined_gpu_bytes: u64,
+    ) -> Option<&HardwareProfile> {
+        self.match_gpu_with_memory(
+            vendor_id,
+            device_id,
+            gfx_arch,
+            combined_gpu_bytes,
+            combined_gpu_bytes,
+        )
+    }
+
+    /// Match a probed GPU against ordered `hardware_profiles` using PCI Device ID (or `gfx_arch`
+    /// fallback) plus both dedicated UMA and combined (dedicated + shared) GPU memory budgets.
+    pub fn match_gpu_with_memory(
+        &self,
+        vendor_id: &str,
+        device_id: &str,
+        gfx_arch: Option<&str>,
         uma_bytes: u64,
+        combined_gpu_bytes: u64,
     ) -> Option<&HardwareProfile> {
         let mut profiles: Vec<&HardwareProfile> = self.hardware_profiles.iter().collect();
         profiles.sort_by(|a, b| b.priority.cmp(&a.priority));
@@ -169,6 +199,16 @@ impl Catalog {
             });
             if !p.matcher.pci_device_ids.is_empty() && !pci_hit && !arch_hit {
                 continue;
+            }
+            if let Some(min_comb) = p.matcher.min_combined_gpu_mem_bytes {
+                if combined_gpu_bytes < min_comb {
+                    continue;
+                }
+            }
+            if let Some(max_comb) = p.matcher.max_combined_gpu_mem_bytes_exclusive {
+                if combined_gpu_bytes >= max_comb {
+                    continue;
+                }
             }
             if let Some(min_b) = p.matcher.min_uma_bytes_effective {
                 if uma_bytes < min_b {
@@ -211,11 +251,16 @@ pub struct BundleManifest {
 pub struct TargetHardware {
     pub vendor_id: String,
     pub gfx_arches: Vec<String>,
+    #[serde(default)]
     pub min_uma_gib: f64,
     #[serde(default)]
     pub bios_target_uma_gib: Option<f64>,
     #[serde(default)]
     pub min_uma_bytes_effective: Option<u64>,
+    #[serde(default)]
+    pub min_combined_gpu_mem_gib: Option<f64>,
+    #[serde(default)]
+    pub min_combined_gpu_mem_bytes: Option<u64>,
     pub min_physical_ram_gib: f64,
     #[serde(default)]
     pub recommended_physical_ram_gib: Option<f64>,
@@ -321,6 +366,10 @@ pub struct System32FastPath {
 pub struct FallbackArchive {
     pub required_when: String,
     pub archive_filename: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
     #[serde(default)]
     pub compressed_size_bytes_approx: u64,
     #[serde(default)]
@@ -691,6 +740,14 @@ pub struct GpuAdapterInfo {
     pub quma_arch: QumaArchMatch,
 }
 
+impl GpuAdapterInfo {
+    /// Total GPU-accessible memory exposed by WDDM/DXGI (`DedicatedVideoMemory + SharedSystemMemory`).
+    pub fn combined_gpu_memory_bytes(&self) -> u64 {
+        self.dedicated_video_memory_bytes
+            .saturating_add(self.shared_system_memory_bytes)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QumaArchMatch {
     pub arch_id: String,
@@ -714,6 +771,10 @@ pub struct PreflightSummary {
     pub selected_gpu_index: Option<u32>,
     pub recommended_arch: Option<String>,
     pub uma_gib: f64,
+    #[serde(default)]
+    pub combined_gpu_mem_gib: f64,
+    #[serde(default)]
+    pub gpu_mem_ok: bool,
     pub uma_ok: bool,
     pub ram_ok: bool,
     pub os_ok: bool,
@@ -746,16 +807,80 @@ mod tests {
         assert_eq!(man.model_id, pre.model_id);
         assert_eq!(pre.engine_config.ctx_len, 2048);
 
-        // Empirical 8 GiB BIOS UMA reports 7.91 GiB (8,496,537,600 B)
+        // Empirical 16 GiB RAM / 8 GiB BIOS UMA: 7.91 GiB UMA + 3.83 GiB shared = 11.74 GiB combined
+        let uma_8g = 8_496_537_600u64;
+        let shared_16g_8g = 4_110_043_136u64;
         let matched = cat
-            .match_gpu("0x1002", "0x15BF", 8_496_537_600)
-            .expect("should match 8G UMA");
-        assert_eq!(matched.profile_id, "amd-rdna3-35-apu-8g-uma");
+            .match_gpu_with_memory("0x1002", "0x15BF", Some("gfx1103"), uma_8g, uma_8g + shared_16g_8g)
+            .expect("should match 11G+ combined profile");
+        assert_eq!(matched.status, "supported");
+        assert_eq!(matched.profile_id, "amd-rdna3-35-apu-11g-combined");
 
-        // 4 GiB UMA triggers remediable UMA_TOO_LOW
+        // Issue #1 & #2 exact machine: Hawk Point 0x1900, 32 GiB RAM, 3.91 GiB UMA + 13.90 GiB shared = 17.81 GiB
+        let uma_4g = 4_198_330_368u64;
+        let shared_32g_4g = 14_925_011_354u64;
+        let issue12 = cat
+            .match_gpu_with_memory(
+                "0x1002",
+                "0x1900",
+                Some("gfx1103"),
+                uma_4g,
+                uma_4g + shared_32g_4g,
+            )
+            .expect("should match high-mem combined profile for 32G/4G UMA Hawk Point");
+        assert_eq!(issue12.status, "supported");
+        assert_eq!(issue12.profile_id, "amd-rdna3-35-apu-16g-combined");
+
+        // 16 GiB RAM / 4 GiB UMA (9.74 GiB combined < 11.0 GiB) triggers remediable UMA_TOO_LOW
+        let shared_16g_4g = 6_259_914_342u64;
         let blocked = cat
-            .match_gpu("0x1002", "0x15BF", 4_294_967_296)
+            .match_gpu_with_memory(
+                "0x1002",
+                "0x15BF",
+                Some("gfx1103"),
+                uma_4g,
+                uma_4g + shared_16g_4g,
+            )
             .expect("should hit UMA_TOO_LOW");
         assert_eq!(blocked.diagnostic_code.as_deref(), Some("UMA_TOO_LOW"));
+
+        // 16 GiB RAM / 6 GiB UMA (10.74 GiB combined < 11.0 GiB) still blocked
+        let uma_6g = 6_345_814_016u64;
+        let shared_16g_6g = 5_186_172_928u64;
+        let blocked_6g = cat
+            .match_gpu_with_memory(
+                "0x1002",
+                "0x1900",
+                Some("gfx1103"),
+                uma_6g,
+                uma_6g + shared_16g_6g,
+            )
+            .expect("16G/6G UMA should hit UMA_TOO_LOW");
+        assert_eq!(blocked_6g.diagnostic_code.as_deref(), Some("UMA_TOO_LOW"));
+
+        // Unlisted OEM PCI ID matched via gfx_arch fallback still resolves catalog profile
+        let arch_fallback = cat
+            .match_gpu_with_memory(
+                "0x1002",
+                "0x19FF",
+                Some("gfx1103"),
+                uma_4g,
+                uma_4g + shared_32g_4g,
+            )
+            .expect("gfx_arch fallback should match supported profile");
+        assert_eq!(arch_fallback.status, "supported");
+
+        // Krackan Point 2e (0x1902, gfx1153) must route to planned profile, NOT supported gfx11xx
+        let k2e = cat
+            .match_gpu_with_memory(
+                "0x1002",
+                "0x1902",
+                Some("gfx1153"),
+                uma_4g,
+                uma_4g + shared_32g_4g,
+            )
+            .expect("0x1902 should hit planned profile");
+        assert_eq!(k2e.status, "planned");
+        assert_eq!(k2e.diagnostic_code.as_deref(), Some("GPU_UNSUPPORTED_PLANNED"));
     }
 }

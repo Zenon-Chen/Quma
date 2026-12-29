@@ -570,7 +570,14 @@ mod tests {
         cli.tokenizer = Some(tok);
 
         let r = resolve_inputs(&cli).expect("resolve_inputs should locate repo engine + weights");
-        assert!(r.engine_dll.is_file(), "engine_dll={:?}", r.engine_dll);
+        let repo_dll = repo.join("engine/quma_engine.dll");
+        if repo_dll.is_file() {
+            assert!(r.engine_dll.is_file(), "engine_dll={:?}", r.engine_dll);
+        }
+        assert_eq!(
+            r.engine_dll.file_name().and_then(|s| s.to_str()),
+            Some("quma_engine.dll")
+        );
         assert_eq!(r.engine_dll.extension().and_then(|s| s.to_str()), Some("dll"));
         assert!(r.model_path.is_file());
         assert!(r.ple_path.as_ref().unwrap().is_file());

@@ -400,17 +400,20 @@ pub fn specs_from_manifest(manifest: &BundleManifest) -> Vec<DownloadSpec> {
 
     // 2. Runtime fallback archive (0 MiB when System32 WHQL HIP 7 is ready!)
     if let Some(archive) = &manifest.components.runtime.fallback_archive {
-        let size = if archive.compressed_size_bytes_approx > 0 {
-            archive.compressed_size_bytes_approx
-        } else {
-            archive.uncompressed_total_bytes
-        };
+        let size = archive
+            .size_bytes
+            .filter(|&s| s > 0)
+            .or_else(|| {
+                (archive.compressed_size_bytes_approx > 0)
+                    .then_some(archive.compressed_size_bytes_approx)
+            })
+            .unwrap_or(archive.uncompressed_total_bytes);
         specs.push(DownloadSpec {
             role: "runtime_fallback_archive".into(),
             filename: archive.archive_filename.clone(),
             repo_relpath: None,
             size_bytes: size,
-            sha256: "PENDING_THEROCK_RELEASE_PIN".into(),
+            sha256: archive.sha256.clone().unwrap_or_default(),
             mirrors: archive.mirrors.clone(),
             is_runtime_fallback: true,
             is_vcredist: false,
@@ -701,7 +704,7 @@ pub async fn race_mirrors(candidates: &[MirrorSpec]) -> Vec<MirrorProbeResult> {
     let client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
-        .user_agent("Quma-Launcher/0.1.0")
+        .user_agent(concat!("Quma-Launcher/", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(c) => c,
@@ -846,7 +849,7 @@ pub async fn execute_download_item(store: &BlobStore, item: &PlannedItem) -> Res
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
-        .user_agent("Quma-Launcher/0.1.0")
+        .user_agent(concat!("Quma-Launcher/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
     let mut last_err: Option<anyhow::Error> = None;
@@ -1226,6 +1229,7 @@ mod tests {
             .find(|i| i.role == "runtime_fallback_archive")
             .expect("runtime fallback entry");
         assert_eq!(rt.action, PlanAction::SkipSystemRuntimeReady);
+        assert!(is_valid_sha256_hex(&rt.sha256));
         assert!(plan.runtime_bytes_saved >= 49_000_000);
         // Accounting invariant: bytes_reused_or_skipped <= total_required_bytes
         assert!(plan.bytes_reused_or_skipped <= plan.total_required_bytes);

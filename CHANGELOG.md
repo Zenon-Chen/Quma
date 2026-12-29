@@ -2,6 +2,32 @@
 
 本文件记录 Quma 的版本发布与变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.2.2] - 2026-12-29
+
+修复 Windows 启动器与目录中的 AMD Hawk Point 核显识别问题（Issue #1）与大内存低 UMA 机型误拦截问题（Issue #2）。
+
+### 中文
+
+- **扩展 AMD RDNA 3 / 3.5 核显 PCI ID 列表并新增名称回退识别（修复 #1）**：
+  - 依据 AMD 官方 Adrenalin 驱动 INF 补充收录 `0x1900`（Hawk Point / Ryzen 8040H/HS 如 8845H、Ryzen 200 Radeon 780M/760M，`gfx1103`）与 `0x1901`（Hawk Point 2 Radeon 740M，`gfx1103`），并将尚未编译进引擎胖二进制的 `0x1902`（Krackan Point 2e，`gfx1153`）安全归类为 `coming_soon`。
+  - 针对尚未收录的 OEM/刷新版 AMD `0x1002` PCI ID 新增显卡名称回退匹配（大小写不敏感、词边界匹配 `780M/760M/740M/890M/880M/860M/840M/8065S/8060S/8050S/8040S`，排除 `RX` / `PRO Wxxxx` / `Instinct` / `FirePro` 独显，并在 `probe` 中附带提示信息）。
+  - 修复 `quma.exe probe`、`quma --version` 与下载器 User-Agent 中残留的 `v0.1.0` 硬编码版本号，统一绑定至 Cargo 工作区版本 `0.2.2`；同时将 `manifest.json` 中 `fallback_archive.sha256` 正式接入下载校验。
+- **GPU 显存预检改按可用总显存 `>= 11 GiB` 判定（修复 #2）**：
+  - `quma.exe`（`probe` / `doctor` / `install` / `serve`）与 `bundles/catalog.json` 改按 WDDM 合并可用显存（`DedicatedVideoMemory + SharedSystemMemory >= 11.0 GiB`，即 `11,811,160,064 B`）判定就绪，不再硬性要求 BIOS 专用 UMA `>= 8 GiB`。
+  - 24 GB / 32 GB 及以上内存机型即使保持 Auto / 512M / 4G UMA（如 32G/4G 合并 `17.81 GiB`、32G/512M 合并 `16.06 GiB`）均可直接放行；16 GB 内存机型在 8G UMA（合并 `11.74 GiB`）下通过，而在 4G / 6G UMA（`9.74` / `10.74 GiB`）下仍安全拦截并给出双语 BIOS 8G UMA 调整指引。
+  - 纯引擎 `quma_engine.dll`（C ABI v1.0）与 `v0.2.1` Linux `engine/gfx90c/` 保持零破坏兼容，无需重编引擎。
+
+### English
+
+- **Expanded AMD RDNA 3 / 3.5 PCI ID Table & Adapter-Name Fallback (Fixes #1)**:
+  - Added Adrenalin INF-verified PCI IDs `0x1900` (Hawk Point / Ryzen 8040H/HS e.g. 8845H, Ryzen 200 Radeon 780M/760M, `gfx1103`) and `0x1901` (Hawk Point 2 Radeon 740M, `gfx1103`), while safely marking `0x1902` (Krackan Point 2e, `gfx1153`, not yet in the engine fat binary) as `coming_soon`.
+  - Added a resilient adapter-description fallback for unlisted OEM/refresh `0x1002` SKUs (word-bounded case-insensitive match for `780M/760M/740M/890M/880M/860M/840M/8065S/8060S/8050S/8040S`, excluding discrete `RX`, `PRO Wxxxx`, `Instinct`, and `FirePro` GPUs, with an informational `probe` note).
+  - Fixed stale `v0.1.0` strings in `quma.exe probe`, `quma --version`, and HTTP User-Agent by wiring `CARGO_PKG_VERSION` (`0.2.2`); also wired `fallback_archive.sha256` from `manifest.json` into the launcher downloader.
+- **Combined GPU Memory Gate `>= 11 GiB` Instead of Hard 8 GiB UMA (Fixes #2)**:
+  - Updated `quma.exe` (`probe` / `doctor` / `install` / `serve`), `bundles/catalog.json`, and `bundles/manifests/qwen4-35b-a3b-gfx11.json` to gate on WDDM combined GPU-accessible memory (`DedicatedVideoMemory + SharedSystemMemory >= 11.0 GiB` = `11,811,160,064 B`).
+  - 24 GB / 32 GB+ RAM machines now pass out of the box even with Auto / 512M / 4G UMA (e.g., 32G/4G = `17.81 GiB`, 32G/512M = `16.06 GiB`), while 16 GB RAM machines still pass at 8G UMA (`11.74 GiB`) and stay safely blocked at 4G/6G UMA (`9.74`/`10.74 GiB`) with bilingual BIOS guidance.
+  - Pure engine `quma_engine.dll` (C ABI v1.0) and `v0.2.1` Linux `engine/gfx90c/` remain untouched and fully compatible.
+
 ## [0.2.1] - 2026-12-29
 
 新增 AMD GCN 5.1 / Vega 8（`gfx90c`）零依赖 Linux `/dev/kfd` 裸金属推理引擎（`engine/gfx90c/`）。

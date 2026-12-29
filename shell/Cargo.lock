@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "quma-core"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "quma-launcher"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "quma-server"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",

@@ -36,7 +36,7 @@
 
 | 架构平台 | 代表处理器 / 核显 | 状态 |
 | :--- | :--- | :---: |
-| **AMD RDNA 3 / 3.5（`GFX11xx`）** | Ryzen 7040 / 8040 / AI 300 / AI Max（Phoenix Point、Hawk Point、Strix Point、Strix Halo） | ✅ 已支持 |
+| **AMD RDNA 3 / 3.5（`GFX11xx`）** | Ryzen 7040 / 8040 / 200 / AI 300 / AI Max（Phoenix Point、Hawk Point、Strix Point、Strix Halo、Krackan Point） | ✅ 已支持 |
 | **Intel Xe-LP** | 11 / 12 / 13 代酷睿 H45 平台（如 i7-12700H 等） | 🚧 即将支持 |
 | **AMD GCN 5.1（Vega，`GFX90C`）** | 锐龙 4000 / 5000 H45 平台（如 R7-5800H 等，Linux `/dev/kfd`） | ✅ 已支持 |
 
@@ -130,7 +130,7 @@ PLE 表原样转载自 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unslo
 
 二、硬件体检、下载与校验
 1. 选剩余空间 >= 30 GB 的 NVMe/SSD 盘作为 <安装目录>。
-2. 运行 quma.exe probe --json 自动探测本机核显架构、内存/UMA 分配与运行时环境；如果探测结果提示 BIOS UMA 或驱动/硬件不满足要求，先停下来把诊断信息完整告诉我。
+2. 运行 quma.exe probe --json 自动探测本机核显架构、内存/可用显存与运行时环境；如果探测结果提示可用显存（>= 11 GiB 专用 + 共享）或驱动/硬件不满足要求，先停下来把诊断信息完整告诉我。
 3. 使用 quma.exe install --catalog bundles\catalog.json --dir <安装目录> 自动测速并按本机硬件下载校验匹配的推理包与运行时（如有需要）。
 4. 运行 quma.exe doctor 确认硬件、权重与运行时状态为 READY。
 
@@ -232,7 +232,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 
 ### 平台专属说明
 
-- **AMD `GFX11xx`（RDNA 3 / 3.5，`gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`）**：BIOS UMA 帧缓冲不少于 8 GiB；现代 AMD Adrenalin 驱动已内置 WHQL HIP 7 运行时（0 MiB 额外下载），旧版驱动可直接使用 GitHub Release 附带的 Fallback HIP Runtime ZIP（~48 MiB）。
+- **AMD `GFX11xx`（RDNA 3 / 3.5，`gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`）**：核显可用总显存（BIOS 专用 UMA + Windows 共享显存）不少于 **11 GiB**（例如 24 GB / 32 GB 及以上内存机型即使保持 Auto / 512M / 4G UMA 亦可直接运行；16 GB 内存机型仍需在 BIOS 中设置 8 GiB UMA 以达到 ~11.74 GiB 可用显存）；现代 AMD Adrenalin 驱动已内置 WHQL HIP 7 运行时（0 MiB 额外下载），旧版驱动可直接使用 GitHub Release 附带的 Fallback HIP Runtime ZIP（~48 MiB）。
 - **AMD `GFX90C`（GCN 5.1 / Vega 8，Linux `/dev/kfd`）**：Linux 6.12+（当前用户需具备 `/dev/kfd` 与 `/dev/dri/renderD*` 读写权限），推荐 32 GiB 物理内存与 16 GiB BIOS UMA；运行时零 ROCm / HIP / Vulkan 依赖。
 
 <!-- 后续新增 Intel Xe-LP 等平台说明在此追加 -->
@@ -317,7 +317,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 
 ## 已知限制
 
-- **`GFX11xx`（RDNA 3 / 3.5）**：APU 必须提供至少 8 GiB 的 BIOS UMA 帧缓冲（DXGI 实测约 7.91 GiB），物理内存建议 16 GB 及以上；8 GiB UMA 下默认单并发队列执行，同一时间请勿运行其他重显存占用程序。
+- **`GFX11xx`（RDNA 3 / 3.5）**：核显可用总显存（BIOS 专用 UMA + Windows 共享显存）须不少于 **11 GiB**（物理内存建议 16 GB 及以上；32 GB / 24 GB 内存机型在 4 GiB 或 Auto/512M UMA 下即可直接运行，16 GB 内存机型需在 BIOS 中设置至少 8 GiB UMA 以达到 ~11.74 GiB 合并显存）；推理时默认单并发队列执行，同一时间请勿运行其他重显存占用程序。
 - **`GFX90C`（GCN 5.1 / Vega 8）**：`0.2.1` 仅提供 Linux `/dev/kfd` 源码 CLI 引擎与转换器（`engine/gfx90c/`）；Windows 启动器、OpenAI 服务壳层与预编译推理包目前仍仅面向 `GFX11xx`。
 - **投机解码**：DFlash2 树投机解码仅在贪心解码（`temperature = 0`）时启用；传入 `temperature > 0` 会自动回退到纯 Batch=1 采样。
 

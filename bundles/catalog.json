@@ -1,7 +1,7 @@
 {
   "schema_version": "quma.catalog.v1",
-  "catalog_revision": "2026.12.28-1",
-  "min_launcher_version": "0.2.0",
+  "catalog_revision": "2026.12.29-1",
+  "min_launcher_version": "0.2.2",
   "mirrors": {
     "github_releases": {
       "base_url": "https://github.com/Zenon-Chen/Quma/releases/download",
@@ -26,15 +26,17 @@
   },
   "hardware_profiles": [
     {
-      "profile_id": "amd-rdna3-35-apu-16g-uma",
+      "profile_id": "amd-rdna3-35-apu-16g-combined",
       "status": "supported",
       "priority": 100,
-      "family": "AMD RDNA 3 / RDNA 3.5 APU (16 GiB+ UMA)",
+      "family": "AMD RDNA 3 / RDNA 3.5 APU (>= 16 GiB Combined GPU Memory)",
       "match": {
         "vendor_id": "0x1002",
         "pci_device_ids": [
           "0x15BF",
           "0x15C8",
+          "0x1900",
+          "0x1901",
           "0x150E",
           "0x1586",
           "0x1114"
@@ -45,12 +47,11 @@
           "gfx1151",
           "gfx1152"
         ],
-        "min_uma_gib": 15.0,
-        "bios_target_uma_gib": 16.0,
-        "min_uma_bytes_effective": 16106127360,
-        "min_physical_ram_gib": 30.0,
+        "min_combined_gpu_mem_gib": 16.0,
+        "min_combined_gpu_mem_bytes": 17179869184,
+        "min_physical_ram_gib": 24.0,
         "recommended_physical_ram_gib": 32.0,
-        "min_os_visible_ram_gib": 12.0,
+        "min_os_visible_ram_gib": 6.5,
         "min_disk_free_gib": 30.0,
         "prefer_ssd_nvme": true,
         "os_min_build": 19045,
@@ -63,23 +64,25 @@
           "role": "default",
           "display_name": "Qwen4-35B-A3B · DFlash2 Q8_0 (RDNA 3 / 3.5)",
           "manifest_path": "manifests/qwen4-35b-a3b-gfx11.json",
-          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.0/manifest-qwen4-35b-a3b-gfx11-q8df2.json",
+          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.2/manifest-qwen4-35b-a3b-gfx11-q8df2.json",
           "hip_gpu_alloc_gib": 10.04,
           "disk_footprint_gib": 21.7,
-          "notes": "Reuses identical .quma/PLE/DFlash2/tokenizer blobs; 16 GiB+ UMA allows larger --ctx presets without re-downloading weights."
+          "notes": "Reuses identical .quma/PLE/DFlash2/tokenizer blobs; >= 16 GiB combined GPU memory (e.g. 32 GiB RAM with 512M/4G/16G UMA) provides ample headroom and supports larger --ctx presets without re-downloading weights."
         }
       ]
     },
     {
-      "profile_id": "amd-rdna3-35-apu-8g-uma",
+      "profile_id": "amd-rdna3-35-apu-11g-combined",
       "status": "supported",
       "priority": 90,
-      "family": "AMD RDNA 3 / RDNA 3.5 APU (8 GiB UMA)",
+      "family": "AMD RDNA 3 / RDNA 3.5 APU (>= 11 GiB Combined GPU Memory)",
       "match": {
         "vendor_id": "0x1002",
         "pci_device_ids": [
           "0x15BF",
           "0x15C8",
+          "0x1900",
+          "0x1901",
           "0x150E",
           "0x1586",
           "0x1114"
@@ -93,17 +96,19 @@
         "pci_id_labels": {
           "0x15BF": "AMD Radeon 780M / 760M / 740M (Phoenix / Hawk Point, gfx1103)",
           "0x15C8": "AMD Radeon 740M (Phoenix 2, gfx1103)",
-          "0x150E": "AMD Radeon 890M / 880M (Strix Point, gfx1150)",
-          "0x1586": "AMD Radeon 8060S / 8050S (Strix Halo, gfx1151)",
+          "0x1900": "AMD Radeon 780M / 760M (Hawk Point / Ryzen 8040 & 200, gfx1103)",
+          "0x1901": "AMD Radeon 740M (Hawk Point 2 / Ryzen 200, gfx1103)",
+          "0x150E": "AMD Radeon 890M / 880M / 860M (Strix Point / Gorgon Point, gfx1150)",
+          "0x1586": "AMD Radeon 8065S / 8060S / 8050S / 8040S (Strix Halo / Gorgon Halo, gfx1151)",
           "0x1114": "AMD Radeon 860M / 840M (Krackan Point, gfx1152)"
         },
-        "min_uma_gib": 7.5,
+        "min_combined_gpu_mem_gib": 11.0,
+        "min_combined_gpu_mem_bytes": 11811160064,
         "bios_target_uma_gib": 8.0,
-        "min_uma_bytes_effective": 8053063680,
         "min_physical_ram_gib": 15.0,
         "recommended_physical_ram_gib": 16.0,
         "min_os_visible_ram_gib": 6.5,
-        "notes_dxgi": "Empirical probe on 16 GiB / 8G BIOS UMA Ryzen 7840U reports DedicatedVideoMemory=7.91 GiB (8,496,537,600 B), installed_physical_ram=16.00 GiB, os_visible_ram=7.66 GiB; gating at 7.5 GiB UMA and 15.0 GiB physical RAM avoids false negatives.",
+        "notes_dxgi": "Gates on combined WDDM GPU-accessible memory (DedicatedVideoMemory + SharedSystemMemory) >= 11.0 GiB (binary: 11,811,160,064 B). Passes 16G/8G UMA (7.91 + 3.83 = 11.74 GiB), 24G/512M Auto (12.04 GiB), 32G/512M Auto (16.06 GiB), and 32G/4G UMA (3.91 + 13.90 = 17.81 GiB), while safely blocking 16G/6G UMA (10.74 GiB) and 16G/4G UMA (9.74 GiB).",
         "min_disk_free_gib": 30.0,
         "prefer_ssd_nvme": true,
         "os_min_build": 19045,
@@ -116,7 +121,7 @@
           "role": "default",
           "display_name": "Qwen4-35B-A3B · DFlash2 Q8_0 (Recommended)",
           "manifest_path": "manifests/qwen4-35b-a3b-gfx11.json",
-          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.0/manifest-qwen4-35b-a3b-gfx11-q8df2.json",
+          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.2/manifest-qwen4-35b-a3b-gfx11-q8df2.json",
           "hip_gpu_alloc_gib": 10.04,
           "disk_footprint_gib": 21.7,
           "expected_perf_780m_28w": {
@@ -124,13 +129,13 @@
             "code_mergesort_tok_s": "86.5-88.2",
             "zh_rdna3_qa_tok_s": "40.2"
           },
-          "notes": "Measured HIP alloc: 9.616 GiB target arena + 137.2 MiB state/scratch + 294.7 MiB Q8_0 DFlash2 (fits 8 GiB BIOS UMA + WDDM shared pool = 10.87 GiB HIP budget). 100% bit-exact with batch-1 decoding."
+          "notes": "Measured HIP alloc: 9.616 GiB target arena + 137.2 MiB state/scratch + 294.7 MiB Q8_0 DFlash2 (fits >= 11.0 GiB combined WDDM GPU memory, e.g. 16 GiB RAM + 8 GiB UMA or 24/32 GiB+ RAM with any UMA). 100% bit-exact with batch-1 decoding."
         },
         {
           "bundle_id": "qwen4-35b-a3b-gfx11-q4df2",
           "role": "optional_code_fast",
           "display_name": "Qwen4-35B-A3B · DFlash2 Q4_0 (Code / Tight VRAM)",
-          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.0/manifest-qwen4-35b-a3b-gfx11-q4df2.json",
+          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.2/manifest-qwen4-35b-a3b-gfx11-q4df2.json",
           "hip_gpu_alloc_gib": 9.91,
           "disk_footprint_gib": 21.5,
           "expected_perf_780m_28w": {
@@ -144,13 +149,13 @@
           "bundle_id": "qwen4-35b-a3b-gfx11-nodraft",
           "role": "fallback_minimal_vram",
           "display_name": "Qwen4-35B-A3B · Pure Batch-1 (No Drafter)",
-          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.0/manifest-qwen4-35b-a3b-gfx11-nodraft.json",
+          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.2/manifest-qwen4-35b-a3b-gfx11-nodraft.json",
           "hip_gpu_alloc_gib": 9.75,
           "disk_footprint_gib": 21.3,
           "expected_perf_780m_28w": {
             "steady_tok_s": "33.5-33.9"
           },
-          "notes": "Fallback when desktop VRAM usage is high; leaves ~0.68 GiB HIP VRAM free on 8 GiB UMA (~295 MiB lower than Q8_0 DFlash2)."
+          "notes": "Fallback when desktop GPU memory usage is high; leaves ~0.68 GiB HIP VRAM free on 16 GiB / 8 GiB UMA (~295 MiB lower than Q8_0 DFlash2)."
         }
       ]
     },
@@ -158,12 +163,14 @@
       "profile_id": "amd-rdna3-35-apu-uma-too-low",
       "status": "blocked_remediable",
       "priority": 80,
-      "family": "AMD RDNA 3 / RDNA 3.5 APU (< 8 GiB UMA)",
+      "family": "AMD RDNA 3 / RDNA 3.5 APU (< 11 GiB Combined GPU Memory)",
       "match": {
         "vendor_id": "0x1002",
         "pci_device_ids": [
           "0x15BF",
           "0x15C8",
+          "0x1900",
+          "0x1901",
           "0x150E",
           "0x1586",
           "0x1114"
@@ -174,7 +181,7 @@
           "gfx1151",
           "gfx1152"
         ],
-        "max_uma_bytes_exclusive": 8053063680
+        "max_combined_gpu_mem_bytes_exclusive": 11811160064
       },
       "diagnostic_code": "UMA_TOO_LOW",
       "recommended_bundles": []
@@ -203,10 +210,30 @@
       "recommended_bundles": []
     },
     {
+      "profile_id": "amd-rdna35-krackan2e-gfx1153",
+      "status": "planned",
+      "priority": 45,
+      "family": "AMD RDNA 3.5 Krackan Point 2e (gfx1153)",
+      "match": {
+        "vendor_id": "0x1002",
+        "pci_device_ids": [
+          "0x1902"
+        ],
+        "gfx_arches": [
+          "gfx1153"
+        ],
+        "pci_id_labels": {
+          "0x1902": "AMD Radeon 820M / 840M / 860M (Krackan Point 2e, gfx1153)"
+        }
+      },
+      "diagnostic_code": "GPU_UNSUPPORTED_PLANNED",
+      "recommended_bundles": []
+    },
+    {
       "profile_id": "amd-gcn51-h45",
       "status": "planned",
       "priority": 40,
-      "family": "AMD GCN 5.1 Vega (Ryzen 4000 / 5000 H45)",
+      "family": "AMD GCN 5.1 Vega (Ryzen 4000 / 5000 H45 — Linux /dev/kfd supported, Windows planned)",
       "match": {
         "vendor_id": "0x1002",
         "pci_device_ids": [
@@ -232,20 +259,20 @@
   "preflight_diagnostics": {
     "UMA_TOO_LOW": {
       "severity": "block",
-      "title_zh": "核显 UMA 显存不足（需要至少 8 GiB）",
-      "title_en": "Insufficient iGPU UMA Frame Buffer (8 GiB Required)",
-      "message_zh": "检测到兼容的 AMD RDNA 3 / 3.5 核显（{gpu_name}），但当前 BIOS 分配的专用显存（UMA）仅为 {detected_uma_gib} GiB（低于 Quma 所需的 8 GiB）。若继续下载运行，将在加载权重阶段触发显存不足（OOM）。",
-      "message_en": "Compatible AMD RDNA 3 / 3.5 iGPU ({gpu_name}) detected, but BIOS UMA DedicatedVideoMemory is only {detected_uma_gib} GiB (minimum 8 GiB required). Continuing would fail with HIP OOM during weight loading.",
+      "title_zh": "核显可用总显存不足（需要至少 11 GiB 专用 + 共享显存）",
+      "title_en": "Insufficient Combined GPU Memory (11 GiB Dedicated + Shared Required)",
+      "message_zh": "检测到兼容的 AMD RDNA 3 / 3.5 核显（{gpu_name}），但当前核显可用总显存仅为 {combined_gpu_mem_gib} GiB（BIOS 专用 UMA {detected_uma_gib} GiB + Windows 共享显存 {shared_gpu_mem_gib} GiB），低于 Quma 所需的 11.0 GiB（模型加载需约 10.04 GiB HIP 显存）。若当前物理内存为 16 GB，请在 BIOS 中将 UMA 调至 8G（合并约 11.74 GiB）；24 GB / 32 GB 及以上内存机型即使保留 Auto / 512M / 4G UMA 亦可直接通过。",
+      "message_en": "Compatible AMD RDNA 3 / 3.5 iGPU ({gpu_name}) detected, but combined GPU-accessible memory is only {combined_gpu_mem_gib} GiB ({detected_uma_gib} GiB BIOS UMA + {shared_gpu_mem_gib} GiB WDDM shared), below the 11.0 GiB minimum (~10.04 GiB HIP allocation required). On 16 GB RAM machines, set BIOS UMA to 8G (~11.74 GiB combined); on 24 GB / 32 GB+ RAM machines, Auto / 512M / 4G UMA already exceeds 11.0 GiB.",
       "remediation_zh": [
-        "重启电脑并进入 BIOS / UEFI 设置（常见快捷键：F2 / Delete / F1 / Novo 键）。",
-        "迷你主机 / 通用 AMD BIOS：Advanced -> AMD CBS -> NBIO Common Options -> GFX Configuration -> UMA Mode 设为 UMA_SPECIFIED -> UMA Frame Buffer Size 设为 8G（请勿保留 Auto）。",
+        "16 GB 物理内存机型：重启电脑并进入 BIOS / UEFI 设置（常见快捷键：F2 / Delete / F1 / Novo 键），将 UMA 设为 8G 即可使可用总显存达到约 11.74 GiB。",
+        "迷你主机 / 通用 AMD BIOS：Advanced -> AMD CBS -> NBIO Common Options -> GFX Configuration -> UMA Mode 设为 UMA_SPECIFIED -> UMA Frame Buffer Size 设为 8G（16 GB 内存下请勿保留 Auto / 4G / 6G）。",
         "联想 ThinkPad / 小新 / 拯救者：Config -> Display -> UMA Frame Buffer Size 设为 8G（部分机型需先开启 Gaming/Performance 显存选项）。",
         "华硕 / ROG：Advanced -> Graphics Configuration -> UMA Frame Buffer Size 设为 8G（或在 Armoury Crate / MyASUS 中将显存分配调整为 8 GB 后重启）。",
-        "保存并重启进入 Windows 后，重新运行 Quma 启动器验证显存大小。"
+        "保存并重启进入 Windows 后，重新运行 Quma 启动器验证可用显存大小。"
       ],
       "remediation_en": [
-        "Reboot into BIOS / UEFI Setup (commonly F2, Del, or F1).",
-        "Mini-PC / Standard AMD CBS BIOS: Advanced -> AMD CBS -> NBIO Common Options -> GFX Configuration -> set UMA Mode to UMA_SPECIFIED -> set UMA Frame Buffer Size to 8G (do not leave on Auto).",
+        "On 16 GB RAM machines: reboot into BIOS / UEFI Setup (commonly F2, Del, or F1) and raise UMA to 8G so combined GPU memory reaches ~11.74 GiB.",
+        "Mini-PC / Standard AMD CBS BIOS: Advanced -> AMD CBS -> NBIO Common Options -> GFX Configuration -> set UMA Mode to UMA_SPECIFIED -> set UMA Frame Buffer Size to 8G (do not leave on Auto / 4G / 6G on 16 GB RAM).",
         "Lenovo ThinkPad / IdeaPad: Config -> Display -> UMA Frame Buffer Size -> 8G.",
         "ASUS / ROG: Advanced -> Graphics Configuration -> UMA Frame Buffer Size -> 8G (or set GPU Memory Allocation to 8 GB in MyASUS / Armoury Crate and reboot).",
         "Save, reboot into Windows, and re-run the Quma Launcher."
@@ -256,8 +283,8 @@
       "severity": "block",
       "title_zh": "物理系统内存不足（建议 16 GB 及以上）",
       "title_en": "Insufficient Physical System RAM (16 GB Minimum)",
-      "message_zh": "检测到物理总内存为 {physical_ram_gib} GiB（扣除 {detected_uma_gib} GiB UMA 后 Windows 可用内存为 {os_visible_ram_gib} GiB）。Quma 需要至少 16 GB 物理内存，以便同时容纳 8 GiB 核显 UMA、Windows 系统与 PLE 缓存。",
-      "message_en": "Detected {physical_ram_gib} GiB total physical RAM ({os_visible_ram_gib} GiB visible to Windows after {detected_uma_gib} GiB UMA carve-out). At least 16 GB physical RAM is required."
+      "message_zh": "检测到物理总内存为 {physical_ram_gib} GiB（扣除 {detected_uma_gib} GiB UMA 后 Windows 可用内存为 {os_visible_ram_gib} GiB）。Quma 需要至少 16 GB 物理内存，以便同时容纳 >= 11 GiB 核显可用显存、Windows 系统与 PLE 缓存。",
+      "message_en": "Detected {physical_ram_gib} GiB total physical RAM ({os_visible_ram_gib} GiB visible to Windows after {detected_uma_gib} GiB UMA carve-out). At least 16 GB physical RAM is required to accommodate the >= 11 GiB GPU memory pool, Windows, and the PLE cache."
     },
     "DISK_INSUFFICIENT": {
       "severity": "block",
@@ -289,10 +316,10 @@
     },
     "GPU_UNSUPPORTED_PLANNED": {
       "severity": "block",
-      "title_zh": "检测到即将支持的核显平台：{family}",
-      "title_en": "Upcoming Platform Detected: {family}",
-      "message_zh": "你的设备核显（{gpu_name}，PCI {vendor_id}:{device_id}）属于 Quma 路线图中即将支持的 {family} 平台，目前 v0.2.0 仅发布 AMD RDNA 3 / 3.5（gfx11xx）专用内核与权重。",
-      "message_en": "Your iGPU ({gpu_name}, PCI {vendor_id}:{device_id}) belongs to the planned {family} target on Quma's roadmap. v0.2.0 currently ships kernels and weights for AMD RDNA 3 / 3.5 (gfx11xx) APUs only.",
+      "title_zh": "检测到即将支持的 Windows 核显平台：{family}",
+      "title_en": "Upcoming Windows Platform Detected: {family}",
+      "message_zh": "你的设备核显（{gpu_name}，PCI {vendor_id}:{device_id}）属于 Quma Windows 启动器路线图中即将支持的 {family} 平台，目前 v0.2.2 Windows 预编译包仅面向 AMD RDNA 3 / 3.5（gfx1103 / 1150 / 1151 / 1152；AMD Vega gfx90c 已提供 Linux /dev/kfd 引擎）。",
+      "message_en": "Your iGPU ({gpu_name}, PCI {vendor_id}:{device_id}) belongs to the planned {family} target on Quma's Windows roadmap. v0.2.2 Windows pre-built bundles currently ship for AMD RDNA 3 / 3.5 (gfx1103 / 1150 / 1151 / 1152; AMD Vega gfx90c is supported on Linux via /dev/kfd).",
       "docs_url": "https://github.com/Zenon-Chen/Quma"
     },
     "GPU_UNSUPPORTED": {
@@ -304,10 +331,10 @@
     },
     "CONCURRENT_VRAM_PRESSURE": {
       "severity": "warn",
-      "title_zh": "检测到可用显存紧张，请关闭其他占显存程序",
-      "title_en": "Low Available VRAM — Close Other GPU Apps",
-      "message_zh": "当前可用专用显存为 {free_vram_gib} GiB（8 GiB UMA 模式下 Quma 需要独占大部分显存）。请关闭游戏、视频剪辑软件或其他本地 AI 工具后再启动。",
-      "message_en": "Only {free_vram_gib} GiB dedicated VRAM is currently free. Under 8 GiB UMA, close games, video editors, or other local AI runtimes before starting Quma."
+      "title_zh": "检测到核显可用显存紧张，请关闭其他占显存程序",
+      "title_en": "Low Available GPU Memory — Close Other GPU Apps",
+      "message_zh": "当前可用合并显存为 {free_vram_gib} GiB（Quma 运行需约 10.04 GiB 核显可用显存）。请关闭游戏、视频剪辑软件或其他本地 AI 工具后再启动。",
+      "message_en": "Only {free_vram_gib} GiB combined GPU memory is currently available (Quma requires ~10.04 GiB HIP allocation). Close games, video editors, or other local AI runtimes before starting Quma."
     },
     "HIP_DRIVER_TOO_OLD": {
       "severity": "warn",
