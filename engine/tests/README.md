@@ -16,7 +16,7 @@ During single-token decode, `quma_gdn_updates.cuh` keeps the last zero to three 
 * The vocabulary scan uses 64 stripes per token and a second Wave32 reduction. Both passes break ties by the lowest ID. The second pass reuses space in the completed Split-K workspace, with no extra GPU allocation.
 * On other GFX11 devices the plan selects the existing tile sizes and single-block vocabulary scan.
 
-The Windows launcher accepts a lower dedicated memory reservation on `1002:150E` when there is sufficient shared memory. See `GpuAdapterInfo::has_gfx1150_shared_budget`. The catalog must explicitly opt into this alternative. The raw dedicated memory field still reports DXGI's observation. HIP decides whether the actual allocation succeeds.
+The Windows launcher keeps the combined dedicated and shared GPU memory check introduced in v0.2.2. The HIP architecture selects the kernel plan independently of the amount of memory reserved in firmware.
 
 ## Build and check
 

@@ -196,6 +196,8 @@ REM 产物：shell\target\release\quma.exe 与 shell\target\release\quma-server.
 
 `build.bat` 按以下顺序确定 ROCm 位置：环境变量 `ROCM_PATH`、环境变量 `ROCM_ROOT`、脚本内的默认值，并自动探测 Windows SDK 版本。
 
+在 Radeon 890M（`gfx1150`）上，CLI 和 DLL 会自动选用针对 Qwen4 的优化路径。参见 [GFX11 精度检查和纯 B=1 基准测试](engine/tests/README.md)。
+
 ```bash
 # Linux AMD GFX90C（GCN 5.1 / Vega 8）零依赖 /dev/kfd 引擎（无需安装 ROCm / Vulkan 运行时）
 cmake -S engine/gfx90c -B engine/gfx90c/build -DCMAKE_BUILD_TYPE=Release

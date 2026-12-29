@@ -195,6 +195,8 @@ REM Outputs: shell\target\release\quma.exe and shell\target\release\quma-server.
 
 `build.bat` locates ROCm in this order: `ROCM_PATH`, `ROCM_ROOT`, then the script default, and auto-detects the installed Windows SDK version.
 
+On Radeon 890M (`gfx1150`), the CLI and DLL automatically select the optimized Qwen4 kernels. See [GFX11 correctness checks and pure B=1 benchmarks](engine/tests/README.md).
+
 ```bash
 # Linux AMD GFX90C (GCN 5.1 / Vega 8) zero-dependency /dev/kfd engine (no ROCm / Vulkan runtime required)
 cmake -S engine/gfx90c -B engine/gfx90c/build -DCMAKE_BUILD_TYPE=Release
