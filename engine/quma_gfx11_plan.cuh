@@ -7,10 +7,14 @@
 // same launch shapes for a given device. No process-global device state.
 struct QumaGfx11Plan {
     bool strix_point = false;
+    bool phoenix = false;
 
     static QumaGfx11Plan for_device(const char * arch) {
         // HIP may append target features, e.g. ":xnack-".
-        return {std::strncmp(arch, "gfx1150", 7) == 0 && (arch[7] == 0 || arch[7] == ':')};
+        auto matches = [arch](const char * name) {
+            return std::strncmp(arch, name, 7) == 0 && (arch[7] == 0 || arch[7] == ':');
+        };
+        return {matches("gfx1150"), matches("gfx1103")};
     }
 
     bool fuse_decode(int n, bool tree_verify) const {
@@ -20,7 +24,7 @@ struct QumaGfx11Plan {
     bool cache_forward(int n, bool logits) const {
         // Non-overlapping keys in graph_exec[17]. Partial prefills and
         // the final chunk with an LM head must never replay slot 16.
-        return logits ? n >= 1 && n <= 8 : strix_point && n == 16;
+        return logits ? n >= 1 && n <= 8 : (strix_point || phoenix) && n == 16;
     }
 
 private:
@@ -52,6 +56,19 @@ public:
             k_quma_dense_w4a8_g32_soa_v2<1, true, 64, 4096 / 32, 8><<<32, 64, 0, stream>>>(
                 static_cast<const uint4 *>(weights), weight_scales(weights, scales_off),
                 lo, hi, scales, out, m, k, 0);
+            return;
+        }
+        // Full prompt tiles on Phoenix: stream each weight once for all 16
+        // tokens. Use four waves for wide inputs and two for the output.
+        if (phoenix && n == 16) {
+            const auto * w = static_cast<const uint4 *>(weights);
+            const auto * ws = weight_scales(weights, scales_off);
+            if (m > 4096)
+                k_quma_dense_w4a8_g32_soa_v2<16, true, 128><<<(m + 127) / 128, 128, 0, stream>>>(
+                    w, ws, lo, hi, scales, out, m, k, 0);
+            else
+                k_quma_dense_w4a8_g32_soa_v2<16, true, 64><<<(m + 63) / 64, 64, 0, stream>>>(
+                    w, ws, lo, hi, scales, out, m, k, 0);
             return;
         }
         if (strix_point && n > 8 && n <= 16) {
@@ -93,10 +110,10 @@ public:
             k_quma_router_topk_dedup<false><<<1, 256, 0, stream>>>(args..., n);
     }
 
-    // Two Wave32s per workgroup on gfx1150; four on other targets.
+    // Two Wave32s per workgroup on gfx1103 and gfx1150; four on other targets.
     template<typename... Args>
     void moe_down(hipStream_t stream, int n, Args... args) const {
-        if (strix_point) {
+        if (strix_point || phoenix) {
             k_quma_moe_dn_base5_soa_dedup<64><<<dim3(2048 / 64, n * 8), 64, 0, stream>>>(args...);
         } else {
             k_quma_moe_dn_base5_soa_dedup<128><<<dim3(2048 / 128, n * 8), 128, 0, stream>>>(args...);
@@ -105,7 +122,7 @@ public:
 
     void argmax(hipStream_t stream, const float * logits, int vocab, int n,
                 int32_t * ids, float * vals, float * split_k) const {
-        if (!strix_point) {
+        if (!strix_point && !phoenix) {
             k_quma_argmax_vocab<1><<<n, 256, 0, stream>>>(logits, ids, vals, vocab);
             return;
         }

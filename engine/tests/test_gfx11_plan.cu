@@ -182,8 +182,40 @@ static void check_moe_down(QumaGfx11Plan base, QumaGfx11Plan tuned) {
                                       probs, input, scales, dst}) check(hipFree(p));
 }
 
+static __global__ void expand_codes(uint32_t * out) {
+    out[threadIdx.x] = quma_perm_lloyd4(0xabcdef00u | threadIdx.x);
+}
+
+static void check_codes() {
+    uint32_t actual[256];
+    uint32_t * dst;
+    check(hipMalloc(&dst, sizeof(actual)));
+    expand_codes<<<1, 256>>>(dst);
+    check(hipMemcpy(actual, dst, sizeof(actual), hipMemcpyDeviceToHost));
+    check(hipFree(dst));
+    for (unsigned i = 0; i < 256; ++i) {
+        uint32_t expected = 0;
+        for (int j = 0; j < 4; ++j) {
+            unsigned code = (i >> (2 * j)) & 3u;
+            expected |= ((QUMA_LLOYD4_I8X4 >> (8 * code)) & 255u) << (8 * j);
+        }
+        assert(actual[i] == expected);
+    }
+}
+
 int main() {
-    const auto base = QumaGfx11Plan::for_device("gfx1103");
+    check_codes();
+    const auto base = QumaGfx11Plan::for_device("gfx1151");
+    const auto phoenix = QumaGfx11Plan::for_device("gfx1103:xnack-");
+    assert(phoenix.phoenix && !phoenix.strix_point && !base.phoenix);
+    assert(QumaGfx11Plan::for_device("gfx1103").phoenix);
+    assert(!QumaGfx11Plan::for_device("gfx11030").phoenix);
+    assert(phoenix.cache_forward(16, false) && !phoenix.cache_forward(16, true));
+    assert(!phoenix.cache_forward(15, false) && !phoenix.fuse_decode(1, false));
+    check_projection(base, phoenix, 12288, 2048);
+    check_projection(base, phoenix, 9216, 2048);
+    check_projection(base, phoenix, 2048, 4096);
+    check_moe_down(base, phoenix);
     const auto tuned = QumaGfx11Plan::for_device("gfx1150:xnack-");
     assert(tuned.strix_point && !base.strix_point);
     assert(!QumaGfx11Plan::for_device("gfx11500").strix_point);
@@ -214,7 +246,7 @@ int main() {
         }
         check(hipMemcpy(logits, data.data(), data.size() * sizeof(float), hipMemcpyHostToDevice));
         for (int n : {1, 2, 5, 6, 8}) {
-            for (auto plan : {base, tuned}) {
+            for (auto plan : {base, tuned, phoenix}) {
                 plan.argmax(nullptr, logits, v, n, ids, scores, scratch);
                 int32_t result[8];
                 float values[8];
