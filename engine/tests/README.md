@@ -4,7 +4,11 @@
 
 Full 16-token prompt tiles use a single projection with 128 threads for wide matrices and 64 for the output projection. Intermediate tiles can reuse graph slot 16. Shorter tiles use the generic projection. Phoenix uses the two-wave Base5 down projection and striped vocabulary scan described below. Its Gate/Up path expands a packed byte into four two-bit selectors with two masked multiplies. No model repacking is required.
 
+For batches of three or more tokens, Phoenix reuses each unpacked Gate/Up and Base5 Down weight across up to four tokens routed to the same expert. Each expert's final group uses the exact remaining width. Batches of one or two tokens keep the previous kernels.
+
 Run the plan test with --offload-arch=gfx1103 to exercise the Phoenix device code. It checks every packed byte, compares the Phoenix plan with the generic dispatch, and also exercises the Strix Point plan.
+
+Build `engine/tests/test_moe_reuse.cu` with the same HIP flags as the plan test and target gfx1103. It compares both projections byte for byte against the original kernels on 256 synthetic routes, covering batch sizes 1 through 16, fully shared experts, disjoint experts and partial overlap.
 
 ## What changes on Strix Point
 

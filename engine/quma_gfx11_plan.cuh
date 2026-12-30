@@ -1,6 +1,7 @@
 #pragma once
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #include "quma_kernels.cuh"
+#include "quma_moe_reuse.cuh"
 #include <cstring>
 
 // Resolve once per engine, before graph capture. CLI and DLL must use the
@@ -110,10 +111,20 @@ public:
             k_quma_router_topk_dedup<false><<<1, 256, 0, stream>>>(args..., n);
     }
 
+    template<typename... Args>
+    void moe_up(hipStream_t stream, int n, Args... args) const {
+        if (phoenix && n >= 3)
+            quma_gfx11::k_moe_gu_reuse<<<dim3(8, n * 8), 64, 0, stream>>>(args...);
+        else
+            k_quma_moe_gu_4a_soa_dedup<<<dim3(8, n * 8), 64, 0, stream>>>(args...);
+    }
+
     // Two Wave32s per workgroup on gfx1103 and gfx1150; four on other targets.
     template<typename... Args>
     void moe_down(hipStream_t stream, int n, Args... args) const {
-        if (strix_point || phoenix) {
+        if (phoenix && n >= 3) {
+            quma_gfx11::k_moe_down_reuse<<<dim3(2048 / 64, n * 8), 64, 0, stream>>>(args...);
+        } else if (strix_point || phoenix) {
             k_quma_moe_dn_base5_soa_dedup<64><<<dim3(2048 / 64, n * 8), 64, 0, stream>>>(args...);
         } else {
             k_quma_moe_dn_base5_soa_dedup<128><<<dim3(2048 / 128, n * 8), 128, 0, stream>>>(args...);
