@@ -20,6 +20,9 @@
 #ifdef QUMA_HAVE_KFD
 #include "quma_kfd_backend.hpp"
 #endif
+#ifdef QUMA_HAVE_HIP_WIN
+#include "quma_hip_win_backend.hpp"
+#endif
 #ifdef QUMA_HAVE_VK
 #include "vk_backend.hpp"
 #endif
@@ -131,7 +134,7 @@ static void print_usage(const char * prog) {
         "  --model <path>         Converted .quma model file (required)\n"
         "  --gguf <path>          Source GGUF for zero-dep BPE tokenizer (optional if --tokens used)\n"
         "  --ple <path>           PLE/Engram GGUF file (Q5_1 96B/row or IQ4_NL 72B/row)\n"
-        "  --backend <name>       Compute backend: kfd | vk | mock (default: kfd)\n"
+        "  --backend <name>       Compute backend: kfd | hip | vk | mock (default: kfd on Linux, hip on Windows)\n"
         "  --prompt <text>        Input prompt text (tokenized via --gguf)\n"
         "  --tokens <csv>         Explicit comma-separated prompt token IDs\n"
         "  -n <int>               Max new tokens to generate (default: 64)\n"
@@ -174,6 +177,13 @@ static std::unique_ptr<QumaBackend> create_backend(const std::string & name) {
         return std::make_unique<KfdBackend>();
     }
 #endif
+#ifdef QUMA_HAVE_HIP_WIN
+    if (name == "hip") {
+        auto b = std::make_unique<HipWinBackend>();
+        if (!b->is_ready()) return nullptr;
+        return b;
+    }
+#endif
 #ifdef QUMA_HAVE_VK
     if (name == "vk") {
         return std::make_unique<VkBackend>();
@@ -183,6 +193,9 @@ static std::unique_ptr<QumaBackend> create_backend(const std::string & name) {
                  "[quma-cli] Backend '%s' is not compiled into this binary (available: mock"
 #ifdef QUMA_HAVE_KFD
                  ", kfd"
+#endif
+#ifdef QUMA_HAVE_HIP_WIN
+                 ", hip"
 #endif
 #ifdef QUMA_HAVE_VK
                  ", vk"
@@ -239,6 +252,8 @@ int main(int argc, char ** argv) {
     bool        dflash_len_explicit = false;
 #ifdef QUMA_HAVE_KFD
     std::string backend_name = "kfd";
+#elif defined(QUMA_HAVE_HIP_WIN)
+    std::string backend_name = "hip";
 #else
     std::string backend_name = "mock";
 #endif
