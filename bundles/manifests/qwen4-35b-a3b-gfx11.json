@@ -192,12 +192,12 @@
     },
     "weights": {
       "component_id": "qwen4-35b-a3b-gfx11-quma",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "license": "Apache-2.0",
       "base_model": "Qwen/Qwen4-35B-A3B",
       "format": "quma-v1",
       "quma_magic": "QZEN4V1\\0",
-      "moe_mode": "QUMA_MOE_MIXED_4A_BASE5",
+      "moe_mode": "QUMA_MOE_MIXED_4A_VQ4DS10",
       "arch_specific": true,
       "arch_scope": [
         "gfx1103",
@@ -211,7 +211,7 @@
           "filename": "qwen4-35b-a3b-gfx11.quma",
           "repo_relpath": "Qwen4-35B-A3B-gfx11/qwen4-35b-a3b-gfx11.quma",
           "size_bytes": 11341995008,
-          "sha256": "cff0b48c8bcabbe2e02ee9247ee64c5dd7ab3285bd7313ad6ab53741f936c2a7",
+          "sha256": "1c9ea04957d1a4cbe998b21d38859ac0a2fe3c0a15c74854cc9e8120fdb08efc",
           "mirrors": [
             {
               "name": "modelscope",
@@ -351,7 +351,7 @@
         "use_graph": true,
         "prewarm_graphs": true,
         "moe_gu_scale": 1.063,
-        "moe_dn_scale": 1.042
+        "moe_dn_scale": 1.0
       }
     }
   },

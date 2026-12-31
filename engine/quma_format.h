@@ -16,6 +16,8 @@ enum QumaDType : uint32_t {
     QUMA_VPERM_2B_G256_SOA  = 20, // MoE GU SoA:  [E][16][2][8][4][32] u4 + sc [E][16][2][8][32] f16 (540,672 B/exp)
     QUMA_VPERM_2B_DN_SOA    = 21, // MoE DN SoA (all4A): [E][64][2][4][32] u4 + sc [E][64][2][32] f16 (270,336 B/exp)
     QUMA_BASE5_L125_G256_SOA= 22, // MoE DN SoA (Option C): [E][64][2][10][32] u64 + sc [E][64][2][32] f16 (335,872 B/exp)
+    QUMA_LM4_G32_SOA        = 23, // Non-Uniform 4-bit Lloyd-Max G32 SoA (lm_head): same exact layout/size as W4A8_G32_SOA (+0 B!)
+    QUMA_VQ4D_S10_G256_SOA  = 25, // MoE DN SoA (4D 10-bit Shape-Sign Option A 4+1): [E][64][8][qlo:32 u4 | qhi:32 u32] + sc (335,872 B/exp, +0 B!)
     QUMA_SIGN_1BIT_SOA      = 30, // Deprecated
 };
 
@@ -27,8 +29,9 @@ enum QumaFlags : uint32_t {
 };
 
 enum QumaMoeMode : uint32_t {
-    QUMA_MOE_MIXED_4A_BASE5 = 0, // GU=4A-G256 + DN=Base5-G256 (9.58 GiB GPU arena -> fits 8G UMA!)
-    QUMA_MOE_ALL_4A         = 1, // GU=4A-G256 + DN=4A-G256    (8.95 GiB GPU arena)
+    QUMA_MOE_MIXED_4A_BASE5   = 0, // GU=4A-G256 + DN=Base5-G256    (9.58 GiB GPU arena -> fits 8G UMA!)
+    QUMA_MOE_ALL_4A           = 1, // GU=4A-G256 + DN=4A-G256       (8.95 GiB GPU arena)
+    QUMA_MOE_MIXED_4A_VQ4DS10 = 2, // GU=4A-G256 + DN=VQ4D-S10-G256 (9.58 GiB GPU arena, +1.76 dB SQNR, +0 B!)
 };
 
 #pragma pack(push, 1)

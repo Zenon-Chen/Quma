@@ -12,9 +12,11 @@
 #include <vector>
 
 struct QumaPleReader {
-    static constexpr size_t CACHE_SIZE = 262144;
-    static constexpr size_t CACHE_MASK = CACHE_SIZE - 1;
-    static constexpr int    N_IO       = 16;     // QD=16 concurrent NVMe random-access reads
+    static constexpr size_t CACHE_SIZE  = 262144;
+    static constexpr size_t CACHE_MASK  = CACHE_SIZE - 1;
+    static constexpr int    N_IO        = 16;     // QD=16 concurrent NVMe random-access reads
+    static constexpr int    MAX_BATCH_N = 64;     // Supports up to N=64 causal prefill batches
+    static constexpr int    MAX_REQS    = MAX_BATCH_N * 16;
     static constexpr int8_t KVALUES_IQ4NL[16] = {
         -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
     };
@@ -36,6 +38,8 @@ struct QumaPleReader {
     uint64_t file_size = 0;
     std::vector<uint64_t> tags;
     std::vector<uint8_t> cache;
+    std::vector<MissReq> miss_reqs;
+    std::vector<uint8_t> miss_bufs;
 
     std::thread workers[N_IO - 1];
     std::mutex mtx;
@@ -44,7 +48,7 @@ struct QumaPleReader {
     uint64_t job_gen = 0;
     int active_workers = 0;
     const MissReq * cur_misses = nullptr;
-    uint8_t (*cur_bufs)[Q8_BYTES] = nullptr;
+    uint8_t * cur_bufs = nullptr;
     int cur_n_miss = 0;
     std::atomic<int> cur_next{0};
     std::atomic<bool> io_failed{false};
@@ -75,7 +79,7 @@ struct QumaPleReader {
             for (;;) {
                 int m = cur_next.fetch_add(1, std::memory_order_relaxed);
                 if (m >= cur_n_miss) break;
-                read_row(h_io[wid], cur_misses[m].row_id, cur_bufs[m]);
+                read_row(h_io[wid], cur_misses[m].row_id, cur_bufs + (size_t) m * Q8_BYTES);
             }
             {
                 std::lock_guard<std::mutex> lk(mtx);
@@ -257,6 +261,8 @@ struct QumaPleReader {
         }
         tags.assign(CACHE_SIZE, ~0ULL);
         cache.resize(CACHE_SIZE * row_bytes);
+        miss_reqs.resize(MAX_REQS);
+        miss_bufs.resize((size_t) MAX_REQS * Q8_BYTES);
         stop_pool = false;
         job_gen = 0;
         for (int i = 0; i < N_IO - 1; ++i) {
@@ -279,6 +285,8 @@ struct QumaPleReader {
         }
         cache.clear();
         tags.clear();
+        miss_reqs.clear();
+        miss_bufs.clear();
         n_rows = 0;
         data_start = 0;
         file_size = 0;
@@ -322,11 +330,10 @@ struct QumaPleReader {
 
     bool read_batch_ple(const QumaHeader & hdr, const int32_t * tokens, int N,
                         int32_t p2, int32_t p1, float * out_n2048, const int32_t * parent = nullptr) {
-        if (N <= 0 || N > 16) return false;
+        if (N <= 0 || N > MAX_BATCH_N) return false;
         if (h_io[0] == INVALID_HANDLE_VALUE) { std::memset(out_n2048, 0, (size_t) N * 2048 * 4); return true; }
-        constexpr int MAX_REQS = 16 * 16;
-        MissReq  misses[MAX_REQS];
-        uint8_t  miss_bufs[MAX_REQS][Q8_BYTES];
+        MissReq * misses = miss_reqs.data();
+        uint8_t * bufs   = miss_bufs.data();
         int n_miss = 0;
 
         const int64_t eos = (int64_t) hdr.ple_eos_id;
@@ -369,7 +376,7 @@ struct QumaPleReader {
                 {
                     std::lock_guard<std::mutex> lk(mtx);
                     cur_misses = misses;
-                    cur_bufs   = miss_bufs;
+                    cur_bufs   = bufs;
                     cur_n_miss = n_miss;
                     cur_next.store(0, std::memory_order_relaxed);
                     active_workers = N_IO - 1;
@@ -379,7 +386,7 @@ struct QumaPleReader {
                 for (;;) {
                     int m = cur_next.fetch_add(1, std::memory_order_relaxed);
                     if (m >= n_miss) break;
-                    read_row(h_io[0], misses[m].row_id, miss_bufs[m]);
+                    read_row(h_io[0], misses[m].row_id, bufs + (size_t) m * Q8_BYTES);
                 }
                 {
                     std::unique_lock<std::mutex> lk(mtx);
@@ -387,16 +394,17 @@ struct QumaPleReader {
                 }
             } else {
                 for (int m = 0; m < n_miss; ++m) {
-                    read_row(h_io[0], misses[m].row_id, miss_bufs[m]);
+                    read_row(h_io[0], misses[m].row_id, bufs + (size_t) m * Q8_BYTES);
                 }
             }
             // A prefetch may be retried. Never cache zeros on an I/O error.
             if (io_failed.load(std::memory_order_relaxed)) return false;
             for (int m = 0; m < n_miss; ++m) {
+                const uint8_t * row_ptr = bufs + (size_t) m * Q8_BYTES;
                 const size_t slot = slot_of(misses[m].row_id);
                 tags[slot] = misses[m].row_id;
-                std::memcpy(cache.data() + slot * row_bytes, miss_bufs[m], row_bytes);
-                unpack(miss_bufs[m], out_n2048 + (size_t) misses[m].out_idx * 128);
+                std::memcpy(cache.data() + slot * row_bytes, row_ptr, row_bytes);
+                unpack(row_ptr, out_n2048 + (size_t) misses[m].out_idx * 128);
             }
         }
         return true;

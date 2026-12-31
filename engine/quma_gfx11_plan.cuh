@@ -85,6 +85,16 @@ public:
         quma_launch_matvec_f16(stream, weights, x, y, rows, 2048, n);
     }
 
+    void gate_ba(hipStream_t stream, const half * weights, const float * x,
+                 const float * gdn_a, const float * dt_bias, float * y, int n) const {
+        if (strix_point && n == 1) {
+            k_quma_matvec_f16_nt<1, 32, 2048, 4, true><<<64, 32, 0, stream>>>(
+                weights, x, y, 64, 2048, 0, gdn_a, dt_bias);
+            return;
+        }
+        quma_launch_gdn_ba_fused(stream, weights, x, gdn_a, dt_bias, y, n);
+    }
+
     template<typename... Args>
     void route(hipStream_t stream, int n, Args... args) const {
         if (strix_point && n == 1)
@@ -94,12 +104,24 @@ public:
     }
 
     // Two Wave32s per workgroup on gfx1150; four on other targets.
+    // Cap unique-expert grid at 256 so N=64 prefill never launches idle blocks past n_experts.
     template<typename... Args>
     void moe_down(hipStream_t stream, int n, Args... args) const {
+        const int max_grid_u = (n * 8 < 256) ? (n * 8) : 256;
         if (strix_point) {
-            k_quma_moe_dn_base5_soa_dedup<64><<<dim3(2048 / 64, n * 8), 64, 0, stream>>>(args...);
+            k_quma_moe_dn_base5_soa_dedup<64><<<dim3(2048 / 64, max_grid_u), 64, 0, stream>>>(args...);
         } else {
-            k_quma_moe_dn_base5_soa_dedup<128><<<dim3(2048 / 128, n * 8), 128, 0, stream>>>(args...);
+            k_quma_moe_dn_base5_soa_dedup<128><<<dim3(2048 / 128, max_grid_u), 128, 0, stream>>>(args...);
+        }
+    }
+
+    template<typename... Args>
+    void moe_down_vq4d_s10(hipStream_t stream, int n, Args... args) const {
+        const int max_grid_u = (n * 8 < 256) ? (n * 8) : 256;
+        if (strix_point) {
+            k_quma_moe_dn_vq4d_s10_soa_dedup<64><<<dim3(2048 / 64, max_grid_u), 64, 0, stream>>>(args...);
+        } else {
+            k_quma_moe_dn_vq4d_s10_soa_dedup<128><<<dim3(2048 / 128, max_grid_u), 128, 0, stream>>>(args...);
         }
     }
 

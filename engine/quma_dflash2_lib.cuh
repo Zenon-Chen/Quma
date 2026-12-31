@@ -653,9 +653,10 @@ struct QumaDFlash2Lib {
     static constexpr int N_VOCAB_TIERS = 4; // 0: min(V,98304), 1: min(V,163840), 2: V, 3: custom
     hipGraphExec_t draft_graphs[N_VOCAB_TIERS][8] = {};
     int            tier_vocab[N_VOCAB_TIERS] = {};
-    const void   * cached_lm_ptr = nullptr;
-    uint64_t       cached_lm_sc  = 0;
-    float        * cached_logits = nullptr;
+    const void   * cached_lm_ptr    = nullptr;
+    uint64_t       cached_lm_sc     = 0;
+    float        * cached_logits    = nullptr;
+    bool           cached_lm_is_lm4 = false;
 
     inline int vocab_tier_of(int draft_vocab) const {
         const int t0 = std::min(vocab_size, 98304);
@@ -1563,8 +1564,20 @@ struct QumaDFlash2Lib {
     QumaStatus inject_features(hipStream_t stream, const float * d_tap_feats,
                                const int32_t * h_path, int n_acc, std::string & err_out) {
         if (n_acc <= 0) return QUMA_OK;
-        if (n_acc > 16 || (kv_ring_mask == 0 && kv_ctx + n_acc > kv_ring_cap)) {
+        if (kv_ring_mask == 0 && kv_ctx + n_acc > kv_ring_cap) {
             err_out = "DFlash2: inject_features exceeds draft KV capacity";
+            return QUMA_ERR_CONTEXT_OVERFLOW;
+        }
+        if (!h_path && n_acc > 16) {
+            for (int off = 0; off < n_acc; off += 16) {
+                const int chunk = std::min(16, n_acc - off);
+                QumaStatus st = inject_features(stream, d_tap_feats + (size_t) off * 10240, nullptr, chunk, err_out);
+                if (st != QUMA_OK) return st;
+            }
+            return QUMA_OK;
+        }
+        if (n_acc > 16) {
+            err_out = "DFlash2: gathered inject_features n_acc > 16";
             return QUMA_ERR_CONTEXT_OVERFLOW;
         }
         const float * feat_src = d_tap_feats;
@@ -1613,7 +1626,8 @@ struct QumaDFlash2Lib {
     void enqueue_draft_block_body(
             hipStream_t stream,
             const void * lm_head_ptr, uint64_t lm_head_sc_off,
-            float * d_shared_logits, int draft_vocab, int n_active) {
+            float * d_shared_logits, int draft_vocab, int n_active,
+            bool lm_head_is_lm4 = false) {
         const int A = n_active;
         const int B_run = causal ? (A + 1) : block_size;
         float * d_xsc = (float *) d_xds;
@@ -1644,8 +1658,13 @@ struct QumaDFlash2Lib {
                 quma_launch_dense_w8a8(stream, lw.ffn_down.ptr, lw.ffn_down.sc_off, d_xlo4, d_xsc, d_proj_o, 2048, 6144, B_run, true);
                 k_df2_conv_out_res_add<<<dim3(8, B_run), 256, 0, stream>>>(d_proj_o, d_dyn, lw.ffn_conv_base, d_cur, d_cur);
             }
-            k_df2_rmsnorm_quant_g32<<<A, 256, 0, stream>>>(d_cur + 2048, output_norm, d_norm, d_xlo4, d_xhi4, d_xds, rms_eps);
-            quma_launch_dense_w4a8(stream, lm_head_ptr, lm_head_sc_off, d_xlo4, d_xhi4, d_xds, d_shared_logits, draft_vocab, 2048, A, true);
+            if (lm_head_is_lm4) {
+                k_df2_rmsnorm_quant_i8_g32<<<A, 256, 0, stream>>>(d_cur + 2048, output_norm, d_norm, d_xlo4, d_xsc, rms_eps);
+                quma_launch_lm4_g32(stream, lm_head_ptr, lm_head_sc_off, (const int32_t *) d_xlo4, d_xsc, d_shared_logits, draft_vocab, 2048, A, true);
+            } else {
+                k_df2_rmsnorm_quant_g32<<<A, 256, 0, stream>>>(d_cur + 2048, output_norm, d_norm, d_xlo4, d_xhi4, d_xds, rms_eps);
+                quma_launch_dense_w4a8(stream, lm_head_ptr, lm_head_sc_off, d_xlo4, d_xhi4, d_xds, d_shared_logits, draft_vocab, 2048, A, true);
+            }
             k_df2_topk16_stage1<<<dim3(16, A), 256, 0, stream>>>(d_shared_logits, d_part_ids, d_part_vals, draft_vocab);
             k_df2_topk16_merge<<<A, 256, 0, stream>>>(d_part_ids, d_part_vals, d_top_ids, d_top_vals);
             quma_launch_matvec_f16(stream, sel_hidden_f16, d_norm, d_gate, 256, 2048, A);
@@ -1675,11 +1694,20 @@ struct QumaDFlash2Lib {
                 quma_launch_dense_w4a8(stream, lw.ffn_down.ptr, lw.ffn_down.sc_off, d_xlo4, d_xhi4, d_xds, d_proj_o, 2048, 6144, B_run, true);
                 k_df2_conv_out_res_add<<<dim3(8, B_run), 256, 0, stream>>>(d_proj_o, d_dyn, lw.ffn_conv_base, d_cur, d_cur);
             }
-            k_df2_rmsnorm_quant_g32<<<A, 256, 0, stream>>>(d_cur + 2048, output_norm, nullptr, d_xlo4, d_xhi4, d_xds, rms_eps);
-            quma_launch_dense_w4a8(stream, lm_head_ptr, lm_head_sc_off, d_xlo4, d_xhi4, d_xds, d_shared_logits, draft_vocab, 2048, A, true);
-            k_df2_topk16_stage1<<<dim3(16, A), 256, 0, stream>>>(d_shared_logits, d_part_ids, d_part_vals, draft_vocab);
-            k_df2_topk16_merge<<<A, 256, 0, stream>>>(d_part_ids, d_part_vals, d_top_ids, d_top_vals);
-            quma_launch_dense_w4a8(stream, sel_hidden.ptr, sel_hidden.sc_off, d_xlo4, d_xhi4, d_xds, d_gate, 256, 2048, A, false);
+            if (lm_head_is_lm4) {
+                k_df2_rmsnorm_quant_g32<<<A, 256, 0, stream>>>(d_cur + 2048, output_norm, d_norm, d_xlo4, d_xhi4, d_xds, rms_eps);
+                quma_launch_dense_w4a8(stream, sel_hidden.ptr, sel_hidden.sc_off, d_xlo4, d_xhi4, d_xds, d_gate, 256, 2048, A, false);
+                k_quma_quant_i8_g32<<<dim3(8, A), 256, 0, stream>>>(d_norm, d_xlo4, d_xsc, 2048);
+                quma_launch_lm4_g32(stream, lm_head_ptr, lm_head_sc_off, (const int32_t *) d_xlo4, d_xsc, d_shared_logits, draft_vocab, 2048, A, true);
+                k_df2_topk16_stage1<<<dim3(16, A), 256, 0, stream>>>(d_shared_logits, d_part_ids, d_part_vals, draft_vocab);
+                k_df2_topk16_merge<<<A, 256, 0, stream>>>(d_part_ids, d_part_vals, d_top_ids, d_top_vals);
+            } else {
+                k_df2_rmsnorm_quant_g32<<<A, 256, 0, stream>>>(d_cur + 2048, output_norm, nullptr, d_xlo4, d_xhi4, d_xds, rms_eps);
+                quma_launch_dense_w4a8(stream, lm_head_ptr, lm_head_sc_off, d_xlo4, d_xhi4, d_xds, d_shared_logits, draft_vocab, 2048, A, true);
+                k_df2_topk16_stage1<<<dim3(16, A), 256, 0, stream>>>(d_shared_logits, d_part_ids, d_part_vals, draft_vocab);
+                k_df2_topk16_merge<<<A, 256, 0, stream>>>(d_part_ids, d_part_vals, d_top_ids, d_top_vals);
+                quma_launch_dense_w4a8(stream, sel_hidden.ptr, sel_hidden.sc_off, d_xlo4, d_xhi4, d_xds, d_gate, 256, 2048, A, false);
+            }
         }
     }
 
@@ -1687,7 +1715,8 @@ struct QumaDFlash2Lib {
             hipStream_t stream,
             const void * lm_head_ptr, uint64_t lm_head_sc_off,
             float * d_shared_logits, int draft_vocab, int A,
-            std::string & err_out) {
+            std::string & err_out,
+            bool lm_head_is_lm4 = false) {
         if (!use_graph) return QUMA_OK;
         if (A < 1) A = 1;
         if (A > 7) A = 7;
@@ -1701,11 +1730,13 @@ struct QumaDFlash2Lib {
         e = hipMemcpyAsync(d_kv_ctx, h_kv_pin, 4, hipMemcpyHostToDevice, stream);
         if (e != hipSuccess) return quma_hip_err(e, "df2 prewarm d_kv_ctx H2D", err_out);
 
-        if (cached_lm_ptr != lm_head_ptr || cached_lm_sc != lm_head_sc_off || cached_logits != d_shared_logits) {
+        if (cached_lm_ptr != lm_head_ptr || cached_lm_sc != lm_head_sc_off ||
+            cached_logits != d_shared_logits || cached_lm_is_lm4 != lm_head_is_lm4) {
             e = hipStreamSynchronize(stream);
             if (e != hipSuccess) return quma_hip_err(e, "df2 prewarm sync", err_out);
             invalidate_all_draft_graphs();
-            cached_lm_ptr = lm_head_ptr; cached_lm_sc = lm_head_sc_off; cached_logits = d_shared_logits;
+            cached_lm_ptr = lm_head_ptr; cached_lm_sc = lm_head_sc_off;
+            cached_logits = d_shared_logits; cached_lm_is_lm4 = lm_head_is_lm4;
         }
         const int tier = vocab_tier_of(draft_vocab);
         if (tier == 3 && tier_vocab[3] != 0 && tier_vocab[3] != draft_vocab) {
@@ -1721,7 +1752,7 @@ struct QumaDFlash2Lib {
             hipGraph_t g = nullptr;
             e = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
             if (e != hipSuccess) return quma_hip_err(e, "df2 prewarm begin capture", err_out);
-            enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A);
+            enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A, lm_head_is_lm4);
             e = hipStreamEndCapture(stream, &g);
             if (e != hipSuccess) return quma_hip_err(e, "df2 prewarm end capture", err_out);
             e = hipGraphInstantiate(&draft_graphs[tier][A], g, nullptr, nullptr, 0);
@@ -1749,7 +1780,8 @@ struct QumaDFlash2Lib {
             const void * lm_head_ptr, uint64_t lm_head_sc_off,
             float * d_shared_logits, int draft_vocab,
             QumaDraftTree & out_tree,
-            std::string & err_out) {
+            std::string & err_out,
+            bool lm_head_is_lm4 = false) {
         if (target_n_nodes < 2) target_n_nodes = 2;
         if (target_n_nodes > 8) target_n_nodes = 8;
 
@@ -1796,12 +1828,12 @@ struct QumaDFlash2Lib {
 
         if (use_graph) {
             if (cached_lm_ptr != lm_head_ptr || cached_lm_sc != lm_head_sc_off ||
-                cached_logits != d_shared_logits) {
+                cached_logits != d_shared_logits || cached_lm_is_lm4 != lm_head_is_lm4) {
                 e = hipStreamSynchronize(stream);
                 if (e != hipSuccess) return quma_hip_err(e, "df2 sync before graph rebuild", err_out);
                 invalidate_all_draft_graphs();
                 cached_lm_ptr = lm_head_ptr; cached_lm_sc = lm_head_sc_off;
-                cached_logits = d_shared_logits;
+                cached_logits = d_shared_logits; cached_lm_is_lm4 = lm_head_is_lm4;
             }
             const int tier = vocab_tier_of(draft_vocab);
             if (tier == 3 && tier_vocab[3] != 0 && tier_vocab[3] != draft_vocab) {
@@ -1817,7 +1849,7 @@ struct QumaDFlash2Lib {
                 hipGraph_t g = nullptr;
                 e = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
                 if (e != hipSuccess) return quma_hip_err(e, "df2 begin capture", err_out);
-                enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A);
+                enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A, lm_head_is_lm4);
                 e = hipStreamEndCapture(stream, &g);
                 if (e != hipSuccess) return quma_hip_err(e, "df2 end capture", err_out);
                 e = hipGraphInstantiate(&draft_graphs[tier][A], g, nullptr, nullptr, 0);
@@ -1827,7 +1859,7 @@ struct QumaDFlash2Lib {
             e = hipGraphLaunch(draft_graphs[tier][A], stream);
             if (e != hipSuccess) return quma_hip_err(e, "df2 graph launch", err_out);
         } else {
-            enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A);
+            enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A, lm_head_is_lm4);
         }
         if ((e = hipPeekAtLastError()) != hipSuccess)
             return quma_hip_err(e, "df2 draft kernel launch", err_out);
