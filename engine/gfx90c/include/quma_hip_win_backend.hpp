@@ -23,8 +23,10 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -57,14 +59,16 @@ public:
         if (p_hipMemGetInfo_(&free_b, &total_b) != 0) return false;
         out.vram_free  = free_b;
         out.vram_total = total_b;
-        // On Windows WDDM APU, hipMemGetInfo reports the combined HIP-visible pool.
-        // Mirror host-visible physical RAM availability as GTT telemetry for diagnostics.
+        // Report only HipWinBackend-owned pinned GTT allocations instead of OS-wide
+        // GlobalMemoryStatusEx deltas: on Windows WDDM APUs, hipMalloc spillover past
+        // BIOS UMA reduces BOTH hipMemGetInfo.free and ullAvailPhys, which would cause
+        // main.cpp's (vram_delta + gtt_delta) gate to double-count shared-RAM weights.
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms)) {
-            out.gtt_free  = (size_t) ms.ullAvailPhys;
-            out.gtt_total = (size_t) ms.ullTotalPhys;
-        }
+        const size_t phys_total = GlobalMemoryStatusEx(&ms) ? (size_t) ms.ullTotalPhys : 0;
+        const size_t gtt_used   = gtt_allocated_bytes_.load(std::memory_order_relaxed);
+        out.gtt_total = (phys_total > gtt_used) ? phys_total : gtt_used;
+        out.gtt_free  = out.gtt_total - gtt_used;
         return true;
     }
 
@@ -112,6 +116,7 @@ public:
         buf.size     = (uint64_t) bytes;
         buf.handle   = kHandleHost;
         buf.is_vram  = false;
+        gtt_allocated_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         return buf;
     }
 
@@ -122,6 +127,11 @@ public:
         }
         if (buf.handle == kHandleHost && buf.host_ptr && p_hipHostFree_) {
             p_hipHostFree_(buf.host_ptr);
+            size_t cur = gtt_allocated_bytes_.load(std::memory_order_relaxed);
+            while (cur > 0) {
+                const size_t next = (cur > (size_t) buf.size) ? (cur - (size_t) buf.size) : 0;
+                if (gtt_allocated_bytes_.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+            }
         } else if (p_hipFree_) {
             p_hipFree_((void *)(uintptr_t) buf.gpu_va);
         }
@@ -131,6 +141,9 @@ public:
     bool copy_h2d(uint64_t dst_va, const void * src, size_t bytes) override {
         if (bytes == 0) return true;
         if (!ready_ || !src || dst_va == 0) return false;
+        if (stream_) {
+            return copy_h2d_async(dst_va, src, bytes) && sync();
+        }
         if (p_hipMemcpyHtoD_) {
             int rc = p_hipMemcpyHtoD_((void *)(uintptr_t) dst_va, src, bytes);
             if (rc == 0) return true;
@@ -143,6 +156,9 @@ public:
     bool copy_d2h(void * dst, uint64_t src_va, size_t bytes) override {
         if (bytes == 0) return true;
         if (!ready_ || !dst || src_va == 0) return false;
+        if (stream_) {
+            return copy_d2h_async(dst, src_va, bytes) && sync();
+        }
         if (p_hipMemcpyDtoH_) {
             int rc = p_hipMemcpyDtoH_(dst, (const void *)(uintptr_t) src_va, bytes);
             if (rc == 0) return true;
@@ -152,9 +168,45 @@ public:
         return p_hipMemcpy_(dst, (const void *)(uintptr_t) src_va, bytes, 2) == 0;
     }
 
+    bool copy_h2d_async(uint64_t dst_va, const void * src, size_t bytes) override {
+        if (bytes == 0) return true;
+        if (!ready_ || !src || dst_va == 0) return false;
+        if (p_hipMemcpyHtoDAsync_) {
+            if (p_hipMemcpyHtoDAsync_((void *)(uintptr_t) dst_va, src, bytes, stream_) == 0) return true;
+        }
+        if (p_hipMemcpyAsync_) {
+            if (p_hipMemcpyAsync_((void *)(uintptr_t) dst_va, src, bytes, 1, stream_) == 0) return true;
+        }
+        if (p_hipMemcpyHtoD_) {
+            if (p_hipMemcpyHtoD_((void *)(uintptr_t) dst_va, src, bytes) == 0) return true;
+        }
+        if (!p_hipMemcpy_) return false;
+        return p_hipMemcpy_((void *)(uintptr_t) dst_va, src, bytes, 1) == 0;
+    }
+
+    bool copy_d2h_async(void * dst, uint64_t src_va, size_t bytes) override {
+        if (bytes == 0) return true;
+        if (!ready_ || !dst || src_va == 0) return false;
+        if (p_hipMemcpyDtoHAsync_) {
+            if (p_hipMemcpyDtoHAsync_(dst, (const void *)(uintptr_t) src_va, bytes, stream_) == 0) return true;
+        }
+        if (p_hipMemcpyAsync_) {
+            if (p_hipMemcpyAsync_(dst, (const void *)(uintptr_t) src_va, bytes, 2, stream_) == 0) return true;
+        }
+        if (p_hipMemcpyDtoH_) {
+            if (p_hipMemcpyDtoH_(dst, (const void *)(uintptr_t) src_va, bytes) == 0) return true;
+        }
+        if (!p_hipMemcpy_) return false;
+        return p_hipMemcpy_(dst, (const void *)(uintptr_t) src_va, bytes, 2) == 0;
+    }
+
     bool copy_d2d(uint64_t dst_va, uint64_t src_va, size_t bytes) override {
         if (bytes == 0 || dst_va == src_va) return true;
         if (!ready_) return false;
+        if (p_hipMemcpyDtoDAsync_) {
+            if (p_hipMemcpyDtoDAsync_((void *)(uintptr_t) dst_va,
+                                      (const void *)(uintptr_t) src_va, bytes, stream_) == 0) return true;
+        }
         if (p_hipMemcpyDtoD_) {
             int rc = p_hipMemcpyDtoD_((void *)(uintptr_t) dst_va,
                                       (const void *)(uintptr_t) src_va, bytes);
@@ -280,55 +332,72 @@ public:
         HipGraph & g = *it->second;
         g.finalized = true;
 
-        // Attempt real hipGraph instantiation when available; otherwise fall back to replay loop.
-        if (p_hipGraphCreate_ && p_hipGraphAddKernelNode_ && p_hipGraphInstantiate_ &&
-            p_hipGraphLaunch_ && p_hipGraphDestroy_ && p_hipGraphExecDestroy_ && !g.nodes.empty()) {
-            void * graph = nullptr;
-            if (p_hipGraphCreate_(&graph, 0) == 0 && graph) {
-                void * prev_node = nullptr;
-                bool ok = true;
-                for (GraphNode & n : g.nodes) {
-                    HipKernelNodeParams params{};
-                    params.func           = n.fn;
-                    params.gridDimX       = n.gx;
-                    params.gridDimY       = n.gy;
-                    params.gridDimZ       = n.gz;
-                    params.blockDimX      = n.bx;
-                    params.blockDimY      = n.by;
-                    params.blockDimZ      = n.bz;
-                    params.sharedMemBytes = n.dynamic_lds;
-                    params.kernelParams   = nullptr;
-                    size_t sz = n.args.size();
-                    void * extra[5] = {
-                        (void *)(uintptr_t) 1, // HIP_LAUNCH_PARAM_BUFFER_POINTER
-                        n.args.empty() ? nullptr : n.args.data(),
-                        (void *)(uintptr_t) 2, // HIP_LAUNCH_PARAM_BUFFER_SIZE
-                        &sz,
-                        (void *)(uintptr_t) 3  // HIP_LAUNCH_PARAM_END
-                    };
-                    params.extra = extra;
-                    void * cur_node = nullptr;
-                    const int dep_cnt = prev_node ? 1 : 0;
-                    const int rc = p_hipGraphAddKernelNode_(
-                        &cur_node, graph, prev_node ? &prev_node : nullptr, (size_t) dep_cnt, &params);
-                    if (rc != 0 || !cur_node) {
-                        ok = false;
-                        break;
+        // Native hipGraph stream capture requires HIP 6.0+ (hip_runtime_ver_ >= 60000000):
+        // HIP 5.x runtimes (e.g. 5.2 / 5.7) reject hipFunction_t in hipGraphAddKernelNode
+        // AND do not capture driver-API hipModuleLaunchKernel during stream capture (which
+        // can execute kernels immediately and leave the stream in a bad state).
+        // On HIP 6.0+, capture on a disposable temporary stream so stream_ is never affected,
+        // and verify hipGraphGetNodes() == g.nodes.size() before instantiating.
+        if (hip_runtime_ver_ >= 60000000 && p_hipStreamCreateWithFlags_ && p_hipStreamDestroy_ &&
+            p_hipStreamBeginCapture_ && p_hipStreamEndCapture_ &&
+            p_hipGraphGetNodes_ && p_hipGraphInstantiate_ && p_hipGraphLaunch_ &&
+            p_hipGraphDestroy_ && p_hipGraphExecDestroy_ && !g.nodes.empty()) {
+            void * cap_stream = nullptr;
+            if (p_hipStreamCreateWithFlags_(&cap_stream, 1u /* hipStreamNonBlocking */) == 0 && cap_stream) {
+                void * graph = nullptr;
+                int rc = p_hipStreamBeginCapture_(cap_stream, 2 /* hipStreamCaptureModeRelaxed */);
+                const char * stage = "hipStreamBeginCapture";
+                size_t captured_nodes = 0;
+                if (rc == 0) {
+                    bool ok = true;
+                    for (GraphNode & n : g.nodes) {
+                        if (!launch_raw_on(cap_stream, n.fn, n.gx, n.gy, n.gz, n.bx, n.by, n.bz,
+                                           n.args.empty() ? nullptr : n.args.data(),
+                                           n.args.size(), n.dynamic_lds)) {
+                            ok = false;
+                            rc = -1;
+                            stage = "hipModuleLaunchKernel(capture)";
+                            break;
+                        }
                     }
-                    prev_node = cur_node;
-                }
-                if (ok) {
-                    void * exec = nullptr;
-                    if (p_hipGraphInstantiate_(&exec, graph, nullptr, nullptr, 0) == 0 && exec) {
-                        g.graph = graph;
-                        g.exec  = exec;
-                        return true;
+                    int end_rc = p_hipStreamEndCapture_(cap_stream, &graph);
+                    if (ok && end_rc == 0 && graph) {
+                        int gn_rc = p_hipGraphGetNodes_(graph, nullptr, &captured_nodes);
+                        if (gn_rc == 0 && captured_nodes == g.nodes.size()) {
+                            void * exec = nullptr;
+                            rc = p_hipGraphInstantiate_(&exec, graph, nullptr, nullptr, 0);
+                            stage = "hipGraphInstantiate";
+                            if (rc == 0 && exec) {
+                                g.graph = graph;
+                                g.exec  = exec;
+                                p_hipStreamDestroy_(cap_stream);
+                                return true;
+                            }
+                        } else {
+                            rc = gn_rc;
+                            stage = "hipGraphGetNodes(partial_or_empty_capture)";
+                        }
+                    } else if (ok) {
+                        rc = end_rc;
+                        stage = "hipStreamEndCapture";
                     }
+                    if (graph) p_hipGraphDestroy_(graph);
                 }
-                p_hipGraphDestroy_(graph);
+                p_hipStreamDestroy_(cap_stream);
+                if (!logged_graph_fallback_) {
+                    logged_graph_fallback_ = true;
+                    std::fprintf(stderr,
+                                 "[HipWin] INFO: %s (rc=%d, captured=%zu/%zu) on HIP %d; using single-sync stream replay.\n",
+                                 stage, rc, captured_nodes, g.nodes.size(), hip_runtime_ver_);
+                }
             }
+        } else if (!g.nodes.empty() && !logged_graph_fallback_) {
+            logged_graph_fallback_ = true;
+            std::fprintf(stderr,
+                         "[HipWin] INFO: HIP %d uses single-sync stream replay (native driver-API hipGraph capture requires HIP >= 6.0).\n",
+                         hip_runtime_ver_);
         }
-        return true; // Sequential fallback ready
+        return true; // Single-sync stream replay ready
     }
 
     bool graph_submit_sync(GraphHandle gh) override {
@@ -372,25 +441,22 @@ public:
         return false;
     }
 
+    bool graph_is_native(GraphHandle gh) const {
+        auto it = graphs_.find(gh.id);
+        return it != graphs_.end() && it->second->exec != nullptr;
+    }
+
     bool abi_patched_cov5() const { return abi_patched_cov5_; }
     int  runtime_version() const { return hip_runtime_ver_; }
+    int  device_id() const { return dev_id_; }
+    int  compute_major() const { return cc_major_; }
+    int  compute_minor() const { return cc_minor_; }
+    int  cu_count() const { return cu_count_; }
+    bool is_integrated() const { return is_integrated_; }
 
 private:
     static constexpr uint64_t kHandleDevice = 1ULL;
     static constexpr uint64_t kHandleHost   = 2ULL;
-
-    struct HipKernelNodeParams {
-        unsigned int blockDimX;
-        unsigned int blockDimY;
-        unsigned int blockDimZ;
-        void *       extra;
-        void *       func;
-        unsigned int gridDimX;
-        unsigned int gridDimY;
-        unsigned int gridDimZ;
-        void **      kernelParams;
-        unsigned int sharedMemBytes;
-    };
 
     struct GraphNode {
         void *               fn = nullptr;
@@ -422,12 +488,18 @@ private:
     using fn_hipHostFree_t             = int (*)(void *);
     using fn_hipHostGetDevicePointer_t = int (*)(void **, void *, unsigned int);
     using fn_hipMemcpy_t               = int (*)(void *, const void *, size_t, int);
+    using fn_hipMemcpyAsync_t          = int (*)(void *, const void *, size_t, int, void *);
     using fn_hipMemcpyHtoD_t           = int (*)(void *, const void *, size_t);
     using fn_hipMemcpyDtoH_t           = int (*)(void *, const void *, size_t);
     using fn_hipMemcpyDtoD_t           = int (*)(void *, const void *, size_t);
+    using fn_hipMemcpyHtoDAsync_t      = int (*)(void *, const void *, size_t, void *);
+    using fn_hipMemcpyDtoHAsync_t      = int (*)(void *, const void *, size_t, void *);
+    using fn_hipMemcpyDtoDAsync_t      = int (*)(void *, const void *, size_t, void *);
     using fn_hipMemset_t               = int (*)(void *, int, size_t);
     using fn_hipMemsetD8Async_t        = int (*)(void *, unsigned char, size_t, void *);
     using fn_hipDeviceSynchronize_t    = int (*)();
+    using fn_hipStreamCreateWithFlags_t= int (*)(void **, unsigned int);
+    using fn_hipStreamDestroy_t        = int (*)(void *);
     using fn_hipStreamSynchronize_t    = int (*)(void *);
     using fn_hipModuleLoadData_t       = int (*)(void **, const void *);
     using fn_hipModuleUnload_t         = int (*)(void *);
@@ -435,21 +507,28 @@ private:
     using fn_hipModuleLaunchKernel_t   = int (*)(void *, unsigned int, unsigned int, unsigned int,
                                                  unsigned int, unsigned int, unsigned int,
                                                  unsigned int, void *, void **, void **);
-    using fn_hipGraphCreate_t          = int (*)(void **, unsigned int);
-    using fn_hipGraphAddKernelNode_t   = int (*)(void **, void *, void * const *, size_t,
-                                                 const HipKernelNodeParams *);
+    using fn_hipStreamBeginCapture_t   = int (*)(void *, int);
+    using fn_hipStreamEndCapture_t     = int (*)(void *, void **);
+    using fn_hipGraphGetNodes_t        = int (*)(void *, void **, size_t *);
     using fn_hipGraphInstantiate_t     = int (*)(void **, void *, void **, char *, size_t);
     using fn_hipGraphLaunch_t          = int (*)(void *, void *);
     using fn_hipGraphDestroy_t         = int (*)(void *);
     using fn_hipGraphExecDestroy_t     = int (*)(void *);
 
-    HMODULE dll_              = nullptr;
-    bool    ready_            = false;
-    bool    abi_patched_cov5_ = false;
+    HMODULE dll_                  = nullptr;
+    bool    ready_                = false;
+    bool    abi_patched_cov5_     = false;
+    bool    logged_graph_fallback_= false;
     int     hip_runtime_ver_  = 0;
+    int     dev_id_           = 0;
+    int     cc_major_         = 0;
+    int     cc_minor_         = 0;
+    int     cu_count_         = 0;
+    bool    is_integrated_    = false;
     uint32_t warp_size_       = 64;
     void *  stream_           = nullptr;
     std::string dev_name_;
+    std::atomic<size_t> gtt_allocated_bytes_{0};
 
     std::vector<void *>                            modules_;
     std::unordered_map<std::string, KernelHandle>  kernel_cache_;
@@ -470,19 +549,26 @@ private:
     fn_hipHostFree_t             p_hipHostFree_             = nullptr;
     fn_hipHostGetDevicePointer_t p_hipHostGetDevicePointer_ = nullptr;
     fn_hipMemcpy_t               p_hipMemcpy_               = nullptr;
+    fn_hipMemcpyAsync_t          p_hipMemcpyAsync_          = nullptr;
     fn_hipMemcpyHtoD_t           p_hipMemcpyHtoD_           = nullptr;
     fn_hipMemcpyDtoH_t           p_hipMemcpyDtoH_           = nullptr;
     fn_hipMemcpyDtoD_t           p_hipMemcpyDtoD_           = nullptr;
+    fn_hipMemcpyHtoDAsync_t      p_hipMemcpyHtoDAsync_      = nullptr;
+    fn_hipMemcpyDtoHAsync_t      p_hipMemcpyDtoHAsync_      = nullptr;
+    fn_hipMemcpyDtoDAsync_t      p_hipMemcpyDtoDAsync_      = nullptr;
     fn_hipMemset_t               p_hipMemset_               = nullptr;
     fn_hipMemsetD8Async_t        p_hipMemsetD8Async_        = nullptr;
     fn_hipDeviceSynchronize_t    p_hipDeviceSynchronize_    = nullptr;
+    fn_hipStreamCreateWithFlags_t p_hipStreamCreateWithFlags_ = nullptr;
+    fn_hipStreamDestroy_t        p_hipStreamDestroy_        = nullptr;
     fn_hipStreamSynchronize_t    p_hipStreamSynchronize_    = nullptr;
     fn_hipModuleLoadData_t       p_hipModuleLoadData_       = nullptr;
     fn_hipModuleUnload_t         p_hipModuleUnload_         = nullptr;
     fn_hipModuleGetFunction_t    p_hipModuleGetFunction_    = nullptr;
     fn_hipModuleLaunchKernel_t   p_hipModuleLaunchKernel_   = nullptr;
-    fn_hipGraphCreate_t          p_hipGraphCreate_          = nullptr;
-    fn_hipGraphAddKernelNode_t   p_hipGraphAddKernelNode_   = nullptr;
+    fn_hipStreamBeginCapture_t   p_hipStreamBeginCapture_   = nullptr;
+    fn_hipStreamEndCapture_t     p_hipStreamEndCapture_     = nullptr;
+    fn_hipGraphGetNodes_t        p_hipGraphGetNodes_        = nullptr;
     fn_hipGraphInstantiate_t     p_hipGraphInstantiate_     = nullptr;
     fn_hipGraphLaunch_t          p_hipGraphLaunch_          = nullptr;
     fn_hipGraphDestroy_t         p_hipGraphDestroy_         = nullptr;
@@ -501,11 +587,11 @@ private:
         return "unknown";
     }
 
-    bool launch_raw(void * fn,
-                    uint32_t gx, uint32_t gy, uint32_t gz,
-                    uint32_t bx, uint32_t by, uint32_t bz,
-                    const void * kernargs, size_t arg_bytes,
-                    uint32_t dynamic_lds) const {
+    bool launch_raw_on(void * s, void * fn,
+                       uint32_t gx, uint32_t gy, uint32_t gz,
+                       uint32_t bx, uint32_t by, uint32_t bz,
+                       const void * kernargs, size_t arg_bytes,
+                       uint32_t dynamic_lds) const {
         size_t sz = arg_bytes;
         void * extra[5] = {
             (void *)(uintptr_t) 1, // HIP_LAUNCH_PARAM_BUFFER_POINTER
@@ -515,12 +601,20 @@ private:
             (void *)(uintptr_t) 3  // HIP_LAUNCH_PARAM_END
         };
         const int rc = p_hipModuleLaunchKernel_(fn, gx, gy, gz, bx, by, bz,
-                                                dynamic_lds, stream_, nullptr, extra);
+                                                dynamic_lds, s, nullptr, extra);
         if (rc != 0) {
             std::fprintf(stderr, "[HipWin] hipModuleLaunchKernel failed: rc=%d (%s)\n", rc, err_str(rc));
             return false;
         }
         return true;
+    }
+
+    bool launch_raw(void * fn,
+                    uint32_t gx, uint32_t gy, uint32_t gz,
+                    uint32_t bx, uint32_t by, uint32_t bz,
+                    const void * kernargs, size_t arg_bytes,
+                    uint32_t dynamic_lds) const {
+        return launch_raw_on(stream_, fn, gx, gy, gz, bx, by, bz, kernargs, arg_bytes, dynamic_lds);
     }
 
     void init() {
@@ -548,19 +642,26 @@ private:
         p_hipHostFree_             = sym<fn_hipHostFree_t>("hipHostFree");
         p_hipHostGetDevicePointer_ = sym<fn_hipHostGetDevicePointer_t>("hipHostGetDevicePointer");
         p_hipMemcpy_               = sym<fn_hipMemcpy_t>("hipMemcpy");
+        p_hipMemcpyAsync_          = sym<fn_hipMemcpyAsync_t>("hipMemcpyAsync");
         p_hipMemcpyHtoD_           = sym<fn_hipMemcpyHtoD_t>("hipMemcpyHtoD");
         p_hipMemcpyDtoH_           = sym<fn_hipMemcpyDtoH_t>("hipMemcpyDtoH");
         p_hipMemcpyDtoD_           = sym<fn_hipMemcpyDtoD_t>("hipMemcpyDtoD");
+        p_hipMemcpyHtoDAsync_      = sym<fn_hipMemcpyHtoDAsync_t>("hipMemcpyHtoDAsync");
+        p_hipMemcpyDtoHAsync_      = sym<fn_hipMemcpyDtoHAsync_t>("hipMemcpyDtoHAsync");
+        p_hipMemcpyDtoDAsync_      = sym<fn_hipMemcpyDtoDAsync_t>("hipMemcpyDtoDAsync");
         p_hipMemset_               = sym<fn_hipMemset_t>("hipMemset");
         p_hipMemsetD8Async_        = sym<fn_hipMemsetD8Async_t>("hipMemsetD8Async");
         p_hipDeviceSynchronize_    = sym<fn_hipDeviceSynchronize_t>("hipDeviceSynchronize");
+        p_hipStreamCreateWithFlags_= sym<fn_hipStreamCreateWithFlags_t>("hipStreamCreateWithFlags");
+        p_hipStreamDestroy_        = sym<fn_hipStreamDestroy_t>("hipStreamDestroy");
         p_hipStreamSynchronize_    = sym<fn_hipStreamSynchronize_t>("hipStreamSynchronize");
         p_hipModuleLoadData_       = sym<fn_hipModuleLoadData_t>("hipModuleLoadData");
         p_hipModuleUnload_         = sym<fn_hipModuleUnload_t>("hipModuleUnload");
         p_hipModuleGetFunction_    = sym<fn_hipModuleGetFunction_t>("hipModuleGetFunction");
         p_hipModuleLaunchKernel_   = sym<fn_hipModuleLaunchKernel_t>("hipModuleLaunchKernel");
-        p_hipGraphCreate_          = sym<fn_hipGraphCreate_t>("hipGraphCreate");
-        p_hipGraphAddKernelNode_   = sym<fn_hipGraphAddKernelNode_t>("hipGraphAddKernelNode");
+        p_hipStreamBeginCapture_   = sym<fn_hipStreamBeginCapture_t>("hipStreamBeginCapture");
+        p_hipStreamEndCapture_     = sym<fn_hipStreamEndCapture_t>("hipStreamEndCapture");
+        p_hipGraphGetNodes_        = sym<fn_hipGraphGetNodes_t>("hipGraphGetNodes");
         p_hipGraphInstantiate_     = sym<fn_hipGraphInstantiate_t>("hipGraphInstantiate");
         p_hipGraphLaunch_          = sym<fn_hipGraphLaunch_t>("hipGraphLaunch");
         p_hipGraphDestroy_         = sym<fn_hipGraphDestroy_t>("hipGraphDestroy");
@@ -579,17 +680,58 @@ private:
             std::fprintf(stderr, "[HipWin] No HIP-capable AMD GPU detected.\n");
             return;
         }
-        if (p_hipSetDevice_(0) != 0) return;
+        // Select best gfx90c APU device using ABI-stable hipDeviceGetAttribute queries
+        // (avoids hipDeviceProp_t struct layout drift across HIP 5.2 / 5.7 / 6.x / 7.x).
+        constexpr int kAttrIntegrated = 16; // hipDeviceAttributeIntegrated
+        constexpr int kAttrMajor      = 23; // hipDeviceAttributeComputeCapabilityMajor
+        constexpr int kAttrMinor      = 61; // hipDeviceAttributeComputeCapabilityMinor
+        constexpr int kAttrCuCount    = 63; // hipDeviceAttributeMultiprocessorCount
+        constexpr int kAttrWarpSize   = 87; // hipDeviceAttributeWarpSize
+
+        int chosen = 0;
+        const char * env_dev = std::getenv("QUMA_HIP_DEVICE");
+        if (env_dev && env_dev[0]) {
+            int req_id = std::atoi(env_dev);
+            if (req_id >= 0 && req_id < count) chosen = req_id;
+        } else if (count > 1 && p_hipDeviceGetAttribute_) {
+            int best_score = -1;
+            for (int d = 0; d < count; ++d) {
+                int integ = 0, maj = 0, min = 0, ws = 64;
+                p_hipDeviceGetAttribute_(&integ, kAttrIntegrated, d);
+                p_hipDeviceGetAttribute_(&maj, kAttrMajor, d);
+                p_hipDeviceGetAttribute_(&min, kAttrMinor, d);
+                p_hipDeviceGetAttribute_(&ws, kAttrWarpSize, d);
+                int score = 0;
+                if (maj == 9 && min == 0) score += 100; // GCN5 / gfx90c
+                if (integ != 0)           score += 50;  // APU / iGPU
+                if (ws == 64)             score += 10;  // Wave64
+                if (score > best_score) {
+                    best_score = score;
+                    chosen = d;
+                }
+            }
+        }
+        dev_id_ = chosen;
+        if (p_hipSetDevice_(dev_id_) != 0) return;
         if (p_hipRuntimeGetVersion_) p_hipRuntimeGetVersion_(&hip_runtime_ver_);
 
-        char name[256]{};
-        if (p_hipDeviceGetName_ && p_hipDeviceGetName_(name, (int) sizeof(name), 0) == 0) {
-            dev_name_ = std::string(name) + " (HIP-Win " + std::to_string(hip_runtime_ver_) + ")";
-        }
         if (p_hipDeviceGetAttribute_) {
-            int ws = 64;
-            // hipDeviceAttributeWarpSize = 87
-            if (p_hipDeviceGetAttribute_(&ws, 87, 0) == 0 && ws > 0) warp_size_ = (uint32_t) ws;
+            int integ = 0, maj = 0, min = 0, cus = 0, ws = 64;
+            if (p_hipDeviceGetAttribute_(&integ, kAttrIntegrated, dev_id_) == 0) is_integrated_ = (integ != 0);
+            if (p_hipDeviceGetAttribute_(&maj, kAttrMajor, dev_id_) == 0)        cc_major_ = maj;
+            if (p_hipDeviceGetAttribute_(&min, kAttrMinor, dev_id_) == 0)        cc_minor_ = min;
+            if (p_hipDeviceGetAttribute_(&cus, kAttrCuCount, dev_id_) == 0)      cu_count_ = cus;
+            if (p_hipDeviceGetAttribute_(&ws, kAttrWarpSize, dev_id_) == 0 && ws > 0) warp_size_ = (uint32_t) ws;
+        }
+        if (p_hipStreamCreateWithFlags_) {
+            void * s = nullptr;
+            // hipStreamDefault = 0 (strictly ordered with legacy default-stream ops)
+            if (p_hipStreamCreateWithFlags_(&s, 0u) == 0 && s) stream_ = s;
+        }
+
+        char name[256]{};
+        if (p_hipDeviceGetName_ && p_hipDeviceGetName_(name, (int) sizeof(name), dev_id_) == 0) {
+            dev_name_ = std::string(name) + " (HIP-Win " + std::to_string(hip_runtime_ver_) + ")";
         }
         ready_ = true;
     }
@@ -600,11 +742,16 @@ private:
             if (kv.second->graph && p_hipGraphDestroy_) p_hipGraphDestroy_(kv.second->graph);
         }
         graphs_.clear();
+        if (stream_ && p_hipStreamDestroy_) {
+            p_hipStreamDestroy_(stream_);
+            stream_ = nullptr;
+        }
         if (p_hipModuleUnload_) {
             for (void * mod : modules_) p_hipModuleUnload_(mod);
         }
         modules_.clear();
         kernel_cache_.clear();
+        gtt_allocated_bytes_.store(0, std::memory_order_relaxed);
         if (dll_) {
             FreeLibrary(dll_);
             dll_ = nullptr;
