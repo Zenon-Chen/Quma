@@ -32,9 +32,17 @@ use worker::WorkerHandle;
 #[command(
     name = "quma-server",
     version,
-    about = "Quma Service Shell — OpenAI-compatible HTTP/SSE server over pure bare-metal quma_engine.dll"
+    about = "Quma Service Shell — native quma_engine.dll or a local MiniCPM-o llama-server"
 )]
 struct Cli {
+    /// Use a local MiniCPM-o 5.5 llama-server at 127.0.0.1:PORT instead of the Qwen4 DLL.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..), conflicts_with_all = [
+        "engine", "manifest", "model", "preset", "draft", "ple", "runtime_dir",
+        "weights_root", "data_root", "tokenizer", "tokenizer_config", "device_id",
+        "no_ple", "no_draft", "no_prewarm", "allow_sampling"
+    ])]
+    minicpm_port: Option<u16>,
+
     /// Path to logical bundle manifest JSON (e.g. bundles/manifests/qwen4-35b-a3b-gfx11.json)
     #[arg(long)]
     manifest: Option<PathBuf>,
@@ -95,7 +103,7 @@ struct Cli {
     #[arg(long, allow_hyphen_values = true)]
     device_id: Option<i32>,
 
-    /// Override context length (64..=262144; defaults to preset 2048)
+    /// Override context length (64..=262144; defaults to preset 2048). In MiniCPM mode, verify the backend context.
     #[arg(long, value_parser = clap::value_parser!(i32).range(64..=262_144))]
     ctx: Option<i32>,
 
@@ -425,6 +433,9 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(port) = cli.minicpm_port {
+        return server::minicpm::serve(cli, port).await;
+    }
     let mut resolved = resolve_inputs(&cli)?;
 
     if let Some(ref dt) = cli.default_thinking {
@@ -650,6 +661,7 @@ mod tests {
 
     fn empty_cli() -> Cli {
         Cli {
+            minicpm_port: None,
             manifest: None,
             preset: None,
             weights_root: None,

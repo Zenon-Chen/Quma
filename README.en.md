@@ -289,6 +289,21 @@ Test platform: Ryzen 7 5800H / Radeon Vega 8 (`gfx90c`, 8 CU) / 32 GB DDR4-3200 
 </details>
 
 <details>
+<summary><b>MiniCPM-o 5.5 text bridge (experimental)</b></summary>
+
+`quma-server.exe --minicpm-port <port>` exposes Quma's OpenAI-compatible API in front of a local, single-slot `llama-server`. This path leaves the default native Qwen4 engine unchanged and does not accept vision or audio input. See [`examples/minicpm55/README.md`](examples/minicpm55/README.md) for the launcher, offline tests, and optional Zen 4 CPU kernels.
+
+| Flag | Description |
+| :--- | :--- |
+| `--minicpm-port <port>` | Connect to a loopback `llama-server` and reject native-engine flags |
+| `--ctx <length>` | Must match the context length reported by the backend `/props` endpoint |
+| `--model-id <id>` | Override the public model ID, defaulting to `minicpm-o-5.5` |
+
+The bridge accepts loopback listeners only, enforces one in-flight request, and checks the model, context, and backend slot count before forwarding. `--zen4`, `--local-q8`, and `--verify` are passed only by the example launcher to an isolated optional CPU backend and are disabled by default.
+
+</details>
+
+<details>
 <summary><b>Pure Engine CLI (<code>engine\quma-cli.exe</code>)</b></summary>
 
 | Flag | Default | Description |

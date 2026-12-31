@@ -2,6 +2,7 @@
 //! OpenAI-compatible HTTP + SSE API (`/health`, `/v1/models`, `/v1/models/:id`,
 //! `/v1/chat/completions`, `/v1/quma/reset`).
 
+pub(crate) mod minicpm;
 use crate::stream::{ParsedToolCall, StreamDelta};
 use crate::tokenizer::{
     encode_qwen4_chat, normalize_thinking_controls, ChatMessage, Qwen4ChatOptions, Qwen4Tokenizer,
@@ -89,21 +90,14 @@ pub fn is_origin_allowed(origin: &str, patterns: &[String]) -> bool {
     false
 }
 
-pub fn build_router(state: AppState) -> Router {
-    let cors = if state.cors_allow_all
-        || state
-            .preset
-            .server_defaults
-            .cors_allow_origins
-            .iter()
-            .any(|o| o.trim() == "*")
-    {
+fn local_cors(cors_allow_all: bool, origins: &[String]) -> CorsLayer {
+    if cors_allow_all || origins.iter().any(|o| o.trim() == "*") {
         CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(Any)
             .allow_headers(Any)
     } else {
-        let mut allowed = state.preset.server_defaults.cors_allow_origins.clone();
+        let mut allowed = origins.to_vec();
         if allowed.is_empty() {
             allowed = vec![
                 "http://localhost:*".to_string(),
@@ -121,8 +115,14 @@ pub fn build_router(state: AppState) -> Router {
             }))
             .allow_methods(Any)
             .allow_headers(Any)
-    };
+    }
+}
 
+pub fn build_router(state: AppState) -> Router {
+    let cors = local_cors(
+        state.cors_allow_all,
+        &state.preset.server_defaults.cors_allow_origins,
+    );
     Router::new()
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))

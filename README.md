@@ -290,6 +290,21 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 </details>
 
 <details>
+<summary><b>MiniCPM-o 5.5 文本桥接（实验性）</b></summary>
+
+`quma-server.exe --minicpm-port <port>` 可把 Quma 的 OpenAI 兼容接口桥接到本机单槽 `llama-server`。这条路径不会替换默认的 Qwen4 原生引擎，也不会启用视觉或音频输入。完整的启动脚本、离线测试和可选 Zen 4 CPU 算子在 [`examples/minicpm55/README.md`](examples/minicpm55/README.md)。
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--minicpm-port <port>` | 连接 loopback 上的 `llama-server`，并拒绝与原生引擎参数混用 |
+| `--ctx <length>` | 要求与后端 `/props` 返回的上下文长度一致 |
+| `--model-id <id>` | 覆盖对外暴露的模型 ID，默认 `minicpm-o-5.5` |
+
+此模式只允许 `127.0.0.1`，强制单并发并在转发前检查模型、上下文和后端槽位。`--zen4`、`--local-q8` 和 `--verify` 仅由示例脚本传给隔离的可选 CPU 后端，默认关闭。
+
+</details>
+
+<details>
 <summary><b>纯引擎 CLI（<code>engine\quma-cli.exe</code>）</b></summary>
 
 | 参数 | 默认值 | 说明 |
