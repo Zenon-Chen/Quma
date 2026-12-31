@@ -46,7 +46,14 @@ static __device__ __forceinline__ float quma_warp_max(float x) {
 
 static constexpr uint32_t QUMA_LLOYD4_I8X4 = 0x7924DC87u; // {-121, -36, +36, +121}
 static __device__ __forceinline__ uint32_t quma_perm_lloyd4(uint32_t q8) {
+#if defined(__gfx1103__)
+    // Spread the low byte into four byte selectors for v_perm. The first
+    // multiply separates nibbles by 16 bits, the second separates pairs by 8.
+    const uint32_t nibbles = ((q8 & 0xffu) * 0x1001u) & 0x000f000fu;
+    const uint32_t s = (nibbles * 65u) & 0x03030303u;
+#else
     uint32_t s = (q8 & 0x03u) | ((q8 & 0x0Cu) << 6) | ((q8 & 0x30u) << 12) | ((q8 & 0xC0u) << 18);
+#endif
     return __builtin_amdgcn_perm(0u, QUMA_LLOYD4_I8X4, s);
 }
 

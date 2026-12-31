@@ -698,7 +698,7 @@ struct QumaEngine {
                 k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
             });
             t_moe_gu += t_ms([&]{
-                k_quma_moe_gu_4a_soa_dedup<<<dim3(8, N * 8), 64, 0, stream>>>(lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
+                plan.moe_up(stream, N, lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
             });
             t_moe_mid += t_ms([&]{
                 k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
@@ -824,7 +824,7 @@ struct QumaEngine {
                 plan.gate(stream, lw.router, d_mixed, d_router_l, 256, N);
                 plan.route(stream, N, d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq);
                 k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
-                k_quma_moe_gu_4a_soa_dedup<<<dim3(8, N * 8), 64, 0, stream>>>(lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
+                plan.moe_up(stream, N, lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
                 snap(p + "moe_hmid", d_hmid, N * 8 * 512);
                 k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
                 plan.moe_down(stream, N, d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw,
