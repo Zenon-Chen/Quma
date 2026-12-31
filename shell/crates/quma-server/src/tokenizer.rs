@@ -5,6 +5,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use fancy_regex::Regex;
+use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -659,11 +660,9 @@ fn render_tool_call(segs: &mut Vec<EncodeSegment>, tc: &Value) -> Result<()> {
             } else {
                 // Gracefully degrade malformed/truncated historical tool_call arguments instead
                 // of permanently returning HTTP 400 and bricking the conversation.
-                match serde_json::from_str::<Value>(trimmed) {
-                    Ok(Value::Object(map)) => map.into_iter().collect(),
-                    Ok(_) | Err(_) => {
-                        vec![("raw".to_string(), Value::String(trimmed.to_string()))]
-                    }
+                match serde_json::from_str::<IndexMap<String, Value>>(trimmed) {
+                    Ok(map) => map.into_iter().collect(),
+                    Err(_) => vec![("raw".to_string(), Value::String(trimmed.to_string()))],
                 }
             }
         }
@@ -1121,6 +1120,27 @@ mod tests {
             ReasoningEffort::High
         );
         assert!(normalize_thinking_controls(None, Some("bogus"), "high").is_err());
+    }
+
+    #[test]
+    fn tool_call_round_trip_preserves_generated_parameter_order() {
+        let raw = concat!(
+            "<function=lookup>\n",
+            "<parameter=zebra>\ntext\n</parameter>\n",
+            "<parameter=alpha>\n3\n</parameter>\n",
+            "<parameter=mid>\ntrue\n</parameter>\n",
+            "</function>\n",
+        );
+        let call = crate::stream::parse_qwen4_tool_call(raw, 1, 0).unwrap();
+        let tool_call = serde_json::json!({
+            "function": {"name": call.name, "arguments": call.arguments}
+        });
+        let mut segments = Vec::new();
+        render_tool_call(&mut segments, &tool_call).unwrap();
+        assert_eq!(
+            segments.iter().map(|seg| seg.text.as_str()).collect::<String>(),
+            format!("<tool_call>\n{raw}</tool_call>")
+        );
     }
 
     #[test]

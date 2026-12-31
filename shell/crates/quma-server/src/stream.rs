@@ -6,8 +6,9 @@ use crate::tokenizer::{
     Qwen4Tokenizer, TOK_ENDOFTEXT, TOK_IM_END, TOK_THINK_END, TOK_TOOL_CALL_END,
     TOK_TOOL_CALL_START,
 };
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamPhase {
@@ -327,7 +328,7 @@ pub fn parse_qwen4_tool_call(body: &str, req_id: u64, index: usize) -> Option<Pa
         .or_else(|| after_name.rsplit_once("</function>").map(|(a, _)| a))
         .unwrap_or(after_name);
 
-    let mut args = Map::new();
+    let mut args = IndexMap::new();
     let mut cursor = inner;
     while let Some(p_start) = cursor.find("<parameter=") {
         let after_p = &cursor[p_start + "<parameter=".len()..];
@@ -356,7 +357,7 @@ pub fn parse_qwen4_tool_call(body: &str, req_id: u64, index: usize) -> Option<Pa
         cursor = &val_part[v_end + "</parameter>".len()..];
     }
 
-    let arguments = serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".into());
+    let arguments = serde_json::to_string(&args).expect("JSON tool arguments must serialize");
     Some(ParsedToolCall {
         index,
         id: format!("call_quma_{req_id}_{index}"),

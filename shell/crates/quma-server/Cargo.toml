@@ -15,6 +15,7 @@ base64.workspace = true
 clap.workspace = true
 fancy-regex.workspace = true
 futures-util.workspace = true
+indexmap = { version = "2", features = ["serde"] }
 quma-core = { path = "../quma-core" }
 rustc-hash.workspace = true
 serde.workspace = true
