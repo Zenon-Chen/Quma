@@ -190,9 +190,11 @@ struct QumaEngine {
     float    * d_top1_v = nullptr;    // [N]
 
     QumaGfx11Plan plan;
+    int  wgp_count = 0;
     bool use_graph = true;
     bool tap_enabled = false;
     hipGraphExec_t graph_exec[17] = {};      // cached static hipGraph per N (1..16) for normal sequential forward!
+    hipGraphExec_t prefill64_graph_exec = nullptr; // cached static hipGraph for N=64 causal prefill (logits=false)!
     hipGraphExec_t tree_graph_exec[17] = {}; // cached static hipGraph per N (1..8) for Chain/Tree speculative verify!
 
     // Pinned host staging buffers (< 300 KiB total -> true async DMA H2D/D2H!)
@@ -227,8 +229,9 @@ struct QumaEngine {
         }
 
         int wgp = 0; hipDeviceGetAttribute(&wgp, hipDeviceAttributeMultiprocessorCount, 0);
+        wgp_count = wgp;
         hipDeviceProp_t prop{}; hipGetDeviceProperties(&prop, 0);
-        plan = QumaGfx11Plan::for_device(prop.gcnArchName);
+        plan = QumaGfx11Plan::for_device(prop.gcnArchName, wgp);
         size_t free_b = 0, tot_b = 0; hipMemGetInfo(&free_b, &tot_b);
         std::printf("[Quma] Device: %s (%s, %d WGPs = %d CUs) | VRAM Free: %.2f / %.2f GiB\n",
                     prop.name, prop.gcnArchName, wgp, wgp * 2, free_b / 1073741824.0, tot_b / 1073741824.0);
@@ -609,21 +612,23 @@ struct QumaEngine {
         quma_check(hipMemcpyAsync(d_pos, h_pos_pin, (size_t) N * 4, hipMemcpyHostToDevice, stream), "pos");
         quma_check(hipMemcpyAsync(d_kv_len, h_kv_pin, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream), "kvlen");
 
-        bool can_use_graph = use_graph && allow_graph && N <= 16 && plan.cache_forward(N, compute_logits);
-        if (can_use_graph && !compute_logits && graph_exec[N] == nullptr) {
+        hipGraphExec_t * g_slot = (N <= 16) ? &graph_exec[N]
+                                : (N == 64 && !compute_logits) ? &prefill64_graph_exec : nullptr;
+        bool can_use_graph = use_graph && allow_graph && (g_slot != nullptr) && plan.cache_forward(N, compute_logits);
+        if (can_use_graph && !compute_logits && *g_slot == nullptr) {
             size_t fb = 0, tb = 0;
             if (hipMemGetInfo(&fb, &tb) != hipSuccess || fb < 256ULL * 1024 * 1024) can_use_graph = false;
         }
         if (can_use_graph) {
-            if (graph_exec[N] == nullptr) {
+            if (*g_slot == nullptr) {
                 hipGraph_t g = nullptr;
                 quma_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "begin cap");
                 quma_gfx11::enqueue_40L_body(*this, N, compute_logits);
                 quma_check(hipStreamEndCapture(stream, &g), "end cap");
-                quma_check(hipGraphInstantiate(&graph_exec[N], g, nullptr, nullptr, 0), "inst graph");
+                quma_check(hipGraphInstantiate(g_slot, g, nullptr, nullptr, 0), "inst graph");
                 (void) hipGraphDestroy(g);
             }
-            quma_check(hipGraphLaunch(graph_exec[N], stream), "graph launch");
+            quma_check(hipGraphLaunch(*g_slot, stream), "graph launch");
         } else {
             quma_gfx11::enqueue_40L_body(*this, N, compute_logits);
         }
@@ -700,8 +705,7 @@ struct QumaEngine {
                 k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
             });
             t_moe_gu += t_ms([&]{
-                const int max_grid_u = (N * 8 < 256) ? (N * 8) : 256;
-                k_quma_moe_gu_4a_soa_dedup<<<dim3(8, max_grid_u), 64, 0, stream>>>(lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
+                plan.moe_up(stream, N, lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
             });
             t_moe_mid += t_ms([&]{
                 if (moe_dn_is_vq4d_s10)
@@ -837,7 +841,7 @@ struct QumaEngine {
                 plan.gate(stream, lw.router, d_mixed, d_router_l, 256, N);
                 plan.route(stream, N, d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq);
                 k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
-                k_quma_moe_gu_4a_soa_dedup<<<dim3(8, N * 8), 64, 0, stream>>>(lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
+                plan.moe_up(stream, N, lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
                 snap(p + "moe_hmid", d_hmid, N * 8 * 512);
                 if (moe_dn_is_vq4d_s10) {
                     k_quma_moe_mid_fwht_quant_flat<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
@@ -927,6 +931,7 @@ struct QumaEngine {
             if (graph_exec[i])      (void) hipGraphExecDestroy(graph_exec[i]);
             if (tree_graph_exec[i]) (void) hipGraphExecDestroy(tree_graph_exec[i]);
         }
+        if (prefill64_graph_exec) (void) hipGraphExecDestroy(prefill64_graph_exec);
         if (h_embd_pin)  (void) hipHostFree(h_embd_pin);
         if (h_ple_pin)   (void) hipHostFree(h_ple_pin);
         if (h_pos_pin)   (void) hipHostFree(h_pos_pin);
@@ -1140,9 +1145,10 @@ int main(int argc, char ** argv) {
         double sum_draft_ms = 0, sum_io_ms = 0, sum_verify_ms = 0, sum_commit_ms = 0;
         int n_rounds = 0, n_emitted_timed = 0, n_bypass_steps = 0;
         float bypass_ema = 0.0f;
+        float bypass_thresh = (eng.wgp_count >= 16) ? 2.55f : 1.95f;
+        float ema_spec_ms = 0.0f, ema_b1_ms = 0.0f;
         int bypass_spec_cnt = 0, bypass_reprobe = 0;
         constexpr int   BYPASS_WARMUP  = 4;
-        constexpr float BYPASS_THRESH  = 1.95f;
         constexpr int   BYPASS_STEPS   = 16;
         constexpr int   BYPASS_REPROBE = 2;
         auto t_tg0 = std::chrono::steady_clock::now();
@@ -1155,10 +1161,11 @@ int main(int argc, char ** argv) {
                 t_tg0 = std::chrono::steady_clock::now();
                 timing_started = true;
             }
-            // A. Draft Chain or Tree with DFlash2 (overlaps anchor_tok PLE NVMe read behind GPU draft!)
+            auto t_spec_r0 = std::chrono::steady_clock::now();
+            // A. Draft Chain or Tree with DFlash2 (overlaps anchor_tok PLE NVMe read behind GPU draft + CPU selector!)
             QumaDraftTree tree;
             auto overlap_ple_cb = [&]() {
-                eng.ple_reader.prefetch_one(eng.hdr, anchor_tok, eng.last_tok[0], eng.last_tok[1]);
+                eng.ple_reader.prefetch_one_async(eng.hdr, anchor_tok, eng.last_tok[0], eng.last_tok[1]);
             };
             df2.draft_tree(eng.stream, anchor_tok, draft_n, use_tree, tree_temp, read_embd_cb, overlap_ple_cb,
                            eng.lm_head.ptr, eng.lm_head.sc_off, eng.d_logits, cur_draft_vocab,
@@ -1225,7 +1232,15 @@ int main(int argc, char ** argv) {
                 n_emitted_timed += emitted;
             }
 
-            // F. Alg-6 Zero-KV-Hole Adaptive N=1 Bypass (low-accept prose protection!)
+            // F. Alg-6 Zero-KV-Hole Adaptive N=1 Bypass (device-calibrated breakeven threshold!)
+            if (timing_started) {
+                const float r_ms = (float) std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_spec_r0).count();
+                ema_spec_ms = (ema_spec_ms == 0.0f) ? r_ms : (ema_spec_ms * 0.75f + r_ms * 0.25f);
+                if (ema_b1_ms > 0.0f) {
+                    bypass_thresh = std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
+                }
+            }
             bypass_spec_cnt++;
             bypass_ema = (bypass_spec_cnt == 1)
                 ? (float) n_acc
@@ -1233,8 +1248,10 @@ int main(int argc, char ** argv) {
             if (bypass_reprobe > 0) --bypass_reprobe;
 
             if (!hit_eos && use_adapt && bypass_spec_cnt >= BYPASS_WARMUP &&
-                bypass_reprobe == 0 && bypass_ema < BYPASS_THRESH && (int) out_gen.size() < n_gen) {
+                bypass_reprobe == 0 && bypass_ema < bypass_thresh && (int) out_gen.size() < n_gen) {
                 int pending_taps = 0;
+                int burst_steps = 0;
+                auto t_b1_0 = std::chrono::steady_clock::now();
                 quma_gfx11::GdnUpdates updates;
                 for (int bs = 0; bs < BYPASS_STEPS && (int) out_gen.size() < n_gen; ++bs) {
                     if (anchor_tok == (int32_t) eng.hdr.eos_id || anchor_tok == (int32_t) eng.hdr.ple_eos_id) break;
@@ -1245,10 +1262,19 @@ int main(int argc, char ** argv) {
                     out_gen.push_back(pred);
                     anchor_tok = pred;
                     cur_draft_vocab = choose_vocab_for(cur_draft_vocab, anchor_tok);
+                    ++burst_steps;
                     if (timing_started) { ++n_rounds; ++n_emitted_timed; ++n_bypass_steps; }
                 }
                 quma_check(updates.finish(eng), "bypass finish GDN");
                 df2.flush_target_features(eng.stream, pending_taps);
+                if (burst_steps > 0) {
+                    const float step_ms = (float)(std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_b1_0).count() / burst_steps);
+                    ema_b1_ms = (ema_b1_ms == 0.0f) ? step_ms : (ema_b1_ms * 0.5f + step_ms * 0.5f);
+                    if (ema_spec_ms > 0.0f) {
+                        bypass_thresh = std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
+                    }
+                }
                 bypass_reprobe = BYPASS_REPROBE;
             }
         }

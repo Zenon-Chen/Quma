@@ -637,21 +637,26 @@ struct QumaDFlash2Lib {
     uint4   * d_xhi4       = nullptr;
     float2  * d_xds        = nullptr;
     int32_t * d_kv_ctx     = nullptr;
+    int32_t * d_inj_kv_ctx = nullptr;
     int32_t * d_path       = nullptr;
     int32_t * d_part_ids   = nullptr;
     float   * d_part_vals  = nullptr;
     int32_t * d_top_ids    = nullptr;
     float   * d_top_vals   = nullptr;
 
-    float   * h_embd_pin  = nullptr;
-    int32_t * h_kv_pin    = nullptr;
-    int32_t * h_path_pin  = nullptr;
-    int32_t * h_ids_pin   = nullptr;
-    float   * h_vals_pin  = nullptr;
-    float   * h_gate_pin  = nullptr;
+    float   * h_embd_pin    = nullptr;
+    int32_t * h_kv_pin      = nullptr;
+    int32_t * h_inj_kv_ring = nullptr;
+    uint32_t  inj_kv_idx    = 0;
+    int32_t * h_path_pin    = nullptr;
+    int32_t * h_ids_pin     = nullptr;
+    float   * h_vals_pin    = nullptr;
+    float   * h_gate_pin    = nullptr;
 
     static constexpr int N_VOCAB_TIERS = 4; // 0: min(V,98304), 1: min(V,163840), 2: V, 3: custom
     hipGraphExec_t draft_graphs[N_VOCAB_TIERS][8] = {};
+    hipGraphExec_t inject_graphs[3][17] = {};
+    const float  * cached_inject_tap_ptr = nullptr;
     int            tier_vocab[N_VOCAB_TIERS] = {};
     const void   * cached_lm_ptr    = nullptr;
     uint64_t       cached_lm_sc     = 0;
@@ -676,6 +681,18 @@ struct QumaDFlash2Lib {
                 }
             }
             tier_vocab[t] = 0;
+        }
+    }
+
+    void invalidate_inject_graphs(bool all_modes) {
+        const int n_modes = all_modes ? 3 : 2;
+        for (int m = 0; m < n_modes; ++m) {
+            for (int n = 0; n < 17; ++n) {
+                if (inject_graphs[m][n]) {
+                    (void) hipGraphExecDestroy(inject_graphs[m][n]);
+                    inject_graphs[m][n] = nullptr;
+                }
+            }
         }
     }
 
@@ -1495,6 +1512,7 @@ struct QumaDFlash2Lib {
         d_xhi4       = (uint4 *)   alloc_s(16ULL * 320  * 16);
         d_xds        = (float2 *)  alloc_s(16ULL * 320  * 8);
         d_kv_ctx     = (int32_t *) alloc_s(16);
+        d_inj_kv_ctx = (int32_t *) alloc_s(16);
         d_path       = (int32_t *) alloc_s(64);
         d_part_ids   = (int32_t *) alloc_s(7ULL * 256 * 4);
         d_part_vals  = (float   *) alloc_s(7ULL * 256 * 4);
@@ -1505,9 +1523,10 @@ struct QumaDFlash2Lib {
             return QUMA_ERR_INTERNAL;
         }
 
-        if ((e = hipHostMalloc(&h_embd_pin, 8ULL * 2048 * 4, hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin embd", err_out);
-        if ((e = hipHostMalloc(&h_kv_pin,   16,              hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin kv", err_out);
-        if ((e = hipHostMalloc(&h_path_pin, 64,              hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin path", err_out);
+        if ((e = hipHostMalloc(&h_embd_pin,    8ULL * 2048 * 4, hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin embd", err_out);
+        if ((e = hipHostMalloc(&h_kv_pin,      16,              hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin kv", err_out);
+        if ((e = hipHostMalloc(&h_inj_kv_ring, 16 * 4,          hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin inj kv", err_out);
+        if ((e = hipHostMalloc(&h_path_pin,    64,              hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin path", err_out);
         if ((e = hipHostMalloc(&h_ids_pin,  7ULL * 16 * 4,   hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin ids", err_out);
         if ((e = hipHostMalloc(&h_vals_pin, 7ULL * 16 * 4,   hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin vals", err_out);
         if ((e = hipHostMalloc(&h_gate_pin, 7ULL * 256 * 4,  hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "df2 pin gate", err_out);
@@ -1561,6 +1580,45 @@ struct QumaDFlash2Lib {
         return status;
     }
 
+    void enqueue_inject_body(hipStream_t stream, const float * d_tap_feats, bool do_gather, int n_acc,
+                             const int32_t * d_pos_ptr, int kv_imm) {
+        const float * feat_src = d_tap_feats;
+        if (do_gather) {
+            k_df2_gather_tap_rows<<<dim3(40, n_acc), 256, 0, stream>>>(d_tap_feats, d_path, d_tap_gather);
+            feat_src = d_tap_gather;
+        }
+        float * d_xsc = (float *) d_xds;
+
+        if (is_w8) {
+            k_quma_quant_i8_g32<<<dim3(10240 / 256, n_acc), 256, 0, stream>>>(feat_src, d_xlo4, d_xsc, 10240);
+            quma_launch_dense_w8a8(stream, fc.ptr, fc.sc_off, d_xlo4, d_xsc, d_inj_h, 2048, 10240, n_acc, true);
+            k_df2_rmsnorm_quant_i8_g32<<<n_acc, 256, 0, stream>>>(d_inj_h, enc_output_norm, nullptr, d_xlo4, d_xsc, rms_eps);
+            for (int L = 0; L < 5; ++L) {
+                const auto & lw = layers[L];
+                quma_launch_dense_w8a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xsc, d_qkv, 512, 2048, n_acc, false, 2048);
+                k_df2_qk_norm_rope_kv_fused<<<dim3(2, n_acc), 128, 0, stream>>>(
+                    d_qkv, 512, 0, 256, nullptr, lw.attn_k_norm, d_pos_ptr, kv_imm, nullptr,
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1, kv_ring_mask);
+            }
+        } else {
+            const int K_g = 2048 >> 5;
+            const size_t kv_qs_off = (size_t)(2048 >> 5) * K_g * 32 * sizeof(uint4);
+            const size_t kv_sc_off = (size_t)(2048 >> 5) * K_g * 32 * sizeof(uint16_t);
+            k_quma_quant_split4_g32<<<dim3(10240 / 256, n_acc), 256, 0, stream>>>(feat_src, d_xlo4, d_xhi4, d_xds, 10240);
+            quma_launch_dense_w4a8(stream, fc.ptr, fc.sc_off, d_xlo4, d_xhi4, d_xds, d_inj_h, 2048, 10240, n_acc, true);
+            k_df2_rmsnorm_quant_g32<<<n_acc, 256, 0, stream>>>(d_inj_h, enc_output_norm, nullptr, d_xlo4, d_xhi4, d_xds, rms_eps);
+            for (int L = 0; L < 5; ++L) {
+                const auto & lw = layers[L];
+                const uint8_t * kv_qs = (const uint8_t *) lw.attn_qkv.ptr + kv_qs_off;
+                const uint64_t  kv_sc = (lw.attn_qkv.sc_off - kv_qs_off) + kv_sc_off;
+                quma_launch_dense_w4a8(stream, kv_qs, kv_sc, d_xlo4, d_xhi4, d_xds, d_qkv, 512, 2048, n_acc, false);
+                k_df2_qk_norm_rope_kv_fused<<<dim3(2, n_acc), 128, 0, stream>>>(
+                    d_qkv, 512, 0, 256, nullptr, lw.attn_k_norm, d_pos_ptr, kv_imm, nullptr,
+                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1, kv_ring_mask);
+            }
+        }
+    }
+
     QumaStatus inject_features(hipStream_t stream, const float * d_tap_feats,
                                const int32_t * h_path, int n_acc, std::string & err_out) {
         if (n_acc <= 0) return QUMA_OK;
@@ -1580,44 +1638,54 @@ struct QumaDFlash2Lib {
             err_out = "DFlash2: gathered inject_features n_acc > 16";
             return QUMA_ERR_CONTEXT_OVERFLOW;
         }
-        const float * feat_src = d_tap_feats;
         if (h_path) {
             std::memcpy(h_path_pin, h_path, (size_t) n_acc * 4);
             hipError_t e = hipMemcpyAsync(d_path, h_path_pin, (size_t) n_acc * 4, hipMemcpyHostToDevice, stream);
             if (e != hipSuccess) return quma_hip_err(e, "df2 inject path H2D", err_out);
-            k_df2_gather_tap_rows<<<dim3(40, n_acc), 256, 0, stream>>>(d_tap_feats, d_path, d_tap_gather);
-            feat_src = d_tap_gather;
         }
-        const int base_pos = kv_ctx;
-        float * d_xsc = (float *) d_xds;
 
-        if (is_w8) {
-            k_quma_quant_i8_g32<<<dim3(10240 / 256, n_acc), 256, 0, stream>>>(feat_src, d_xlo4, d_xsc, 10240);
-            quma_launch_dense_w8a8(stream, fc.ptr, fc.sc_off, d_xlo4, d_xsc, d_inj_h, 2048, 10240, n_acc, true);
-            k_df2_rmsnorm_quant_i8_g32<<<n_acc, 256, 0, stream>>>(d_inj_h, enc_output_norm, nullptr, d_xlo4, d_xsc, rms_eps);
-            for (int L = 0; L < 5; ++L) {
-                const auto & lw = layers[L];
-                quma_launch_dense_w8a8(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xsc, d_qkv, 512, 2048, n_acc, false, 2048);
-                k_df2_qk_norm_rope_kv_fused<<<dim3(2, n_acc), 128, 0, stream>>>(
-                    d_qkv, 512, 0, 256, nullptr, lw.attn_k_norm, d_kv_ctx, base_pos, nullptr,
-                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1, kv_ring_mask);
+        int mode = -1;
+        if (!h_path && d_tap_feats == d_tap_gather) {
+            mode = 2;
+        } else if (h_path) {
+            if (cached_inject_tap_ptr != d_tap_feats) {
+                invalidate_inject_graphs(false);
+                cached_inject_tap_ptr = d_tap_feats;
+            }
+            mode = 1;
+        } else {
+            if (!cached_inject_tap_ptr) cached_inject_tap_ptr = d_tap_feats;
+            if (d_tap_feats == cached_inject_tap_ptr) mode = 0;
+        }
+
+        if (mode >= 0) {
+            const uint32_t slot = (inj_kv_idx++) & 15u;
+            h_inj_kv_ring[slot] = kv_ctx;
+            hipError_t e = hipMemcpyAsync(d_inj_kv_ctx, &h_inj_kv_ring[slot], 4, hipMemcpyHostToDevice, stream);
+            if (e != hipSuccess) return quma_hip_err(e, "df2 inject kv H2D", err_out);
+            bool can_graph = (inject_graphs[mode][n_acc] != nullptr);
+            if (!can_graph) {
+                size_t fb = 0, tb = 0;
+                if (hipMemGetInfo(&fb, &tb) == hipSuccess && fb >= 128ULL * 1024 * 1024) {
+                    hipGraph_t g = nullptr;
+                    if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                        enqueue_inject_body(stream, d_tap_feats, mode == 1, n_acc, d_inj_kv_ctx, -1);
+                        if (hipStreamEndCapture(stream, &g) == hipSuccess && g) {
+                            (void) hipGraphInstantiate(&inject_graphs[mode][n_acc], g, nullptr, nullptr, 0);
+                            (void) hipGraphDestroy(g);
+                            can_graph = (inject_graphs[mode][n_acc] != nullptr);
+                        }
+                    }
+                }
+            }
+            if (can_graph) {
+                e = hipGraphLaunch(inject_graphs[mode][n_acc], stream);
+                if (e != hipSuccess) return quma_hip_err(e, "df2 inject graph launch", err_out);
+            } else {
+                enqueue_inject_body(stream, d_tap_feats, mode == 1, n_acc, d_inj_kv_ctx, -1);
             }
         } else {
-            const int K_g = 2048 >> 5;
-            const size_t kv_qs_off = (size_t)(2048 >> 5) * K_g * 32 * sizeof(uint4);
-            const size_t kv_sc_off = (size_t)(2048 >> 5) * K_g * 32 * sizeof(uint16_t);
-            k_quma_quant_split4_g32<<<dim3(10240 / 256, n_acc), 256, 0, stream>>>(feat_src, d_xlo4, d_xhi4, d_xds, 10240);
-            quma_launch_dense_w4a8(stream, fc.ptr, fc.sc_off, d_xlo4, d_xhi4, d_xds, d_inj_h, 2048, 10240, n_acc, true);
-            k_df2_rmsnorm_quant_g32<<<n_acc, 256, 0, stream>>>(d_inj_h, enc_output_norm, nullptr, d_xlo4, d_xhi4, d_xds, rms_eps);
-            for (int L = 0; L < 5; ++L) {
-                const auto & lw = layers[L];
-                const uint8_t * kv_qs = (const uint8_t *) lw.attn_qkv.ptr + kv_qs_off;
-                const uint64_t  kv_sc = (lw.attn_qkv.sc_off - kv_qs_off) + kv_sc_off;
-                quma_launch_dense_w4a8(stream, kv_qs, kv_sc, d_xlo4, d_xhi4, d_xds, d_qkv, 512, 2048, n_acc, false);
-                k_df2_qk_norm_rope_kv_fused<<<dim3(2, n_acc), 128, 0, stream>>>(
-                    d_qkv, 512, 0, 256, nullptr, lw.attn_k_norm, d_kv_ctx, base_pos, nullptr,
-                    d_kv_k[L], d_kv_v[L], rms_eps, rope_theta, 1, kv_ring_mask);
-            }
+            enqueue_inject_body(stream, d_tap_feats, h_path != nullptr, n_acc, d_kv_ctx, kv_ctx);
         }
         kv_ctx += n_acc;
         return QUMA_OK;
@@ -1973,12 +2041,15 @@ struct QumaDFlash2Lib {
     void release(hipStream_t stream) {
         if (stream) (void) hipStreamSynchronize(stream);
         invalidate_all_draft_graphs();
+        invalidate_inject_graphs(true);
+        cached_inject_tap_ptr = nullptr;
         cached_lm_ptr = nullptr;
         cached_lm_sc  = 0;
         cached_logits = nullptr;
-        if (h_embd_pin) { (void) hipHostFree(h_embd_pin); h_embd_pin = nullptr; }
-        if (h_kv_pin)   { (void) hipHostFree(h_kv_pin);   h_kv_pin = nullptr; }
-        if (h_path_pin) { (void) hipHostFree(h_path_pin); h_path_pin = nullptr; }
+        if (h_embd_pin)    { (void) hipHostFree(h_embd_pin);    h_embd_pin = nullptr; }
+        if (h_kv_pin)      { (void) hipHostFree(h_kv_pin);      h_kv_pin = nullptr; }
+        if (h_inj_kv_ring) { (void) hipHostFree(h_inj_kv_ring); h_inj_kv_ring = nullptr; }
+        if (h_path_pin)    { (void) hipHostFree(h_path_pin);    h_path_pin = nullptr; }
         if (h_ids_pin)  { (void) hipHostFree(h_ids_pin);  h_ids_pin = nullptr; }
         if (h_vals_pin) { (void) hipHostFree(h_vals_pin); h_vals_pin = nullptr; }
         if (h_gate_pin) { (void) hipHostFree(h_gate_pin); h_gate_pin = nullptr; }
