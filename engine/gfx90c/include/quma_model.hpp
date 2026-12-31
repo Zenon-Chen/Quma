@@ -35,13 +35,14 @@ namespace quma {
 struct QumaW4Ref {
     uint64_t qs_va = 0;
     uint64_t sc_va = 0;
+    uint32_t dtype = QUMA_W4A16_G32_SOA;
 };
 
 struct QumaMoeRef {
     uint64_t base_va      = 0;
     uint32_t qs_bytes     = 0; // Per-expert offset to scales
     uint32_t stride_bytes = 0; // Per-expert total stride
-    uint32_t dtype        = 0; // QUMA_W4A16_G64_SOA / BASE5 / 4A_BITMASK / 4A_EXACT
+    uint32_t dtype        = 0; // QUMA_W4A16_G64_SOA / BASE5 / 4A_BITMASK / 4A_EXACT / VQ4D_S8 / VQ4D_S10
     uint32_t flags        = 0; // QUMA_FLAG_FWHT_256 etc.
 };
 
@@ -477,7 +478,7 @@ public:
                 return {};
             }
             uint64_t base = resolve_va(it->second);
-            return { base, base + it->second.scales_off };
+            return { base, base + it->second.scales_off, it->second.dtype };
         };
         auto get_moe = [&](const std::string & nm, bool required = true) -> QumaMoeRef {
             auto it = dmap.find(nm);

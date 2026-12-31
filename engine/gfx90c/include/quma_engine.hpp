@@ -93,18 +93,23 @@ struct QumaDraftTree {
 };
 
 struct QumaEngineConfig {
-    int   max_ctx           = 4096;
-    int   mtp_max_depth     = 0;     // 0..4 (0 = pure Batch=1; >0 enables blk.40 Fast-MTP)
-    bool  adaptive_mtp      = true;  // Adaptive ema_acc depth scaling (never slower than Batch=1)
-    int   dflash_len        = 0;     // 0 = off; 1..7 = DFlash2 draft length K (verify N = 1 + K <= 8)
-    bool  dflash_adaptive   = false; // Adaptive expected-gain DFlash2 depth scaling
-    bool  dflash_tree       = false; // Calibrated Tree-DFlash2 mode (vs Chain-DFlash2)
-    float dflash_tree_temp  = 2.0f;  // Tree-DFlash2 score calibration temperature (1.0 = exact llama.cpp)
-    float dflash_depth_pen  = -1.0f; // Tree-DFlash2 depth penalty (< 0 = auto 0.10/0.28; 0.0 = exact llama.cpp)
-    int   draft_vocab       = 0;     // 0 = full vocab; >0 = prefix vocab for draft lm_head (target always full)
-    int   router_splitk     = 1;     // Router [256,2048] Split-K: 1 (256 Wave64s, default), 4, or 8
-    bool  use_graph         = true;  // Pre-baked static graphs for decode/verify NT=1..8
-    bool  require_all_trunk = true;  // False only for synthetic minimal-model tests
+    int   max_ctx              = 4096;
+    int   mtp_max_depth        = 0;     // 0..4 (0 = pure Batch=1; >0 enables blk.40 Fast-MTP)
+    bool  adaptive_mtp         = true;  // Adaptive ema_acc depth scaling (never slower than Batch=1)
+    int   dflash_len           = 0;     // 0 = off; 1..7 = DFlash2 draft length K (verify N = 1 + K <= 8)
+    bool  dflash_adaptive      = false; // Adaptive expected-gain DFlash2 depth scaling
+    bool  dflash_tree          = false; // Calibrated Tree-DFlash2 mode (vs Chain-DFlash2)
+    float dflash_tree_temp     = 2.0f;  // Tree-DFlash2 score calibration temperature (1.0 = exact llama.cpp)
+    float dflash_depth_pen     = -1.0f; // Tree-DFlash2 depth penalty (< 0 = auto 0.10/0.28; 0.0 = exact llama.cpp)
+    bool  dflash_bypass        = true;  // Alg-6: Unbiased EMA adaptive 0-hole Batch=1 bypass (default on)
+    float dflash_bypass_thresh = -1.0f; // Alg-6: Override bypass threshold (< 0 = auto 1.60/1.90/2.25)
+    int   prefill_chunk        = 64;    // Alg-5: Batch prefill chunk size (64 = default L2-tiled, 8 = A/B baseline)
+    float vq4d_s8_vp           = 1.050f;// Alg-1: Calibrated OLS vp_scale for VQ4D-S8 (#243 5800H sweet spot; 1.0=raw)
+    float vq4d_s10_vp          = 1.022f;// Alg-1: Calibrated OLS vp_scale for VQ4D-S10 (#243 5800H sweet spot; 1.0=raw)
+    int   draft_vocab          = 0;     // 0 = full vocab; >0 = prefix vocab for draft lm_head (target always full)
+    int   router_splitk        = 1;     // Router [256,2048] Split-K: 1 (256 Wave64s, default), 4, or 8
+    bool  use_graph            = true;  // Pre-baked static graphs for decode/verify NT=1..8 & prefill N=64
+    bool  require_all_trunk    = true;  // False only for synthetic minimal-model tests
 };
 
 struct QumaXrayStats {
@@ -208,9 +213,10 @@ struct QumaKernelTable {
     KernelHandle quant_f16_g64{};
     KernelHandle dense_w4_g32[9]{};    // 1..8
     KernelHandle dense_w8_g32[9]{};    // 1..8 (DFlash2 W8A16_G32_SOA)
+    KernelHandle lm4_g32[9]{};         // 1..8 (Alg-3 LM4_i8 1 KiB half2 LDS)
     KernelHandle dense_w4_sk4[9]{};    // 1..8 (shexp_gu)
     KernelHandle dense_w4_sk16[9]{};   // 1..8 (hc_down)
-    KernelHandle matvec_f16_sk1[9]{};  // 1..8 (gdn_ba / direct router)
+    KernelHandle matvec_f16_sk1[9]{};  // 1..8 (router / DFlash2 F16)
     KernelHandle matvec_f16_sk4[9]{};  // 1..8 (router Split-K=4)
     KernelHandle matvec_f16_sk8[9]{};  // 1..8 (router Split-K=8)
 
@@ -223,8 +229,9 @@ struct QumaKernelTable {
     KernelHandle ple_gate_norm{};
     KernelHandle ple_conv{};
 
-    KernelHandle gdn_conv{};
-    KernelHandle gdn_rec_seq{};
+    KernelHandle gdn_ba_fused{};       // Alg-4 Stage 1 (N=1..64!)
+    KernelHandle gdn_conv{};           // Alg-4 Stage 2 (64,1,1)x(128,1,1) 1-WG/Head!
+    KernelHandle gdn_rec_seq{};        // Alg-4 Stage 3 (0-Barrier, 0 B LDS, N=1..64!)
     KernelHandle gdn_rec_tree1{};
     KernelHandle gdn_rec_tree2{};
     KernelHandle gdn_norm_gated{};
@@ -245,6 +252,10 @@ struct QumaKernelTable {
     KernelHandle moe_dn_4a_exact{};
     KernelHandle moe_gu_base5{};
     KernelHandle moe_dn_base5{};
+    KernelHandle moe_gu_vq4d_s8{};     // Alg-1 VQ4D-S8
+    KernelHandle moe_dn_vq4d_s8{};
+    KernelHandle moe_gu_vq4d_s10{};    // Alg-1 VQ4D-S10
+    KernelHandle moe_dn_vq4d_s10{};
     KernelHandle moe_reduce_det{};
 
     KernelHandle shexp_reduce_sk4{};
@@ -263,15 +274,38 @@ struct QumaKernelTable {
     KernelHandle df2_swiglu_quant{};
     KernelHandle df2_topk16_s1{};
     KernelHandle df2_topk16_merge{};
+
+    // Alg-5: N <= 64 Batch Prefill Suite (18 symbols, resolved on demand)
+    KernelHandle dense_w4_g32_pf{};
+    KernelHandle dense_w8_g32_pf{};
+    KernelHandle matvec_f16_pf{};
+    KernelHandle hc_up_pre_pf{};
+    KernelHandle router_topk_dedup_pf{};
+    KernelHandle qsa_fa2_pf{};
+    KernelHandle moe_gu_w4g64_pf{};
+    KernelHandle moe_dn_w4g64_pf{};
+    KernelHandle moe_gu_4abm_pf{};
+    KernelHandle moe_dn_4abm_pf{};
+    KernelHandle moe_gu_4a_exact_pf{};
+    KernelHandle moe_dn_4a_exact_pf{};
+    KernelHandle moe_gu_base5_pf{};
+    KernelHandle moe_dn_base5_pf{};
+    KernelHandle moe_gu_vq4d_s8_pf{};
+    KernelHandle moe_dn_vq4d_s8_pf{};
+    KernelHandle moe_gu_vq4d_s10_pf{};
+    KernelHandle moe_dn_vq4d_s10_pf{};
 };
 
 class QumaEngine {
 public:
-    static constexpr int MAX_VERIFY_N   = 8;
-    static constexpr int MAX_MTP_DEPTH  = 4;
-    static constexpr int N_LAYERS       = 40;
-    static constexpr int N_GDN_LAYERS   = 30;
-    static constexpr int N_QSA_LAYERS   = 10;
+    static constexpr int      MAX_VERIFY_N   = 8;
+    static constexpr int      MAX_PREFILL_N  = 64;
+    static constexpr int      MAX_MTP_DEPTH  = 4;
+    static constexpr int      N_LAYERS       = 40;
+    static constexpr int      N_GDN_LAYERS   = 30;
+    static constexpr int      N_QSA_LAYERS   = 10;
+    static constexpr uint32_t DF2_RING_SLOTS = 2048u;
+    static constexpr uint32_t DF2_RING_MASK  = 2047u;
 
     QumaEngine() = default;
     ~QumaEngine();
@@ -372,6 +406,9 @@ public:
                             int & out_first_diff,
                             float & out_batch_seq_max_diff);
 
+    // Surgical Alg-5 PF64 vs SEQ (N=1) layer-by-layer & per-kernel bisector (prints exact first diverging op)
+    bool debug_bisect_pf64(const std::vector<int32_t> & prompt);
+
     bool verify_speculative_parity(const std::vector<int32_t> & prompt,
                                    int n_gen,
                                    int mtp_depth,
@@ -412,6 +449,10 @@ public:
     bool                     has_seq_graph(int N) const { return N >= 1 && N <= MAX_VERIFY_N && seq_graphs_[N].valid(); }
     bool                     has_chain_graph(int N) const { return N >= 1 && N <= MAX_VERIFY_N && chain_graphs_[N].valid(); }
     bool                     has_tree_graph(int N) const { return N >= 1 && N <= MAX_VERIFY_N && tree_graphs_[N].valid(); }
+    bool                     has_decode1_df2_graph() const { return decode1_df2_graph_.valid(); }
+    bool                     has_prefill_chunk_graph() const { return prefill_chunk_graph_.valid(); }
+    bool                     prefill_64_active() const { return cfg_.prefill_chunk >= MAX_PREFILL_N && has_prefill_kernels_; }
+    float                    dflash_bypass_threshold(int draft_len, bool is_tree) const;
     int                      adaptive_depth_for(double ema_acc, int max_d) const;
 
 private:
@@ -498,19 +539,66 @@ private:
     uint64_t d_top1_              = 0; // [8] I32
     uint64_t d_top1_v_            = 0; // [8] F32
 
-    // Cached static graphs (indexed 1..8) + Fast-MTP single-step graph + DFlash2 block graphs (A=1..7)
+    // Cached static graphs (indexed 1..8) + Fast-MTP + DFlash2 (A=1..7 + decode1_df2) + Prefill N=64
     GraphHandle seq_graphs_[MAX_VERIFY_N + 1]{};
     GraphHandle chain_graphs_[MAX_VERIFY_N + 1]{}; // Fast-MTP / DFlash2 chain verify (gdn_rec_seq commit=0 -> 10w/SIMD!)
     GraphHandle tree_graphs_[MAX_VERIFY_N + 1]{};  // Branching verify trees (max_stack>0 -> gdn_rec_tree_s1/s2)
     GraphHandle mtp_step_graph_{};
     GraphHandle dflash_graphs_[8]{};               // Static DFlash2 draft graphs for active draft depth A = 1..7
+    GraphHandle decode1_df2_graph_{};              // Alg-6: Single-doorbell N=1 target 40L + inlined N=1 DF2 inject!
+    GraphHandle prefill_chunk_graph_{};            // Alg-5: Reusable static N=64 Prefill chunk graph!
+    bool        prefill_chunk_graph_df2_ = false;  // Whether prefill_chunk_graph_ includes inlined N=64 DF2 inject
+    bool        has_prefill_kernels_     = false;  // True when all required Alg-5 N<=64 Prefill symbols exist
+
+    // Alg-5: Zero-extra-VRAM N<=64 Prefill scratch aliases inside idle GDN tree-save region (14.60 <= 15.06 MiB!)
+    uint64_t pf_pool_base_    = 0;
+    uint64_t pf_pool_bytes_   = 0;
+    uint64_t pf_res_hc_       = 0; // [64, 8192] F32
+    uint64_t pf_ple_emb_      = 0; // [64, 2048] F32
+    uint64_t pf_tap_feats_    = 0; // [64, 10240] F32
+    uint64_t pf_pos_          = 0; // [64] I32
+    uint64_t pf_hc_inj_part_  = 0; // [64, 16] F32
+    uint64_t pf_hc_inj_       = 0; // [64, 4] F32
+    uint64_t pf_splitk_buf_   = 0; // [64, 1024] F32 (sk=1)
+    uint64_t pf_x_f16_        = 0; // [64, 10240] F16
+    uint64_t pf_x_sc_         = 0; // [64, 320] F32
+    uint64_t pf_mixed_        = 0; // [64, 2048] F32
+    uint64_t pf_block_out_    = 0; // [64, 2048] F32
+    // Mutually exclusive overlays (starting at pf_overlay_base_):
+    uint64_t pf_embd_         = 0; // Overlay 0 (Init): [64, 2048] F32
+    uint64_t pf_xn_           = 0; // Overlay 1 (HC Mix): [64, 8192] F32
+    uint64_t pf_ple_key_      = 0; // Overlay 2 (L1 PLE): [64, 8192] F32
+    uint64_t pf_ple_val_      = 0; // [64, 2048] F32
+    uint64_t pf_ple_gated_    = 0; // [64, 8192] F32
+    uint64_t pf_ple_cin_      = 0; // [64, 8192] F32
+    uint64_t pf_qkvz_         = 0; // Overlay 3 (GDN/QSA): [64, 12288] F32
+    uint64_t pf_ba_           = 0; // [64, 64] F32
+    uint64_t pf_conv_out_     = 0; // [64, 8192] F32
+    uint64_t pf_attn_tmp_     = 0; // [64, 4096] F32
+    uint64_t pf_attn_o_       = 0; // [64, 4096] F32
+    uint64_t pf_router_l_     = 0; // Overlay 4 (MoE/ShExp): [64, 256] F32
+    uint64_t pf_shexp_o_      = 0; // [64, 2048] F32
+    uint64_t pf_hmid_         = 0; // [512, 512] F32
+    uint64_t pf_moe_pairs_    = 0; // [512, 2048] F32
+    uint64_t pf_n_uniq_       = 0; // [1] I32
+    uint64_t pf_ue_           = 0; // [256] I32
+    uint64_t pf_uo_           = 0; // [256] I32
+    uint64_t pf_uc_           = 0; // [256] I32
+    uint64_t pf_pt_           = 0; // [512] I32
+    uint64_t pf_tpid_         = 0; // [512] I32
+    uint64_t pf_pw_           = 0; // [512] F32
+    uint64_t pf_df2_inj_h_    = 0; // Overlay 5 (DF2 Inject): [64, 2048] F32
+    uint64_t pf_df2_norm_     = 0; // [64, 2048] F32
+    uint64_t pf_df2_qkv_      = 0; // [64, 512] F32
 
     // Native DFlash2 runtime state & GPU arenas (allocated only when load_dflash() is active)
     QumaDflashModel df2_;
-    DeviceBuffer    df2_kv_buf_{};
+    DeviceBuffer    df2_kv_buf_{};        // Alg-6: Fixed 2048-slot circular ring (10.0 MiB, saves 10 MiB @ 4K!)
     DeviceBuffer    df2_scratch_buf_{};
-    uint64_t        d_df2_kv_k_[5]{};
-    uint64_t        d_df2_kv_v_[5]{};
+    uint64_t        d_df2_kv_k_[5]{};     // [2048, 2, 128] F16 circular ring
+    uint64_t        d_df2_kv_v_[5]{};     // [2048, 2, 128] F16 circular ring
+    uint64_t        d_df2_draft_k_[5]{};  // Alg-6: [8, 2, 128] F16 transient draft K (20 KiB)
+    uint64_t        d_df2_draft_v_[5]{};  // Alg-6: [8, 2, 128] F16 transient draft V (20 KiB)
     uint64_t        d_tap_feats_      = 0; // [8, 10240] F32 (target pre-attn mixed taps!)
     uint64_t        d_df2_tap_gather_ = 0; // [8, 10240] F32
     uint64_t        d_df2_inj_h_      = 0; // [8, 2048]  F32
@@ -569,6 +657,11 @@ private:
         return backend_->dispatch(kh, gx, gy, gz, bx, by, bz, &args, sizeof(args), dyn_lds);
     }
 
+    float        moe_vp_for(uint32_t dt, float hdr_vp) const;
+    KernelHandle moe_gu_kernel(uint32_t dt, bool prefill = false) const;
+    KernelHandle moe_dn_kernel(uint32_t dt, bool prefill = false) const;
+    KernelHandle lm_head_kernel(int n) const;
+
     bool enqueue_hc_mix(GraphHandle g,
                         uint64_t res_hc_va,
                         uint64_t w_norm_va,
@@ -586,11 +679,30 @@ private:
                           bool tree_verify,
                           bool is_chain = false);
 
+    // Alg-5: N <= 64 L2-Tiled Batch Prefill graph/direct emitters (0 extra VRAM via pf_* aliases)
+    bool enqueue_hc_mix_pf(GraphHandle g,
+                           uint64_t res_hc_va,
+                           uint64_t w_norm_va,
+                           const QumaW4Ref & w_down,
+                           const QumaW4Ref & w_up,
+                           uint64_t w_inj_va,
+                           int N);
+    bool enqueue_moe_and_shexp_pf(GraphHandle g, const QumaLayerRefs & lw, int N);
+    bool enqueue_dflash_dense_pf(GraphHandle g, const QumaDflashMatRef & w,
+                                 uint64_t x_f32_va, uint64_t x_f16_va, uint64_t x_sc_va, uint64_t y_va,
+                                 uint32_t M, uint32_t K, int N, uint32_t flags);
+    bool enqueue_prefill_chunk_body(GraphHandle g, int N, bool mirror_dflash);
+    bool run_prefill_last_head(int last_row_idx, int32_t & out_first_tok, std::vector<float> * out_last_logits);
+    void destroy_prefill_graph();
+
     bool enqueue_mtp_body(GraphHandle g, int N, bool kv_only, uint32_t vocab_eval);
 
     bool enqueue_dflash_dense(GraphHandle g, const QumaDflashMatRef & w,
                               uint64_t x_f32_va, uint64_t x_f16_va, uint64_t x_sc_va, uint64_t y_va,
                               uint32_t M, uint32_t K, int NT, uint32_t flags);
+    bool enqueue_dflash_inject_n1(GraphHandle g);
+    bool forward_step_dflash_n1(int32_t tok, int32_t & out_next_tok,
+                                double * out_io_ms = nullptr, double * out_gpu_ms = nullptr);
     bool enqueue_dflash_block(GraphHandle g, int A);
     void destroy_dflash_graphs();
 

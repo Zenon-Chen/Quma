@@ -38,7 +38,7 @@ static int g_failures = 0;
 // exercising 100% of require_all_trunk=true, dual-heap UMA+GTT split, and mmap tok_embd!
 // ============================================================================
 static bool write_full_synth_quma(const char * path, uint32_t moe_mode, bool with_mtp,
-                                  int per_layer_variant = 0) {
+                                  int per_layer_variant = 0, uint32_t lm_dtype = QUMA_W4A16_G32_SOA) {
     constexpr uint32_t VOCAB = 256; // exact multiple of 64!
     std::vector<QumaTensorDesc> descs;
     uint64_t uma_off = 0;
@@ -84,7 +84,7 @@ static bool write_full_synth_quma(const char * path, uint32_t moe_mode, bool wit
     add_tensor("head.hc_down", QUMA_W4A16_G32_SOA, QUMA_FLAG_NONE, 512, 256);
     add_tensor("head.hc_up",   QUMA_W4A16_G32_SOA, QUMA_FLAG_NONE, 512, 256);
     const uint64_t lm_uma_off = uma_off;
-    add_tensor("lm_head",      QUMA_W4A16_G32_SOA, QUMA_FLAG_NONE, LM_QS_BYTES + LM_SC_BYTES, LM_QS_BYTES);
+    add_tensor("lm_head",      lm_dtype,          QUMA_FLAG_NONE, LM_QS_BYTES + LM_SC_BYTES, LM_QS_BYTES);
 
     auto add_layer = [&](int L, bool is_full, bool has_ple, bool is_mtp) {
         const std::string p = "L" + std::to_string(L) + ".";
@@ -140,12 +140,18 @@ static bool write_full_synth_quma(const char * path, uint32_t moe_mode, bool wit
                 };
                 l_gu = QUMA_4A_EXACT_F16_SOA;
                 l_dn = b5_dn[L] ? QUMA_BASE5_F16_G256_SOA : QUMA_4A_EXACT_F16_SOA;
-            } else {
+            } else if (per_layer_variant == 1) {
                 // M4 sens_w4: W4G64 on L0 GU+DN, L1 DN, L39 DN + Base-5 DN on L2,3,36,37,38
                 l_gu = (L == 0) ? QUMA_W4A16_G64_SOA : QUMA_4A_EXACT_F16_SOA;
                 l_dn = (L == 0 || L == 1 || L == 39) ? QUMA_W4A16_G64_SOA
                      : (L == 2 || L == 3 || L == 36 || L == 37 || L == 38) ? QUMA_BASE5_F16_G256_SOA
                                                                            : QUMA_4A_EXACT_F16_SOA;
+            } else {
+                // Phase 9B p9_deep12_dn4: 12L GU {26,28,30..39} + 4L DN {26,36,37,39} VQ4D-S10, rest VQ4D-S8!
+                const bool s10_gu = (L == 26 || L == 28 || L >= 30);
+                const bool s10_dn = (L == 26 || L == 36 || L == 37 || L == 39);
+                l_gu = s10_gu ? QUMA_VQ4D_S10_F16_SOA : QUMA_VQ4D_S8_F16_SOA;
+                l_dn = s10_dn ? QUMA_VQ4D_S10_F16_SOA : QUMA_VQ4D_S8_F16_SOA;
             }
         }
         add_tensor(p + "moe_gu",     l_gu,               moe_fl,  1024, 512, 1024, (uint32_t) L);
@@ -437,7 +443,9 @@ int main() {
         CHECK(count_symbol(g3_seq,   "k_quma_dense_w4_sk16_nt3")   == 81, "81 hc_down Split-K=16 nt3");
         CHECK(count_symbol(g3_seq,   "k_quma_hc_up_pre_nt3")       == 81, "81 hc_up_pre nt3");
         CHECK(count_symbol(g3_seq,   "k_quma_dense_w4_sk4_nt3")    == 40, "40 shexp_gu Split-K=4 nt3");
-        CHECK(count_symbol(g3_seq,   "k_quma_matvec_f16_sk1_nt3")  == 70, "70 matvec_f16_sk1 nt3 (30 gdn_ba + 40 default router sk=1)");
+        CHECK(count_symbol(g3_seq,   "k_quma_matvec_f16_sk1_nt3")  == 40, "40 matvec_f16_sk1 nt3 (40 default router sk=1)");
+        CHECK(count_symbol(g3_seq,   QUMA_K_GDN_BA_FUSED)          == 30, "30 Alg-4 fused gdn_ba");
+        CHECK(count_symbol(g3_seq,   QUMA_K_GDN_CONV)              == 30, "30 Alg-4 1-WG/Head gdn_conv_silu");
         CHECK(count_symbol(g3_seq,   "k_quma_gdn_rec_seq")         == 30, "30 GDN seq recurrences");
         CHECK(count_symbol(g3_chain, "k_quma_gdn_rec_seq")         == 30, "30 GDN seq (commit=0) for Fast-MTP chain (#37)");
         CHECK(count_symbol(g3_chain, "k_quma_gdn_rec_tree_s1")     == 0,  "0 tree_s1 on chain verify (#37)");
@@ -450,12 +458,13 @@ int main() {
         CHECK(count_symbol(g3_seq,   "k_quma_fwht256_quant_f16")   == 0,  "0 FWHT dispatches in W4G64 mode");
         CHECK(count_symbol(g3_seq,   "k_quma_argmax_vocab")        == 1,  "1 final argmax");
 
-        // Verify locked #37 & Phase 4 (#73/#75) contracts:
+        // Verify locked #37, Phase 4 (#73/#75) & Phase 9B Alg-4 contracts:
         //   (1) dense_w4 Split-K bx=64 for N<4, bx=128 for N>=4;
-        //   (2) matvec_f16 1-row/Wave64: grid=(M, SK, 1), bx=64 (gdn_ba gx=64, router gx=256);
-        //   (3) hc_norm_quant bx=512; float4 hc_init/hc_post/moe_reduce_det bx=64;
-        //   (4) dyn_lds == 0 everywhere; (5) chain GDN commit_state == 0.
-        int ba_checks = 0, router_checks = 0;
+        //   (2) matvec_f16 router grid=(256, SK, 1), bx=64; Alg-4 gdn_ba_fused grid=(1, 64, 1), bx=64;
+        //   (3) Alg-4 gdn_conv_silu 1-WG/Head grid=(64, 1, 1), bx=128, rms_eps > 0;
+        //   (4) hc_norm_quant bx=512; float4 hc_init/hc_post/moe_reduce_det bx=64;
+        //   (5) dyn_lds == 0 everywhere; (6) chain GDN commit_state == 0.
+        int ba_checks = 0, conv_checks = 0, router_checks = 0;
         for (const auto & r : g3_seq) {
             CHECK(r.dyn_lds == 0u, "#37 rule 2: dyn_lds must be 0 everywhere");
             if (r.symbol == "k_quma_dense_w4_sk16_nt3") CHECK(r.bx == 64u && r.gx == 4u, "#37 rule 1: sk16 N=3 bx=64,gx=4");
@@ -463,14 +472,26 @@ int main() {
             if (r.symbol == "k_quma_hc_init")           CHECK(r.bx == 64u && r.gx == 8u, "Phase 4: hc_init float4 bx=64,gx=8");
             if (r.symbol == "k_quma_hc_post")           CHECK(r.bx == 64u && r.gx == 8u, "Phase 4: hc_post float4 bx=64,gx=8");
             if (r.symbol == "k_quma_moe_reduce_det")    CHECK(r.bx == 64u && r.gx == 8u, "Phase 4: moe_reduce_det float4 bx=64,gx=8");
+            if (r.symbol == QUMA_K_GDN_BA_FUSED) {
+                QumaGdnBaFusedArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                CHECK(r.bx == 64u && r.gx == 1u && r.gy == 64u && a.gdn_a_va && a.dt_bias_va && a.N == 3u,
+                      "Alg-4: gdn_ba_fused grid=(1,64,1),bx=64,non-null gdn_a/dt_bias");
+                ++ba_checks;
+            }
+            if (r.symbol == QUMA_K_GDN_CONV) {
+                QumaGdnConvArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                CHECK(r.bx == 128u && r.gx == 64u && r.gy == 1u && a.rms_eps > 0.0f && a.N == 3u,
+                      "Alg-4: gdn_conv_silu 1-WG/Head grid=(64,1,1),bx=128,rms_eps>0");
+                ++conv_checks;
+            }
             if (r.symbol == "k_quma_matvec_f16_sk1_nt3") {
                 QumaMatvecF16Args a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
                 CHECK(r.bx == 64u && r.gx == a.M && r.gy == 1u, "Phase 4 #75: matvec_f16 grid=(M,SK,1),bx=64");
-                if (a.M == 64u) ++ba_checks;
                 if (a.M == 256u) ++router_checks;
             }
         }
-        CHECK(ba_checks == 30 && router_checks == 40, "30 gdn_ba (gx=64) + 40 router (gx=256) verified");
+        CHECK(ba_checks == 30 && conv_checks == 30 && router_checks == 40,
+              "30 Alg-4 gdn_ba_fused + 30 1-WG/Head gdn_conv + 40 router (gx=256) verified");
         for (const auto & r : g4_seq) {
             CHECK(r.dyn_lds == 0u, "#37 rule 2: dyn_lds must be 0 everywhere");
             if (r.symbol == "k_quma_dense_w4_sk16_nt4") CHECK(r.bx == 128u && r.gx == 2u, "#37 rule 1: sk16 N=4 bx=128,gx=2");
@@ -1208,6 +1229,303 @@ int main() {
         CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "test 9 clean shutdown");
         std::printf("[PASS] TEST 9: ENG-1 OOB guard, ENG-2 temp>0 sync, DF-2 temp=1/pen=0, DF-3 sentinel clamp, HOST-2 corrupt GGUF ALL PASS!\n");
     }
+
+    // ------------------------------------------------------------------------
+    // TEST 10: Phase 9B Full Suite — Alg-1 (VQ4D-S8/S10), Alg-3 (LM4_i8),
+    //          Alg-4 (GDN 3-Stage Fusion), Alg-5 (N=64 Batch Prefill + 0-VRAM Alias + Async Prefetch),
+    //          Alg-6 (2048 Ring + 40KiB Draft KV + decode1_df2_graph_ + Unbiased bypass_ema & Re-Probe)
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 10: Phase 9B Alg-1 / Alg-3 / Alg-4 / Alg-5 / Alg-6 Verification ===\n");
+    const char * tmp_p9 = "test_tmp_p9_deep12_dn4.quma";
+    CHECK(write_full_synth_quma(tmp_p9, QUMA_MOE_PER_LAYER_MIX, false, 2, QUMA_LM4_I8_G32_SOA),
+          "write synth p9_deep12_dn4 .quma (VQ4D-S8/S10 + LM4_i8)");
+
+    // 10a: Alg-1 (VQ4D-S8/S10 vp_scale==1.0f exact) + Alg-3 (LM4_i8 Target + DFlash2 + Bilingual Slice)
+    {
+        QumaMockBackend mock;
+        QumaEngine eng;
+        QumaEngineConfig cfg{};
+        cfg.max_ctx       = 4096;
+        cfg.dflash_len    = 4;
+        cfg.prefill_chunk = 64;
+        CHECK(eng.init(mock, tmp_p9, nullptr, cfg), "10a init p9_deep12_dn4");
+        CHECK(eng.model().lm_head.dtype == QUMA_LM4_I8_G32_SOA, "10a lm_head dtype == QUMA_LM4_I8_G32_SOA (23)");
+        CHECK(eng.load_dflash(tmp_qdf_w8), "10a load_dflash W8");
+        // Verify Alg-6 2048 circular ring VRAM savings: KV buf = 10.0 MiB (+ 40 KiB draft KV in scratch)
+        const size_t df2_kv_and_sc = eng.dflash_gpu_bytes() - eng.dflash().gpu_buf.size;
+        CHECK(df2_kv_and_sc < 14ULL * 1024 * 1024, "10a Alg-6 2048 circular ring saves 10 MiB @ 4K ctx (<14 MiB KV+scratch!)");
+
+        CHECK(eng.build_step_graph(1, false), "10a build N=1 seq graph");
+        CHECK(eng.build_step_graph(5, true, true), "10a build N=5 chain graph");
+        const auto & g1 = mock.graph_logs.at(1);
+        const auto & g5 = mock.graph_logs.at(2);
+        CHECK(count_symbol(g1, QUMA_K_MOE_GU_VQ4D_S10) == 12, "10a: 12x VQ4D-S10 GU");
+        CHECK(count_symbol(g1, QUMA_K_MOE_GU_VQ4D_S8)  == 28, "10a: 28x VQ4D-S8 GU");
+        CHECK(count_symbol(g1, QUMA_K_MOE_DN_VQ4D_S10) == 4,  "10a: 4x VQ4D-S10 DN");
+        CHECK(count_symbol(g1, QUMA_K_MOE_DN_VQ4D_S8)  == 36, "10a: 36x VQ4D-S8 DN");
+        CHECK(count_symbol(g1, QUMA_K_FWHT256_QUANT)   == 80, "10a: 80x FWHT256");
+        CHECK(count_symbol(g1, "k_quma_lm4_g32_nt1")   == 1,  "10a: Target N=1 uses k_quma_lm4_g32_nt1");
+        CHECK(count_symbol(g5, "k_quma_lm4_g32_nt5")   == 1,  "10a: Target N=5 uses k_quma_lm4_g32_nt5");
+
+        int n_vp_s8 = 0, n_vp_s10 = 0;
+        for (const auto & r : g1) {
+            if (r.symbol == QUMA_K_FWHT256_QUANT && r.kernargs.size() == sizeof(QumaFwhtQuantArgs)) {
+                QumaFwhtQuantArgs fa{}; std::memcpy(&fa, r.kernargs.data(), sizeof(fa));
+                if (std::fabs(fa.vp_scale - 1.050f) < 1e-6f) ++n_vp_s8;
+                if (std::fabs(fa.vp_scale - 1.022f) < 1e-6f) ++n_vp_s10;
+            }
+        }
+        CHECK(n_vp_s8 == 64 && n_vp_s10 == 16,
+              "10a: default VQ4D OLS vp_scale (64x S8 @ 1.050 + 16x S10 @ 1.022)!");
+
+        // Verify custom --vq4d-vp override cleanly propagates to FWHT kernargs
+        {
+            QumaEngine eng_vp;
+            QumaEngineConfig cfg_vp = cfg;
+            cfg_vp.vq4d_s8_vp  = 1.055f;
+            cfg_vp.vq4d_s10_vp = 1.028f;
+            CHECK(eng_vp.init(mock, tmp_p9, nullptr, cfg_vp), "10a custom --vq4d-vp init");
+            CHECK(eng_vp.build_step_graph(1, false), "10a custom --vq4d-vp build graph");
+            const auto & g_vp = mock.graph_logs.at(mock.total_graphs_made);
+            int c8 = 0, c10 = 0;
+            for (const auto & r : g_vp) {
+                if (r.symbol == QUMA_K_FWHT256_QUANT && r.kernargs.size() == sizeof(QumaFwhtQuantArgs)) {
+                    QumaFwhtQuantArgs fa{}; std::memcpy(&fa, r.kernargs.data(), sizeof(fa));
+                    if (std::fabs(fa.vp_scale - 1.055f) < 1e-6f) ++c8;
+                    if (std::fabs(fa.vp_scale - 1.028f) < 1e-6f) ++c10;
+                }
+            }
+            CHECK(c8 == 64 && c10 == 16, "10a: custom --vq4d-vp 1.055,1.028 override exact!");
+            eng_vp.shutdown();
+        }
+
+        // Draft a block -> verify DFlash2 graph uses k_quma_lm4_g32_nt4 + ring_mask=2047u + non-null draft_k/v!
+        QumaDraftTree dt{};
+        CHECK(eng.dflash_draft_block(10, 4, dt), "10a dflash_draft_block(K=4) with LM4_i8");
+        bool saw_df2_lm4 = false, saw_df2_ring = false;
+        for (const auto & kv : mock.graph_logs) {
+            if (count_symbol(kv.second, "k_quma_lm4_g32_nt4") == 1) saw_df2_lm4 = true;
+            int n_qk_ring = 0, n_gqa_ring = 0;
+            for (const auto & r : kv.second) {
+                if (r.symbol == QUMA_K_DF2_QK_NORM_ROPE_KV) {
+                    QumaDf2QkRopeKvArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                    if (a.is_inject == 0u && a.ring_mask == 2047u && a.draft_k_va && a.draft_v_va) ++n_qk_ring;
+                }
+                if (r.symbol == QUMA_K_DF2_GQA_ATTN) {
+                    QumaDf2GqaArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                    if (a.ring_mask == 2047u && a.draft_k_va && a.draft_v_va) ++n_gqa_ring;
+                }
+            }
+            if (n_qk_ring == 5 && n_gqa_ring == 5) saw_df2_ring = true;
+        }
+        CHECK(saw_df2_lm4,  "10a: DFlash2 K=4 draft graph dispatches k_quma_lm4_g32_nt4");
+        CHECK(saw_df2_ring, "10a: DFlash2 draft graph uses ring_mask=2047u + non-null 40KiB draft_k/v");
+
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "10a clean shutdown");
+        std::printf("[PASS] 10a Alg-1 (12/28 GU + 4/36 DN VQ4D, OLS vp=1.050/1.022 + --vq4d-vp) & Alg-3 (LM4_i8 Target+DF2) & 2048 Ring verified!\n");
+    }
+
+    // 10b: Alg-5 (N=64 Batch Prefill + Static prefill_chunk_graph_ + Async Double-Buffer + Inlined DF2 Inject + BATCH==SEQ)
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const int32_t pos = (N == 1u) ? kv_pos : mock.last_positions()[t];
+                const int32_t pred = target_seq_tok(pos);
+                top1[t] = pred;
+                lg[(size_t) t * V + (size_t) pred] = 10.0f;
+            }
+        };
+        QumaEngine eng;
+        QumaEngineConfig cfg{};
+        cfg.max_ctx       = 4096;
+        cfg.dflash_len    = 4;
+        cfg.prefill_chunk = 64;
+        CHECK(eng.init(mock, tmp_p9, nullptr, cfg), "10b init Alg-5 N=64");
+        CHECK(eng.prefill_64_active(), "10b prefill_64_active() == true");
+        CHECK(eng.load_dflash(tmp_qdf_w8), "10b load_dflash W8");
+
+        // Test 3 prompt lengths: 140 (64+64+12), 133 (64+64+5), and 64 (exact 64)
+        for (int plen : { 140, 133, 64 }) {
+            std::vector<int32_t> p(plen);
+            for (int i = 0; i < plen; ++i) p[i] = 10 + (i % 200);
+            int32_t ft = -1;
+            std::vector<float> logits;
+            CHECK(eng.prefill(p, ft, &logits, nullptr, true), "10b N=64 prefill succeeds");
+            CHECK(eng.kv_len() == plen && eng.dflash_kv_len() == plen, "10b kv_len == df2_kv_ctx == plen");
+            CHECK(ft == target_seq_tok(plen - 1), "10b last-token argmax exact across N=64 + tail");
+        }
+        CHECK(eng.has_prefill_chunk_graph(), "10b reusable static prefill_chunk_graph_ built");
+        CHECK(mock.total_graphs_made == 1, "10b ONLY 1 prefill_chunk_graph_ created & reused across all N=64 chunks!");
+
+        // Inspect baked prefill_chunk_graph_ (id == 1)
+        const auto & pfg = mock.graph_logs.at(1);
+        CHECK(count_symbol(pfg, QUMA_K_DENSE_W4_G32_PREFILL)      > 200, "10b: L2-tiled W4 Prefill GEMM used across 40L");
+        CHECK(count_symbol(pfg, QUMA_K_DENSE_W8_G32_PREFILL)      == 6,  "10b: 6x W8 Prefill GEMM for inlined N=64 DF2 inject");
+        CHECK(count_symbol(pfg, QUMA_K_HC_UP_PRE_PREFILL)         == 80, "10b: 80x hc_up_pre_prefill");
+        CHECK(count_symbol(pfg, QUMA_K_MATVEC_F16_PREFILL)        == 40, "10b: 40x router matvec_f16_prefill");
+        CHECK(count_symbol(pfg, QUMA_K_ROUTER_TOPK_DEDUP_PREFILL) == 40, "10b: 40x router_topk_dedup_prefill");
+        CHECK(count_symbol(pfg, QUMA_K_QSA_FA2_PREFILL)           == 10, "10b: 10x Wave64 QSA FA2 Prefill");
+        CHECK(count_symbol(pfg, QUMA_K_MOE_GU_VQ4D_S10_PREFILL)   == 12, "10b: 12x VQ4D-S10 GU Prefill");
+        CHECK(count_symbol(pfg, QUMA_K_MOE_GU_VQ4D_S8_PREFILL)    == 28, "10b: 28x VQ4D-S8 GU Prefill");
+        CHECK(count_symbol(pfg, QUMA_K_MOE_DN_VQ4D_S10_PREFILL)   == 4,  "10b: 4x VQ4D-S10 DN Prefill");
+        CHECK(count_symbol(pfg, QUMA_K_MOE_DN_VQ4D_S8_PREFILL)    == 36, "10b: 36x VQ4D-S8 DN Prefill");
+        CHECK(count_symbol(pfg, QUMA_K_DF2_QK_NORM_ROPE_KV)       == 5,  "10b: 5x inlined N=64 DF2 KV ring inject");
+        int n_pf_chunk16 = 0, n_pf_linear = 0;
+        for (const auto & r : pfg) {
+            if (r.symbol == QUMA_K_DENSE_W4_G32_PREFILL) {
+                QumaPrefillDenseArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                const bool expect_c16 = (a.M == 256u && a.K == 8192u) || (a.M == 1024u && a.K == 2048u);
+                CHECK(a.flags == (expect_c16 ? 1u : 0u),
+                      "10b: hc_down(256x8192) & shexp_gu(1024x2048) MUST set flags=1u (16-grp 0-ULP acc), others 0u");
+                if (a.flags == 1u) ++n_pf_chunk16; else ++n_pf_linear;
+            }
+            if (r.symbol == QUMA_K_QSA_FA2_PREFILL) {
+                CHECK(r.gx == 32u && r.gy == 4u && r.bx == 256u, "10b: QSA FA2 grid=(32,4,1),bx=256");
+            }
+            if (r.symbol == QUMA_K_DF2_QK_NORM_ROPE_KV) {
+                QumaDf2QkRopeKvArgs a{}; std::memcpy(&a, r.kernargs.data(), sizeof(a));
+                CHECK(a.is_inject == 1u && a.kv_imm == -1 && a.ring_mask == 2047u && a.N == 64u,
+                      "10b: inlined N=64 DF2 inject uses kv_imm=-1, ring_mask=2047u, N=64");
+            }
+        }
+        CHECK(n_pf_chunk16 == 120 && n_pf_linear > 100,
+              "10b: exact 120x flags=1u (80 hc_down + 40 shexp_gu) hierarchical acc dispatches");
+
+        // Verify N=64 BATCH == N=1 SEQ determinism on 70-token prompt!
+        std::vector<int32_t> p70(70);
+        for (int i = 0; i < 70; ++i) p70[i] = 15 + (i % 180);
+        int det_diff = -99; float bs_diff = -1.0f;
+        CHECK(eng.verify_determinism(p70, 8, det_diff, bs_diff), "10b N=64 vs N=1 verify_determinism PASS");
+        CHECK(det_diff == -1 && bs_diff == 0.0f, "10b N=64 BATCH == N=1 SEQ 0.000000");
+
+        eng.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "10b clean shutdown");
+
+        // Verify --prefill-chunk 8 A/B switch cleanly disables N=64 path
+        QumaEngine eng8;
+        QumaEngineConfig cfg8{}; cfg8.prefill_chunk = 8;
+        CHECK(eng8.init(mock, tmp_p9, nullptr, cfg8), "10b init chunk=8 A/B");
+        CHECK(!eng8.prefill_64_active(), "10b --prefill-chunk 8 disables N=64 path");
+        eng8.shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0, "10b chunk=8 clean shutdown");
+        std::printf("[PASS] 10b Alg-5 N=64 Prefill (%zu pkts/graph, 1 reused graph, inlined DF2 inject, N=64==N=1, chunk=8 A/B)!\n",
+                    pfg.size());
+    }
+
+    // 10c: Alg-6 (Ring Wrap > 2048 + Unbiased bypass_ema + 16-Step decode1_df2_graph_ + 2-Round Re-Probe & Recovery + A/B)
+    {
+        // Threshold calibration check
+        {
+            QumaMockBackend mock;
+            QumaEngine eng;
+            QumaEngineConfig cfg{};
+            CHECK(eng.init(mock, tmp_p9, nullptr, cfg), "10c thresh init");
+            CHECK(std::fabs(eng.dflash_bypass_threshold(2, false) - 1.60f) < 1e-5f, "Chain K=2 thresh == 1.60");
+            CHECK(std::fabs(eng.dflash_bypass_threshold(4, true)  - 1.90f) < 1e-5f, "Tree K=4 thresh == 1.90");
+            CHECK(std::fabs(eng.dflash_bypass_threshold(6, true)  - 2.25f) < 1e-5f, "Tree K=6 thresh == 2.25");
+            eng.shutdown();
+        }
+
+        // Case 1: Adversarial 0% accept -> 4 warmup + 16x decode1_df2_graph_ + 2 reprobe + next bypass -> first_diff=-1!
+        {
+            QumaMockBackend mock;
+            mock.oracle = [&](bool, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+                for (uint32_t t = 0; t < N; ++t) {
+                    const int32_t pos = (N == 1u) ? kv_pos : mock.last_positions()[t];
+                    const int32_t pred = target_seq_tok(pos);
+                    top1[t] = pred;
+                    lg[(size_t) t * V + (size_t) pred] = 10.0f;
+                }
+            };
+            mock.df2_oracle = [&](int32_t, uint32_t A, uint32_t, int32_t * out_ids, float * out_vals) {
+                for (uint32_t p = 0; p < A; ++p) {
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        out_ids[p * 16 + j]  = 11 + (int32_t) j; // Never in [100..219] -> 0% accept!
+                        out_vals[p * 16 + j] = 10.0f - 0.1f * (float) j;
+                    }
+                }
+            };
+            QumaEngine eng;
+            QumaEngineConfig cfg{};
+            cfg.max_ctx       = 2200;
+            cfg.dflash_len    = 4;
+            cfg.dflash_tree   = true;
+            cfg.dflash_bypass = true;
+            CHECK(eng.init(mock, tmp_p9, nullptr, cfg), "10c init adversarial bypass");
+            CHECK(eng.load_dflash(tmp_qdf_w8), "10c load_dflash W8");
+
+            // Also test circular ring wrap past 2048! (2055-token prompt -> df2_kv_ctx == 2055 > 2048!)
+            std::vector<int32_t> long_p(2055, 25);
+            int first_diff = -99;
+            QumaGenStats b1{}, sp{};
+            CHECK(eng.verify_speculative_parity(long_p, 28, 0, first_diff, &b1, &sp), "10c adversarial bypass + >2048 wrap parity");
+            CHECK(first_diff == -1, "10c adversarial bypass + >2048 ring wrap MUST be 100% lossless (first_diff == -1)!");
+            CHECK(eng.has_decode1_df2_graph(), "10c single-doorbell decode1_df2_graph_ built!");
+            CHECK(sp.spec_rounds == 6, "10c exact 4 warmup + 2 reprobe rounds before 2nd bypass!");
+            CHECK(sp.spec_b1_bypasses >= 20, "10c triggered 16-step bypass + re-entered bypass after failed reprobe!");
+            CHECK(eng.dflash_kv_len() == eng.kv_len() && eng.dflash_kv_len() > 2080,
+                  "10c 0-hole df2_kv_ctx == kv_len invariant preserved across >2048 wrap & bypass!");
+
+            // Verify --no-dflash-bypass disables bypass cleanly
+            QumaEngine eng_nb;
+            cfg.dflash_bypass = false;
+            CHECK(eng_nb.init(mock, tmp_p9, nullptr, cfg), "10c init --no-dflash-bypass");
+            CHECK(eng_nb.load_dflash(tmp_qdf_w8), "10c load_dflash --no-dflash-bypass");
+            std::vector<int32_t> out_nb;
+            QumaGenStats nb_st{};
+            CHECK(eng_nb.generate(test_prompt, 24, 0.0f, 0, out_nb, &nb_st), "10c --no-dflash-bypass generate");
+            CHECK(nb_st.spec_b1_bypasses == 0, "10c --no-dflash-bypass has 0 bypasses");
+
+            eng_nb.shutdown();
+            eng.shutdown();
+            CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "10c adv clean shutdown");
+            std::printf("[PASS] 10c-1 Alg-6 Ring>2048 + Unbiased Bypass: rounds=%d (4+2), bypasses=%d, first_diff=%d, kv=%d!\n",
+                        sp.spec_rounds, sp.spec_b1_bypasses, first_diff, 2055 + 27);
+        }
+
+        // Case 2: Regime Transition Recovery (0% accept -> 16-step bypass -> 2-round reprobe recovers 100% accept!)
+        {
+            QumaMockBackend mock;
+            mock.oracle = [&](bool, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+                for (uint32_t t = 0; t < N; ++t) {
+                    const int32_t pos = (N == 1u) ? kv_pos : mock.last_positions()[t];
+                    const int32_t pred = target_seq_tok(pos);
+                    top1[t] = pred;
+                    lg[(size_t) t * V + (size_t) pred] = 10.0f;
+                }
+            };
+            mock.df2_oracle = [&](int32_t kv_pos, uint32_t A, uint32_t V, int32_t * out_ids, float * out_vals) {
+                const bool high_acc_phase = (kv_pos >= 25); // Transitions from high-entropy prose -> code at pos 25!
+                for (uint32_t p = 0; p < A; ++p) {
+                    const int32_t want = high_acc_phase ? target_seq_tok(kv_pos + (int32_t) p) : 11;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        out_ids[p * 16 + j]  = (j == 0u) ? want : (int32_t)((want + (int32_t) j + 1) % (int32_t) V);
+                        out_vals[p * 16 + j] = (j == 0u) ? 12.0f : (4.0f - 0.1f * (float) j);
+                    }
+                }
+            };
+            QumaEngine eng;
+            QumaEngineConfig cfg{};
+            cfg.dflash_len    = 4;
+            cfg.dflash_tree   = false;
+            cfg.dflash_bypass = true;
+            CHECK(eng.init(mock, tmp_p9, nullptr, cfg), "10c-2 init recovery");
+            CHECK(eng.load_dflash(tmp_qdf_w8), "10c-2 load_dflash");
+            int first_diff = -99;
+            QumaGenStats b1{}, sp{};
+            CHECK(eng.verify_speculative_parity(test_prompt, 40, 0, first_diff, &b1, &sp), "10c-2 recovery parity PASS");
+            CHECK(first_diff == -1, "10c-2 recovery MUST be 100% lossless");
+            CHECK(sp.spec_b1_bypasses == 16, "10c-2 executed exactly 16 bypass steps then recovered via 2-round reprobe!");
+            CHECK(sp.spec_accepted >= 12 && sp.final_ema_acc >= 2.5, "10c-2 resumed high-speed DFlash2 after recovery!");
+            eng.shutdown();
+            CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "10c-2 clean shutdown");
+            std::printf("[PASS] 10c-2 Alg-6 Re-Probe Recovery: bypasses=%d, recovered accepted=%d/%d, final_ema=%.2f, first_diff=%d!\n",
+                        sp.spec_b1_bypasses, sp.spec_accepted, sp.spec_drafted, sp.final_ema_acc, first_diff);
+        }
+    }
+    std::remove(tmp_p9);
 
     std::remove(tmp_m3);
     std::remove(tmp_m4);

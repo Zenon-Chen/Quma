@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Quma-5800H — Bare-Metal gfx90c (GCN5 Wave64) GEMV, Split-K & MoE Kernel Suite (Phase 6 Medium Low-Bit MoE + DFlash2 + x8 SMEM)
-// Ownership: ALL 64 GEMV / Split-K / MoE kernels declared in include/quma_kernel_abi.h:
-//   - k_quma_dense_w4_g32_nt{1..8}               (8 symbols:  W4A16_G32_SOA Dense & lm_head, s_load_x8, 0 LDS)
-//   - k_quma_dense_w4_sk{4,16}_nt{1..8}          (16 symbols: Narrow-M Split-K W4A16_G32_SOA, s_load_x8, 0 LDS)
-//   - k_quma_dense_w8_g32_nt{1..8}               (8 symbols:  W8A16_G32_SOA DFlash2 Dense, v_perm_b32 + s_load_x8, 0 LDS)
-//   - k_quma_matvec_f16_sk{1,4,8}_nt{1..8}       (24 symbols: Row-major F16 MatVec & Split-K, 1 row/Wave64, 0 LDS)
-//   - k_quma_moe_{gu,dn}_{w4g64,4abm,4a_exact,base5}_dedup (8 symbols: Deduplicated 256-expert MoE, ALL 4 formats s_load_x8 + prefetch!)
+// Quma-5800H — Bare-Metal gfx90c (GCN5 Wave64) GEMV, Split-K, MoE & Prefill Kernel Suite (Phase 9B)
+// Ownership: ALL 92 GEMV / Split-K / MoE / Prefill kernels declared in include/quma_kernel_abi.h:
+//   - k_quma_dense_w4_g32_nt{1..8}                       (8 symbols:  W4A16_G32_SOA Dense & lm_head, s_load_x8, 0 LDS)
+//   - k_quma_dense_w4_sk{4,16}_nt{1..8}                  (16 symbols: Narrow-M Split-K W4A16_G32_SOA, s_load_x8, 0 LDS)
+//   - k_quma_dense_w8_g32_nt{1..8}                       (8 symbols:  W8A16_G32_SOA DFlash2 Dense, v_perm_b32 + s_load_x8, 0 LDS)
+//   - k_quma_lm4_g32_nt{1..8}                            (8 symbols:  Alg-3 LM4_i8 Non-Uniform 4b lm_head, 1 KiB half2 LDS)
+//   - k_quma_matvec_f16_sk{1,4,8}_nt{1..8}               (24 symbols: Row-major F16 MatVec & Split-K, 1 row/Wave64, 0 LDS)
+//   - k_quma_gdn_ba_fused                                (1 symbol:   Alg-4 Stage 1 Fused GDN beta/alpha + sigmoid/exp-softplus, N=1..64)
+//   - k_quma_dense_{w4,w8}_g32_prefill, matvec_f16_prefill (3 symbols: Alg-5 L2-Tiled N<=64 Batch Prefill Dense & MatVec, no SLC)
+//   - k_quma_moe_{gu,dn}_{w4g64,4abm,4a_exact,base5,vq4d_s8,vq4d_s10}_dedup   (12 symbols: Deduplicated Decode/Verify MoE, SLC)
+//   - k_quma_moe_{gu,dn}_{w4g64,4abm,4a_exact,base5,vq4d_s8,vq4d_s10}_prefill (12 symbols: Alg-5 L2-Cached N<=64 Batch Prefill MoE)
 //
 // Locked Hardware & ABI Rules (AMD Cezanne Vega 8 gfx90c, GCN5, 8 CU, Wave64, 47.54 GB/s DDR4-3200):
 //   1. 1-SGPR Constant-Bus Safe: hoisted VGPR constants -> true v_and_or_b32, v_perm_b32 & v_pk_fma_f16 (0 split ops).
@@ -46,24 +50,97 @@ typedef float    f32x4_t    __attribute__((ext_vector_type(4)));
 #define Q_CONST(T)     const T __attribute__((address_space(4))) *
 
 // ============================================================================
-// GCN5 Hardware Intrinsics: SLC Streaming Loads, Pipelined SMEM, 1-SGPR Helpers
+// GCN5 Hardware Intrinsics: Optional-SLC Weight Loads, Pipelined SMEM, 1-SGPR Helpers
 // ============================================================================
-static __device__ __forceinline__ u32x4_t load_u4_slc(Q_CGLOBAL(u32x4_t) p) {
-    return __builtin_nontemporal_load(p);
+template <bool USE_SLC>
+static __device__ __forceinline__ u32x4_t load_u4_opt(Q_CGLOBAL(u32x4_t) p) {
+    if constexpr (USE_SLC) return __builtin_nontemporal_load(p);
+    else return *p;
 }
 
-static __device__ __forceinline__ u32x2_t load_u2_slc(Q_CGLOBAL(u32x2_t) p) {
-    return __builtin_nontemporal_load(p);
+template <bool USE_SLC>
+static __device__ __forceinline__ u32x2_t load_u2_opt(Q_CGLOBAL(u32x2_t) p) {
+    if constexpr (USE_SLC) return __builtin_nontemporal_load(p);
+    else return *p;
 }
 
-static __device__ __forceinline__ uint64_t load_u64_slc(Q_CGLOBAL(uint64_t) p) {
-    return __builtin_nontemporal_load(p);
+template <bool USE_SLC>
+static __device__ __forceinline__ uint32_t load_u32_opt(Q_CGLOBAL(uint32_t) p) {
+    if constexpr (USE_SLC) return __builtin_nontemporal_load(p);
+    else return *p;
+}
+
+template <bool USE_SLC>
+static __device__ __forceinline__ uint64_t load_u64_opt(Q_CGLOBAL(uint64_t) p) {
+    if constexpr (USE_SLC) return __builtin_nontemporal_load(p);
+    else return *p;
 }
 
 // Keep prefetched FP16 scale as raw _Float16 so v_cvt_f32_f16 does NOT force an early vmcnt wait!
-static __device__ __forceinline__ _Float16 load_h16_slc(Q_CGLOBAL(_Float16) p) {
-    return __builtin_nontemporal_load(p);
+template <bool USE_SLC>
+static __device__ __forceinline__ _Float16 load_h16_opt(Q_CGLOBAL(_Float16) p) {
+    if constexpr (USE_SLC) return __builtin_nontemporal_load(p);
+    else return *p;
 }
+
+static __device__ __forceinline__ u32x4_t load_u4_slc(Q_CGLOBAL(u32x4_t) p) {
+    return load_u4_opt<true>(p);
+}
+
+static __device__ __forceinline__ u32x2_t load_u2_slc(Q_CGLOBAL(u32x2_t) p) {
+    return load_u2_opt<true>(p);
+}
+
+static __device__ __forceinline__ _Float16 load_h16_slc(Q_CGLOBAL(_Float16) p) {
+    return load_h16_opt<true>(p);
+}
+
+static __device__ __forceinline__ uint32_t gcn5_lshl_or_b32(uint32_t a, uint32_t sh, uint32_t b) {
+    uint32_t d;
+    asm("v_lshl_or_b32 %0, %1, %2, %3" : "=v"(d) : "v"(a), "i"(sh), "v"(b));
+    return d;
+}
+
+// ============================================================================
+// Phase 9B Bit-Exact Gaussian Codebooks (Aligned 100% with gaussian_codebooks.json & quma_convert.py)
+// ============================================================================
+// Alg-3 LM4_i8: 16 exact FP16 integers {-127,-96,-75,-58,-44,-30,-18,-6, 6,18,30,44,58,75,96,127}
+static constexpr uint16_t kLm4H16[16] = {
+    0xD7F0u, 0xD600u, 0xD4B0u, 0xD340u, 0xD180u, 0xCF80u, 0xCC80u, 0xC600u,
+    0x4600u, 0x4C80u, 0x4F80u, 0x5180u, 0x5340u, 0x54B0u, 0x5600u, 0x57F0u,
+};
+
+// Alg-1 VQ4D-S8: 16 positive 4D integer prototypes packed as (h0,h1) & (h2,h3), outer *(1/121.0f)
+static constexpr uint32_t kVq4dS8PosLo[16] = {
+    0x4C8053C0u, 0x4E004E00u, 0x4F405500u, 0x4F804F80u, 0x57604F80u, 0x55004F80u, 0x55204F80u, 0x4FC04FC0u,
+    0x4F805750u, 0x4DC04DC0u, 0x55F05610u, 0x4CC04CC0u, 0x4FC05000u, 0x53A053A0u, 0x4F805510u, 0x53C04C80u,
+};
+static constexpr uint32_t kVq4dS8PosHi[16] = {
+    0x4E404E00u, 0x53E04E00u, 0x4F805500u, 0x57804F80u, 0x4F404F40u, 0x4FC05510u, 0x55205000u, 0x4FC05790u,
+    0x4F404F40u, 0x4E005400u, 0x51405160u, 0x4CC04CC0u, 0x55105510u, 0x4E404E40u, 0x55204F80u, 0x4E404E00u,
+};
+
+// Alg-1 VQ4D-S10: 64 positive 4D integer prototypes packed as (h0,h1) & (h2,h3), outer *(1/121.0f)
+static constexpr uint32_t kVq4dS10PosLo[64] = {
+    0x51805100u, 0x53A05120u, 0x4C405590u, 0x4B005040u, 0x50604A00u, 0x53E04B00u, 0x4CC056E0u, 0x4C805540u,
+    0x55E04DC0u, 0x4A804980u, 0x50605140u, 0x4E0052E0u, 0x4A004980u, 0x54304A00u, 0x4A8053C0u, 0x52E04A80u,
+    0x4C004B80u, 0x510050E0u, 0x4EC052E0u, 0x4F804900u, 0x54004D80u, 0x50805100u, 0x57904F80u, 0x49805180u,
+    0x4B805240u, 0x51404A00u, 0x4EC04D00u, 0x50205020u, 0x4B804B00u, 0x4D004EC0u, 0x54B05320u, 0x51A04B00u,
+    0x49805160u, 0x4B005320u, 0x50A04B00u, 0x4B8051A0u, 0x53E05650u, 0x4D004C00u, 0x4C804C40u, 0x4C405420u,
+    0x51805490u, 0x4A804A80u, 0x55905410u, 0x49004B00u, 0x55904C40u, 0x54104B80u, 0x4C804B00u, 0x512053A0u,
+    0x4F005650u, 0x4F0054C0u, 0x4B004B80u, 0x54B05400u, 0x55804C40u, 0x50C050C0u, 0x53C05100u, 0x4B8054C0u,
+    0x4A0050A0u, 0x52204B00u, 0x54305440u, 0x49804980u, 0x4A004FC0u, 0x52405450u, 0x545050C0u, 0x53E04DC0u,
+};
+static constexpr uint32_t kVq4dS10PosHi[64] = {
+    0x51205420u, 0x4A005160u, 0x52604B80u, 0x4A0050A0u, 0x50604A80u, 0x51004B00u, 0x4CC04E80u, 0x4C805450u,
+    0x4D8053E0u, 0x50005060u, 0x498053C0u, 0x4E4056B0u, 0x51C04900u, 0x4C805140u, 0x4B805100u, 0x4A004B00u,
+    0x54F04A80u, 0x51E04980u, 0x561053E0u, 0x49804A00u, 0x4E805670u, 0x4F005020u, 0x4F004E40u, 0x4C405450u,
+    0x53405490u, 0x51405140u, 0x54205630u, 0x4A004A00u, 0x53405360u, 0x57104CC0u, 0x54604C00u, 0x54304B80u,
+    0x4A004A00u, 0x50C04B00u, 0x4A0050E0u, 0x54504C00u, 0x4DC04D80u, 0x55B052C0u, 0x4C005620u, 0x52405140u,
+    0x4C805140u, 0x4A005360u, 0x4CC04D40u, 0x4B004900u, 0x53A04D80u, 0x540053A0u, 0x50605470u, 0x4A004B00u,
+    0x53205380u, 0x55A04CC0u, 0x53804FC0u, 0x538053A0u, 0x4C004C00u, 0x543050E0u, 0x4C004A00u, 0x4B004A80u,
+    0x51005140u, 0x4C005450u, 0x4CC054C0u, 0x49004FC0u, 0x50804A80u, 0x51804C40u, 0x51205000u, 0x56404E40u,
+};
 
 // Non-volatile address-pinned AS(4) SMEM loaders:
 //   - Pinning the pointer register prevents LLVM IR LoadStoreVectorizer from merging across u steps
@@ -303,6 +380,317 @@ static __device__ __forceinline__ void dense_w4_g32_impl(QumaDenseW4Args a) {
 }
 
 // ============================================================================
+// 1B. Alg-3 LM4_i8 Non-Uniform 4-bit Gaussian lm_head (NT = 1..8, 1 KiB LDS, BX = 64)
+//     Cold-Pool #227 Winner: 46.5 GB/s (+0.00 ms vs W4A16_G32!) + +1.34 dB SQNR @ +0 B!
+//     Byte layout: byte b = (q_odd << 4) | q_even -> identical byte stride to W4A16_G32!
+//     s_lm4_h2[256] = 1024 B (2 x 512 B, 32-bit aligned ds_read_b32), outer *(1.0f / 127.0f).
+// ============================================================================
+template <int NT>
+static __device__ __forceinline__ void lm4_step_pair_u8(
+        const uint32_t *s_lm4_h2,
+        uint32_t pk0, uint32_t pk1,
+        Q_CONST(u32x8_t) xg_u8,
+        uint32_t k_u8,
+        half2_t (&acc_h)[NT]) {
+    auto unpack_lds = [&](uint32_t pk, half2_t &w01, half2_t &w23, half2_t &w45, half2_t &w67) {
+        w01 = u32_to_h2(s_lm4_h2[ pk        & 0xFFu]);
+        w23 = u32_to_h2(s_lm4_h2[(pk >> 8)  & 0xFFu]);
+        w45 = u32_to_h2(s_lm4_h2[(pk >> 16) & 0xFFu]);
+        w67 = u32_to_h2(s_lm4_h2[ pk >> 24        ]);
+    };
+
+    if constexpr (NT <= 4) {
+        u32x8_t xv[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (NT <= 3) xv[t] = *(xg_u8 + (uint64_t)t * k_u8);
+            else                   xv[t] = smem_u8_batch(xg_u8 + (uint64_t)t * k_u8);
+        }
+        half2_t w01, w23, w45, w67;
+        unpack_lds(pk0, w01, w23, w45, w67);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc_h[t] = acc_h[t] + w01 * u32_to_h2(xv[t][0]);
+            acc_h[t] = acc_h[t] + w23 * u32_to_h2(xv[t][1]);
+            acc_h[t] = acc_h[t] + w45 * u32_to_h2(xv[t][2]);
+            acc_h[t] = acc_h[t] + w67 * u32_to_h2(xv[t][3]);
+        }
+        unpack_lds(pk1, w01, w23, w45, w67);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc_h[t] = acc_h[t] + w01 * u32_to_h2(xv[t][4]);
+            acc_h[t] = acc_h[t] + w23 * u32_to_h2(xv[t][5]);
+            acc_h[t] = acc_h[t] + w45 * u32_to_h2(xv[t][6]);
+            acc_h[t] = acc_h[t] + w67 * u32_to_h2(xv[t][7]);
+        }
+        if constexpr (NT >= 4) __builtin_amdgcn_sched_barrier(0);
+    } else {
+        Q_CONST(u32x4_t) x_u4_lo = (Q_CONST(u32x4_t))xg_u8;
+        const uint32_t k_u4 = k_u8 << 1;
+
+        auto run_half = [&](Q_CONST(u32x4_t) xb, half2_t w0, half2_t w1, half2_t w2, half2_t w3) {
+            asm volatile("" : "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3));
+            u32x4_t xv0[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) xv0[t] = smem_u4_batch(xb + (uint64_t)t * k_u4);
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                acc_h[t] = acc_h[t] + w0 * u32_to_h2(xv0[t][0]);
+                acc_h[t] = acc_h[t] + w1 * u32_to_h2(xv0[t][1]);
+                acc_h[t] = acc_h[t] + w2 * u32_to_h2(xv0[t][2]);
+                acc_h[t] = acc_h[t] + w3 * u32_to_h2(xv0[t][3]);
+            }
+            asm volatile("" : "+v"(acc_h[0]), "+v"(acc_h[1]), "+v"(acc_h[2]), "+v"(acc_h[3]));
+            __builtin_amdgcn_sched_barrier(0);
+            u32x4_t xv1[NT - 4];
+            #pragma unroll
+            for (int t = 4; t < NT; ++t) xv1[t - 4] = smem_u4_batch(xb + (uint64_t)t * k_u4);
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int t = 4; t < NT; ++t) {
+                acc_h[t] = acc_h[t] + w0 * u32_to_h2(xv1[t - 4][0]);
+                acc_h[t] = acc_h[t] + w1 * u32_to_h2(xv1[t - 4][1]);
+                acc_h[t] = acc_h[t] + w2 * u32_to_h2(xv1[t - 4][2]);
+                acc_h[t] = acc_h[t] + w3 * u32_to_h2(xv1[t - 4][3]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        };
+
+        half2_t w0, w1, w2, w3;
+        unpack_lds(pk0, w0, w1, w2, w3);
+        run_half(x_u4_lo,      w0, w1, w2, w3);
+        unpack_lds(pk1, w0, w1, w2, w3);
+        run_half(x_u4_lo + 1u, w0, w1, w2, w3);
+    }
+}
+
+template <int NT>
+static __device__ __forceinline__ void lm4_g32_impl(QumaDenseW4Args a) {
+    const uint32_t tid = threadIdx.x; // 0..63
+    __shared__ uint32_t s_lm4_h2[256]; // Exact 1024 B (2 x 512 B, 32-bit aligned)
+    #pragma unroll
+    for (uint32_t i = tid; i < 256u; i += 64u) {
+        s_lm4_h2[i] = (uint32_t)kLm4H16[i & 15u] | ((uint32_t)kLm4H16[i >> 4] << 16);
+    }
+    __syncthreads();
+
+    const uint32_t row = blockIdx.x * 64u + tid;
+    if (row >= a.M) return;
+
+    const uint32_t m_blk = row >> 6;
+    const uint32_t lane  = row & 63u;
+    const uint32_t n_grp = a.K >> 5;
+    const uint32_t k_u8  = a.K >> 4;
+
+    Q_CGLOBAL(u32x4_t)  w_qs = (Q_CGLOBAL(u32x4_t))a.w_qs_va  + ((uint64_t)m_blk * n_grp) * 64u + lane;
+    Q_CGLOBAL(_Float16) w_sc = (Q_CGLOBAL(_Float16))a.w_sc_va + ((uint64_t)m_blk * n_grp) * 64u + lane;
+    Q_CONST(u32x8_t)    x_u8 = (Q_CONST(u32x8_t))a.x_f16_va   + (uint64_t)a.tok_off * k_u8;
+    Q_CONST(float)      x_sc = (Q_CONST(float))a.x_sc_va      + (uint64_t)a.tok_off * n_grp;
+
+    float acc_f32[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc_f32[t] = 0.0f;
+
+    if (n_grp > 0u) {
+        u32x4_t  q_next  = load_u4_slc(w_qs);
+        _Float16 dh_next = load_h16_slc(w_sc);
+
+        #pragma nounroll
+        for (uint32_t g = 0; g < n_grp; ++g) {
+            const u32x4_t  q  = q_next;
+            const _Float16 dh = dh_next;
+            if (g + 1u < n_grp) {
+                q_next  = load_u4_slc(w_qs + (uint64_t)(g + 1u) * 64u);
+                dh_next = load_h16_slc(w_sc + (uint64_t)(g + 1u) * 64u);
+            }
+
+            half2_t acc_h[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) acc_h[t] = { (_Float16)0.0f, (_Float16)0.0f };
+
+            Q_CONST(u32x8_t) xg_base = x_u8 + (uint64_t)g * 2u;
+            lm4_step_pair_u8<NT>(s_lm4_h2, q.x, q.y, xg_base + 0u, k_u8, acc_h);
+            lm4_step_pair_u8<NT>(s_lm4_h2, q.z, q.w, xg_base + 1u, k_u8, acc_h);
+
+            const float dw = (float)dh * (1.0f / 127.0f);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float xs = x_sc[(uint64_t)t * n_grp + g];
+                acc_f32[t] = __builtin_fmaf(hsum_h2(acc_h[t]), dw * xs, acc_f32[t]);
+            }
+        }
+    }
+
+    Q_GLOBAL(float) y = (Q_GLOBAL(float))a.y_f32_va;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        y[(uint64_t)(a.tok_off + t) * a.M + row] = acc_f32[t];
+    }
+}
+
+// ============================================================================
+// 1C. Alg-5 L2-Tiled Batch Prefill W4A16_G32 (N <= 64, NO SLC, 8x L2 Weight Reuse!)
+//     Grid: ((N + 7) / 8, M / 64, 1), Block: (64, 1, 1)
+//     - flags & 1u == 0: flat FP32 acc -> 0.0 ULP bit-exact vs k_quma_dense_w4_g32_nt1..8
+//     - flags & 1u == 1: 16-group hierarchical FP32 acc via 2 KiB bank-conflict-free,
+//       0-barrier per-lane s_hier[8][64] -> 0.0 ULP bit-exact vs SK=16 hc_down & SK=4 shexp_gu!
+//     Hoists rem == 8 fast path OUTSIDE K-loop -> 0 spills, 6w/SIMD!
+// ============================================================================
+template <int NT, bool CLAMPED, bool HIER16>
+static __device__ __forceinline__ void dense_w4_prefill_tile(
+        QumaPrefillDenseArgs a,
+        float (&s_hier)[8][64],
+        uint32_t t_base, uint32_t rem,
+        uint32_t m_blk, uint32_t lane, uint32_t row) {
+    const uint32_t n_grp = a.K >> 5;
+    const uint32_t k_u8  = a.K >> 4;
+
+    Q_CGLOBAL(u32x4_t)  w_qs = (Q_CGLOBAL(u32x4_t))a.w_qs_va  + ((uint64_t)m_blk * n_grp) * 64u + lane;
+    Q_CGLOBAL(_Float16) w_sc = (Q_CGLOBAL(_Float16))a.w_sc_va + ((uint64_t)m_blk * n_grp) * 64u + lane;
+    Q_CONST(u32x8_t)    x_u8 = (Q_CONST(u32x8_t))a.x_f16_va   + (uint64_t)t_base * k_u8;
+    Q_CONST(float)      x_sc = (Q_CONST(float))a.x_sc_va      + (uint64_t)t_base * n_grp;
+
+    uint32_t v_magic = 0x64006400u;
+    asm volatile("" : "+v"(v_magic));
+    half2_t v_neg72 = { (_Float16)-72.0f, (_Float16)-72.0f };
+    asm volatile("" : "+v"(v_neg72));
+
+    uint32_t s_m0 = 0x000F000Fu;
+    uint32_t s_m1 = 0x00F000F0u;
+    asm volatile("" : "+s"(s_m0), "+s"(s_m1));
+    const half2_t s_neg1032 = { (_Float16)-1032.0f, (_Float16)-1032.0f };
+    const half2_t s_scale16 = { (_Float16)0.0625f,  (_Float16)0.0625f  };
+
+    float acc_f32[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc_f32[t] = 0.0f;
+
+    if constexpr (HIER16) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) s_hier[t][lane] = 0.0f;
+    }
+
+    if (n_grp > 0u) {
+        u32x4_t  q_next  = load_u4_opt<false>(w_qs);
+        _Float16 dh_next = load_h16_opt<false>(w_sc);
+
+        #pragma nounroll
+        for (uint32_t g = 0; g < n_grp; ++g) {
+            const u32x4_t  q  = q_next;
+            const _Float16 dh = dh_next;
+            if (g + 1u < n_grp) {
+                q_next  = load_u4_opt<false>(w_qs + (uint64_t)(g + 1u) * 64u);
+                dh_next = load_h16_opt<false>(w_sc + (uint64_t)(g + 1u) * 64u);
+            }
+
+            half2_t acc_h[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) acc_h[t] = { (_Float16)0.0f, (_Float16)0.0f };
+
+            Q_CONST(u32x8_t) xg_base = x_u8 + (uint64_t)g * 2u;
+            if constexpr (!CLAMPED) {
+                w4_step_pair_u8<NT, HIER16>(q.x, q.y, xg_base + 0u, k_u8, s_m0, s_m1, v_magic, s_neg1032, s_scale16, v_neg72, acc_h);
+                w4_step_pair_u8<NT, HIER16>(q.z, q.w, xg_base + 1u, k_u8, s_m0, s_m1, v_magic, s_neg1032, s_scale16, v_neg72, acc_h);
+            } else {
+                // NT <= 4 clamped tail: zero OOB, <= 28 VGPR / ~68 SGPR -> 0 spills!
+                auto step_c4 = [&](uint32_t pk0, uint32_t pk1, Q_CONST(u32x8_t) xb) {
+                    u32x8_t xv[NT];
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const uint32_t tc = ((uint32_t)t < rem) ? (uint32_t)t : 0u;
+                        xv[t] = smem_u8_batch(xb + (uint64_t)tc * k_u8);
+                    }
+                    half2_t w01, w23, w45, w67;
+                    unpack_w4_8(pk0, s_m0, s_m1, v_magic, s_neg1032, s_scale16, v_neg72, w01, w23, w45, w67);
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        acc_h[t] = acc_h[t] + w01 * u32_to_h2(xv[t][0]);
+                        acc_h[t] = acc_h[t] + w23 * u32_to_h2(xv[t][1]);
+                        acc_h[t] = acc_h[t] + w45 * u32_to_h2(xv[t][2]);
+                        acc_h[t] = acc_h[t] + w67 * u32_to_h2(xv[t][3]);
+                    }
+                    unpack_w4_8(pk1, s_m0, s_m1, v_magic, s_neg1032, s_scale16, v_neg72, w01, w23, w45, w67);
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        acc_h[t] = acc_h[t] + w01 * u32_to_h2(xv[t][4]);
+                        acc_h[t] = acc_h[t] + w23 * u32_to_h2(xv[t][5]);
+                        acc_h[t] = acc_h[t] + w45 * u32_to_h2(xv[t][6]);
+                        acc_h[t] = acc_h[t] + w67 * u32_to_h2(xv[t][7]);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                };
+                step_c4(q.x, q.y, xg_base + 0u);
+                step_c4(q.z, q.w, xg_base + 1u);
+            }
+
+            const float dw = (float)dh;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const uint32_t tc = CLAMPED ? (((uint32_t)t < rem) ? (uint32_t)t : 0u) : (uint32_t)t;
+                const float xs = x_sc[(uint64_t)tc * n_grp + g];
+                acc_f32[t] = __builtin_fmaf(hsum_h2(acc_h[t]), dw * xs, acc_f32[t]);
+            }
+
+            if constexpr (HIER16) {
+                if (((g & 15u) == 15u) || (g + 1u == n_grp)) {
+                    const uint32_t ln = row & 63u;
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        s_hier[t][ln] += acc_f32[t];
+                        acc_f32[t] = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+
+    Q_GLOBAL(float) y = (Q_GLOBAL(float))a.y_f32_va;
+    const uint32_t ln = row & 63u;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (!CLAMPED || (uint32_t)t < rem) {
+            if constexpr (HIER16) {
+                y[(uint64_t)(t_base + (uint32_t)t) * a.M + row] = (n_grp > 0u) ? s_hier[t][ln] : 0.0f;
+            } else {
+                y[(uint64_t)(t_base + (uint32_t)t) * a.M + row] = acc_f32[t];
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void dense_w4_prefill_impl(QumaPrefillDenseArgs a) {
+    __shared__ float s_hier[8][64]; // 2048 B (4 x 512 B), per-lane 0-barrier hierarchical acc!
+    const uint32_t t0 = blockIdx.x * 8u;
+    if (t0 >= a.N) return;
+    const uint32_t m_blk = blockIdx.y;
+    const uint32_t lane  = threadIdx.x;
+    const uint32_t row   = m_blk * 64u + lane;
+    if (row >= a.M) return;
+
+    const uint32_t rem = (a.N - t0 < 8u) ? (a.N - t0) : 8u;
+    if (rem == 8u) {
+        if (a.flags & 1u) {
+            dense_w4_prefill_tile<8, false, true >(a, s_hier, t0, 8u, m_blk, lane, row);
+        } else {
+            dense_w4_prefill_tile<8, false, false>(a, s_hier, t0, 8u, m_blk, lane, row);
+        }
+    } else if (a.flags & 1u) {
+        #pragma nounroll
+        for (uint32_t sub = 0u; sub < rem; sub += 4u) {
+            const uint32_t cur = (rem - sub < 4u) ? (rem - sub) : 4u;
+            dense_w4_prefill_tile<4, true, true>(a, s_hier, t0 + sub, cur, m_blk, lane, row);
+        }
+    } else {
+        #pragma nounroll
+        for (uint32_t sub = 0u; sub < rem; sub += 4u) {
+            const uint32_t cur = (rem - sub < 4u) ? (rem - sub) : 4u;
+            dense_w4_prefill_tile<4, true, false>(a, s_hier, t0 + sub, cur, m_blk, lane, row);
+        }
+    }
+}
+
+// ============================================================================
 // 2. Narrow-M Split-K W4A16_G32_SOA (SK = 4 / 16, NT = 1..8, Locked #37 BX)
 //    BX = 64 for NT <= 3; BX = 128 for NT >= 4; writes deterministic [SK, N, M]
 //    Double-buffered g+1 SLC weight prefetch + coalesced s_load_dwordx8 SMEM!
@@ -514,6 +902,121 @@ static __device__ __forceinline__ void dense_w8_g32_impl(QumaDenseW4Args a) {
 }
 
 // ============================================================================
+// 2C. Alg-5 L2-Tiled Batch Prefill W8A16_G32 (N <= 64, NO SLC, DFlash2 Batch Inject!)
+//     Grid: ((N + 7) / 8, M / 64, 1), Block: (64, 1, 1)
+//     Hoists rem == 8 fast path OUTSIDE K-loop -> 0 spills, 7w/SIMD, 0.0 ULP vs nt1..8!
+// ============================================================================
+template <int NT, bool CLAMPED>
+static __device__ __forceinline__ void dense_w8_prefill_tile(
+        QumaPrefillDenseArgs a,
+        uint32_t t_base, uint32_t rem,
+        uint32_t m_blk, uint32_t lane, uint32_t row) {
+    const uint32_t n_grp = a.K >> 5;
+    const uint32_t k_u8  = a.K >> 4;
+
+    Q_CGLOBAL(u32x4_t)  w_qs = (Q_CGLOBAL(u32x4_t))a.w_qs_va  + ((uint64_t)m_blk * n_grp * 2u) * 64u + lane;
+    Q_CGLOBAL(_Float16) w_sc = (Q_CGLOBAL(_Float16))a.w_sc_va + ((uint64_t)m_blk * n_grp) * 64u + lane;
+    Q_CONST(u32x8_t)    x_u8 = (Q_CONST(u32x8_t))a.x_f16_va   + (uint64_t)t_base * k_u8;
+    Q_CONST(float)      x_sc = (Q_CONST(float))a.x_sc_va      + (uint64_t)t_base * n_grp;
+
+    uint32_t v_magic = 0x64006400u;
+    asm volatile("" : "+v"(v_magic));
+    uint32_t s_sel01 = 0x05010500u;
+    uint32_t s_sel23 = 0x05030502u;
+    asm volatile("" : "+s"(s_sel01), "+s"(s_sel23));
+    const half2_t s_neg1152 = { (_Float16)-1152.0f, (_Float16)-1152.0f };
+
+    float acc_f32[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc_f32[t] = 0.0f;
+
+    if (n_grp > 0u) {
+        u32x4_t  q_next  = load_u4_opt<false>(w_qs);
+        _Float16 dh_next = load_h16_opt<false>(w_sc);
+        const uint32_t n_sub_tot = n_grp * 2u;
+
+        #pragma nounroll
+        for (uint32_t g = 0; g < n_grp; ++g) {
+            const _Float16 dh = dh_next;
+            if (g + 1u < n_grp) {
+                dh_next = load_h16_opt<false>(w_sc + (uint64_t)(g + 1u) * 64u);
+            }
+
+            half2_t acc_h[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) acc_h[t] = { (_Float16)0.0f, (_Float16)0.0f };
+
+            #pragma nounroll
+            for (uint32_t sub = 0; sub < 2u; ++sub) {
+                const u32x4_t q = q_next;
+                const uint32_t next_idx = g * 2u + sub + 1u;
+                if (next_idx < n_sub_tot) {
+                    q_next = load_u4_opt<false>(w_qs + (uint64_t)next_idx * 64u);
+                }
+                Q_CONST(u32x8_t) xg = x_u8 + (uint64_t)g * 2u + sub;
+                if constexpr (!CLAMPED) {
+                    w8_step_u4_x8<NT>(q, xg, k_u8, v_magic, s_sel01, s_sel23, s_neg1152, acc_h);
+                } else {
+                    u32x8_t xv[NT];
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const uint32_t tc = ((uint32_t)t < rem) ? (uint32_t)t : 0u;
+                        xv[t] = smem_u8_batch(xg + (uint64_t)tc * k_u8);
+                    }
+                    auto do_w = [&](uint32_t pk, int idx) {
+                        const half2_t w01 = u32_to_h2(gcn5_perm_b32(v_magic, pk, s_sel01)) + s_neg1152;
+                        const half2_t w23 = u32_to_h2(gcn5_perm_b32(v_magic, pk, s_sel23)) + s_neg1152;
+                        #pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            acc_h[t] = acc_h[t] + w01 * u32_to_h2(xv[t][idx + 0]);
+                            acc_h[t] = acc_h[t] + w23 * u32_to_h2(xv[t][idx + 1]);
+                        }
+                    };
+                    do_w(q.x, 0); do_w(q.y, 2); do_w(q.z, 4); do_w(q.w, 6);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+
+            const float dw = (float)dh;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const uint32_t tc = CLAMPED ? (((uint32_t)t < rem) ? (uint32_t)t : 0u) : (uint32_t)t;
+                const float xs = x_sc[(uint64_t)tc * n_grp + g];
+                acc_f32[t] = __builtin_fmaf(hsum_h2(acc_h[t]), dw * xs, acc_f32[t]);
+            }
+        }
+    }
+
+    Q_GLOBAL(float) y = (Q_GLOBAL(float))a.y_f32_va;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (!CLAMPED || (uint32_t)t < rem) {
+            y[(uint64_t)(t_base + (uint32_t)t) * a.M + row] = acc_f32[t];
+        }
+    }
+}
+
+static __device__ __forceinline__ void dense_w8_prefill_impl(QumaPrefillDenseArgs a) {
+    const uint32_t t0 = blockIdx.x * 8u;
+    if (t0 >= a.N) return;
+    const uint32_t m_blk = blockIdx.y;
+    const uint32_t lane  = threadIdx.x;
+    const uint32_t row   = m_blk * 64u + lane;
+    if (row >= a.M) return;
+
+    const uint32_t rem = (a.N - t0 < 8u) ? (a.N - t0) : 8u;
+    if (rem == 8u) {
+        dense_w8_prefill_tile<8, false>(a, t0, 8u, m_blk, lane, row);
+    } else {
+        #pragma nounroll
+        for (uint32_t sub = 0u; sub < rem; sub += 4u) {
+            const uint32_t cur = (rem - sub < 4u) ? (rem - sub) : 4u;
+            dense_w8_prefill_tile<4, true>(a, t0 + sub, cur, m_blk, lane, row);
+        }
+    }
+}
+
+// ============================================================================
 // 3. Row-Major F16 Wide MatVec & Split-K (SK = 1, 4, 8; NT = 1..8; 0 LDS!)
 //    Locked #75 Geometry: grid = (M, SK, 1), block = (64, 1, 1) [1 row / Wave64!]
 //      - gdn_ba [64, 2048] (SK=1): 64 Wave64s across all 8 CUs (8x more parallelism, 0 Split-K!)
@@ -652,6 +1155,126 @@ static __device__ __forceinline__ void matvec_f16_impl(QumaMatvecF16Args a) {
             y[((uint64_t)s * (uint32_t)NT + (uint32_t)t) * a.M + r] = sum;
         }
     }
+}
+
+// Clamped f16_dot4 helper for variable-rem tiles (rem in 1..8, 0 OOB, bit-exact with f16_dot4_batched!)
+template <int NT>
+static __device__ __forceinline__ void f16_dot4_batched_clamped(
+        uint32_t w_lo, uint32_t w_hi,
+        Q_CGLOBAL(f32x4_t) x_sbase,
+        uint32_t lane_f4,
+        uint32_t k_f4,
+        uint32_t rem,
+        float (&acc)[NT]) {
+    const half2_t h0 = u32_to_h2(w_lo);
+    const half2_t h1 = u32_to_h2(w_hi);
+    const float w0 = (float)h0.x, w1 = (float)h0.y;
+    const float w2 = (float)h1.x, w3 = (float)h1.y;
+
+    #pragma unroll
+    for (int base = 0; base < NT; base += 2) {
+        constexpr int MAX_C = 2;
+        const int lim = (base + MAX_C <= NT) ? MAX_C : (NT - base);
+        f32x4_t xv[MAX_C];
+        #pragma unroll
+        for (int c = 0; c < MAX_C; ++c) {
+            if (c < lim) {
+                const uint32_t tc = ((uint32_t)(base + c) < rem) ? (uint32_t)(base + c) : 0u;
+                Q_CGLOBAL(f32x4_t) xt = x_sbase + (uint64_t)tc * k_f4;
+                asm volatile("" : "+s"(xt));
+                xv[c] = xt[lane_f4];
+            }
+        }
+        if constexpr (NT >= 4) __builtin_amdgcn_sched_barrier(0);
+        #pragma unroll
+        for (int c = 0; c < MAX_C; ++c) {
+            if (c < lim) {
+                float a_t = acc[base + c];
+                a_t = __builtin_fmaf(w0, xv[c].x, a_t);
+                a_t = __builtin_fmaf(w1, xv[c].y, a_t);
+                a_t = __builtin_fmaf(w2, xv[c].z, a_t);
+                a_t = __builtin_fmaf(w3, xv[c].w, a_t);
+                acc[base + c] = a_t;
+            }
+        }
+        if constexpr (NT >= 4) __builtin_amdgcn_sched_barrier(0);
+    }
+}
+
+// Shared row-major FP16 tile dot (optional SLC + optional clamping; bit-exact k+=512 fmaf order!)
+//   - N <= 8 (1 tile/row, 0 L2 reuse): USE_SLC=true, CLAMPED=false -> exact match to matvec_f16_sk1_nt1..8!
+//   - N >  8 (2..8 tiles/row Prefill): USE_SLC=false (L2-cached weights!), rem==8 unclamped, tail clamped!
+template <int NT, bool USE_SLC, bool CLAMPED>
+static __device__ __forceinline__ void f16_row_tile(
+        Q_CGLOBAL(u32x4_t) wr_u4,
+        Q_CGLOBAL(u32x2_t) wr_u2,
+        Q_CGLOBAL(f32x4_t) x_f4_t0,
+        uint32_t K,
+        uint32_t lane,
+        uint32_t rem,
+        float (&acc)[NT]) {
+    const uint32_t k_f4  = K >> 2;
+    const uint32_t lane2 = lane * 2u;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    uint32_t k = 0u;
+    if (k + 512u <= K) {
+        Q_CGLOBAL(u32x4_t) wk0 = wr_u4;
+        asm volatile("" : "+s"(wk0));
+        u32x4_t wq_next = load_u4_opt<USE_SLC>(wk0 + lane);
+        #pragma nounroll
+        for (; k + 512u <= K; k += 512u) {
+            const u32x4_t wq = wq_next;
+            if (k + 1024u <= K) {
+                Q_CGLOBAL(u32x4_t) wkn = wr_u4 + ((k + 512u) >> 3);
+                asm volatile("" : "+s"(wkn));
+                wq_next = load_u4_opt<USE_SLC>(wkn + lane);
+            }
+            Q_CGLOBAL(f32x4_t) xs = x_f4_t0 + (k >> 2);
+            if constexpr (!CLAMPED) {
+                f16_dot4_batched<NT>(wq.x, wq.y, xs, lane2,      k_f4, acc);
+                if constexpr (NT >= 4) __builtin_amdgcn_sched_barrier(0);
+                f16_dot4_batched<NT>(wq.z, wq.w, xs, lane2 + 1u, k_f4, acc);
+            } else {
+                f16_dot4_batched_clamped<NT>(wq.x, wq.y, xs, lane2,      k_f4, rem, acc);
+                if constexpr (NT >= 4) __builtin_amdgcn_sched_barrier(0);
+                f16_dot4_batched_clamped<NT>(wq.z, wq.w, xs, lane2 + 1u, k_f4, rem, acc);
+            }
+        }
+    }
+    if (k + 256u <= K) {
+        Q_CGLOBAL(u32x2_t) wk = wr_u2 + (k >> 2);
+        asm volatile("" : "+s"(wk));
+        const u32x2_t wq = load_u2_opt<USE_SLC>(wk + lane);
+        Q_CGLOBAL(f32x4_t) xs = x_f4_t0 + (k >> 2);
+        if constexpr (!CLAMPED) {
+            f16_dot4_batched<NT>(wq.x, wq.y, xs, lane, k_f4, acc);
+        } else {
+            f16_dot4_batched_clamped<NT>(wq.x, wq.y, xs, lane, k_f4, rem, acc);
+        }
+    }
+}
+
+// Compute Wave64 butterfly sums for NT tokens and route sum[t] directly into lane t (0 LDS, 0 scratch!):
+//   Allows ONE shared Wave64-parallel epilogue across lanes 0..rem-1 (8x parallel expf/log1pf + tiny I$!)
+template <int NT, bool USE_SLC, bool CLAMPED>
+static __device__ __forceinline__ float f16_row_reduce_lane(
+        Q_CGLOBAL(u32x4_t) wr_u4,
+        Q_CGLOBAL(u32x2_t) wr_u2,
+        Q_CGLOBAL(f32x4_t) x_f4_t0,
+        uint32_t K,
+        uint32_t lane,
+        uint32_t rem) {
+    float acc[NT];
+    f16_row_tile<NT, USE_SLC, CLAMPED>(wr_u4, wr_u2, x_f4_t0, K, lane, rem, acc);
+    float my_sum = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float s = wave64_sum(acc[t]);
+        if (lane == (uint32_t)t) my_sum = s;
+    }
+    return my_sum;
 }
 
 // ============================================================================
@@ -974,7 +1597,7 @@ static __device__ __forceinline__ void moe_w4g64_pair_u8(
     }
 }
 
-template <int NT, bool IS_DN>
+template <int NT, bool IS_DN, bool USE_SLC = true>
 static __device__ __forceinline__ void moe_w4g64_core(
         Q_CGLOBAL(u32x4_t)  w_qs,
         Q_CGLOBAL(_Float16) w_sc,
@@ -1019,15 +1642,15 @@ static __device__ __forceinline__ void moe_w4g64_core(
     if constexpr (NT <= 4) {
         // Double-buffered sub-group & g+1 prefetch using ONLY 2 u32x4_t (q + q_next -> 0 VGPR spills!)
         if (n_grp > 0u) {
-            u32x4_t  q_next  = load_u4_slc(w_qs);
-            _Float16 dh_next = load_h16_slc(w_sc);
+            u32x4_t  q_next  = load_u4_opt<USE_SLC>(w_qs);
+            _Float16 dh_next = load_h16_opt<USE_SLC>(w_sc);
             const uint32_t n_sub_tot = n_grp * 2u;
 
             #pragma nounroll
             for (uint32_t g = 0; g < n_grp; ++g) {
                 const _Float16 dh = dh_next;
                 if (g + 1u < n_grp) {
-                    dh_next = load_h16_slc(w_sc + (uint64_t)(g + 1u) * 64u);
+                    dh_next = load_h16_opt<USE_SLC>(w_sc + (uint64_t)(g + 1u) * 64u);
                 }
 
                 half2_t acc_h[NT];
@@ -1039,7 +1662,7 @@ static __device__ __forceinline__ void moe_w4g64_core(
                     const u32x4_t q = q_next;
                     const uint32_t next_idx = g * 2u + sub + 1u;
                     if (next_idx < n_sub_tot) {
-                        q_next = load_u4_slc(w_qs + (uint64_t)next_idx * 64u);
+                        q_next = load_u4_opt<USE_SLC>(w_qs + (uint64_t)next_idx * 64u);
                     }
                     run_sub(q, g * 4u + sub * 2u, acc_h);
                 }
@@ -1056,7 +1679,7 @@ static __device__ __forceinline__ void moe_w4g64_core(
         // NT == 8 (pcnt 5..8): pin x_sc_g & x_sub_ptr so LLVM never LICM-hoists 16 64-bit pointers!
         #pragma nounroll
         for (uint32_t g = 0; g < n_grp; ++g) {
-            const _Float16 dh = load_h16_slc(w_sc + (uint64_t)g * 64u);
+            const _Float16 dh = load_h16_opt<USE_SLC>(w_sc + (uint64_t)g * 64u);
             Q_CONST(float) x_sc_g = x_sc + g;
             asm volatile("" : "+s"(x_sc_g));
 
@@ -1066,7 +1689,7 @@ static __device__ __forceinline__ void moe_w4g64_core(
 
             #pragma nounroll
             for (uint32_t sub = 0; sub < 2u; ++sub) {
-                const u32x4_t q = load_u4_slc(w_qs + ((uint64_t)g * 2u + sub) * 64u);
+                const u32x4_t q = load_u4_opt<USE_SLC>(w_qs + ((uint64_t)g * 2u + sub) * 64u);
                 run_sub(q, g * 4u + sub * 2u, acc_h);
             }
 
@@ -1090,7 +1713,7 @@ static __device__ __forceinline__ void moe_w4g64_core(
 //     Phase 6: Coalesced 256-bit s_load_dwordx8 (1:1 per uint32 weight word = 16 wts!)
 //              + double-buffered c+1/g+1 SLC weight & scale prefetch (0 spills, >=6w/SIMD)!
 // ============================================================================
-template <int NT, bool IS_DN>
+template <int NT, bool IS_DN, bool USE_SLC = true>
 static __device__ __forceinline__ void moe_4abm_core(
         Q_CGLOBAL(u32x4_t)  w_qs,
         Q_CGLOBAL(_Float16) w_sc,
@@ -1146,15 +1769,15 @@ static __device__ __forceinline__ void moe_4abm_core(
 
     if constexpr (NT <= 4) {
         if (n_grp > 0u) {
-            u32x4_t  q_next  = load_u4_slc(w_qs);
-            _Float16 dh_next = load_h16_slc(w_sc);
+            u32x4_t  q_next  = load_u4_opt<USE_SLC>(w_qs);
+            _Float16 dh_next = load_h16_opt<USE_SLC>(w_sc);
             const uint32_t n_c_tot = n_grp * 4u;
 
             #pragma nounroll
             for (uint32_t g = 0; g < n_grp; ++g) {
                 const _Float16 dh = dh_next;
                 if (g + 1u < n_grp) {
-                    dh_next = load_h16_slc(w_sc + (uint64_t)(g + 1u) * 64u);
+                    dh_next = load_h16_opt<USE_SLC>(w_sc + (uint64_t)(g + 1u) * 64u);
                 }
 
                 half2_t acc_h[NT];
@@ -1166,7 +1789,7 @@ static __device__ __forceinline__ void moe_4abm_core(
                     const u32x4_t q = q_next;
                     const uint32_t next_idx = g * 4u + c + 1u;
                     if (next_idx < n_c_tot) {
-                        q_next = load_u4_slc(w_qs + (uint64_t)next_idx * 64u);
+                        q_next = load_u4_opt<USE_SLC>(w_qs + (uint64_t)next_idx * 64u);
                     }
                     run_chunk(q, g * 16u + c * 4u, acc_h);
                 }
@@ -1182,7 +1805,7 @@ static __device__ __forceinline__ void moe_4abm_core(
     } else {
         #pragma nounroll
         for (uint32_t g = 0; g < n_grp; ++g) {
-            const _Float16 dh = load_h16_slc(w_sc + (uint64_t)g * 64u);
+            const _Float16 dh = load_h16_opt<USE_SLC>(w_sc + (uint64_t)g * 64u);
             Q_CONST(float) x_sc_g = x_sc + g;
             asm volatile("" : "+s"(x_sc_g));
 
@@ -1192,7 +1815,7 @@ static __device__ __forceinline__ void moe_4abm_core(
 
             #pragma nounroll
             for (uint32_t c = 0; c < 4u; ++c) {
-                const u32x4_t q = load_u4_slc(w_qs + ((uint64_t)g * 4u + c) * 64u);
+                const u32x4_t q = load_u4_opt<USE_SLC>(w_qs + ((uint64_t)g * 4u + c) * 64u);
                 run_chunk(q, g * 16u + c * 4u, acc_h);
             }
 
@@ -1212,13 +1835,8 @@ static __device__ __forceinline__ void moe_4abm_core(
 // ============================================================================
 // 4C. 4A-Exact Deduplicated MoE (TRUE 0-LDS GCN5 v_perm_b32 Register LUT, 0.0 ULP!)
 //     Levels: {-1.0 (0xBC00), -36/121 (0xB4C3), +36/121 (0x34C3), +1.0 (0x3C00)}
-//     Phase 7: Eliminates 2 KiB LDS LUT256 & 112 bank-conflicting ds_read_b64 completely!
-//              Packs 4 high bytes (0x3C34B4BC) + 4 low bytes (0x00C3C300) into 2 VGPRs;
-//              pk (even wts at [1:0]/[5:4]) & pk>>2 (odd wts at [1:0]/[5:4]) -> 1.5625 VALU/wt,
-//              0.0 ULP bit-exact on existing M2/M3/M4 .quma files (ZERO reconversion!),
-//              0 B LDS on DN / 512 B epilogue-only on GU, coalesced s_load_x8 + g+1 SLC prefetch!
 // ============================================================================
-template <int NT, bool IS_DN>
+template <int NT, bool IS_DN, bool USE_SLC = true>
 static __device__ __forceinline__ void moe_4a_exact_core(
         Q_CGLOBAL(u32x4_t)  w_qs,
         Q_CGLOBAL(_Float16) w_sc,
@@ -1232,10 +1850,8 @@ static __device__ __forceinline__ void moe_4a_exact_core(
     MoeRowIds<NT, IS_DN> row_ids;
     row_ids.load(pair_tok, poff, valid_cnt);
 
-    // Hoist VGPR + SGPR constants outside K-loop -> 100% 1-SGPR safe, ZERO instruction splitting!
-    // Putting s_hi in an SGPR (v_perm_b32 d, s_hi, v_lo, v_sel -> 1 SGPR + 2 VGPR!) saves 1 full VGPR across NT=1..8!
-    uint32_t s_hi   = 0x3C34B4BCu; // high bytes of {0xBC00, 0xB4C3, 0x34C3, 0x3C00}
-    uint32_t v_lo   = 0x00C3C300u; // low  bytes of {0xBC00, 0xB4C3, 0x34C3, 0x3C00}
+    uint32_t s_hi   = 0x3C34B4BCu;
+    uint32_t v_lo   = 0x00C3C300u;
     uint32_t v_0400 = 0x04000400u;
     asm volatile("" : "+s"(s_hi), "+v"(v_lo), "+v"(v_0400));
 
@@ -1283,8 +1899,6 @@ static __device__ __forceinline__ void moe_4a_exact_core(
             step_word(q.z, 2u);
             step_word(q.w, 3u);
         } else {
-            // NT == 8 (pcnt 5..8): unpack 2 half2s (4 wts = 2 VGPRs) ONCE and reuse across 2x4-token
-            // s_load_dwordx2 batches (only 8 SGPRs + 2 weight VGPRs live -> 0 spills, 4x less unpack!)
             Q_CONST(uint32_t) x_c_u32 = (Q_CONST(uint32_t))x_c_ptr;
             const uint32_t x_stride_u32 = x_stride_u8 << 3;
 
@@ -1331,15 +1945,15 @@ static __device__ __forceinline__ void moe_4a_exact_core(
 
     if constexpr (NT <= 4) {
         if (n_grp > 0u) {
-            u32x4_t  q_next  = load_u4_slc(w_qs);
-            _Float16 dh_next = load_h16_slc(w_sc);
+            u32x4_t  q_next  = load_u4_opt<USE_SLC>(w_qs);
+            _Float16 dh_next = load_h16_opt<USE_SLC>(w_sc);
             const uint32_t n_c_tot = n_grp * 4u;
 
             #pragma nounroll
             for (uint32_t g = 0; g < n_grp; ++g) {
                 const _Float16 dh = dh_next;
                 if (g + 1u < n_grp) {
-                    dh_next = load_h16_slc(w_sc + (uint64_t)(g + 1u) * 64u);
+                    dh_next = load_h16_opt<USE_SLC>(w_sc + (uint64_t)(g + 1u) * 64u);
                 }
 
                 half2_t acc_h[NT];
@@ -1351,7 +1965,7 @@ static __device__ __forceinline__ void moe_4a_exact_core(
                     const u32x4_t q = q_next;
                     const uint32_t next_idx = g * 4u + c + 1u;
                     if (next_idx < n_c_tot) {
-                        q_next = load_u4_slc(w_qs + (uint64_t)next_idx * 64u);
+                        q_next = load_u4_opt<USE_SLC>(w_qs + (uint64_t)next_idx * 64u);
                     }
                     run_chunk(q, g * 16u + c * 4u, acc_h);
                 }
@@ -1367,7 +1981,7 @@ static __device__ __forceinline__ void moe_4a_exact_core(
     } else {
         #pragma nounroll
         for (uint32_t g = 0; g < n_grp; ++g) {
-            const _Float16 dh = load_h16_slc(w_sc + (uint64_t)g * 64u);
+            const _Float16 dh = load_h16_opt<USE_SLC>(w_sc + (uint64_t)g * 64u);
             Q_CONST(float) x_sc_g = x_sc + g;
             asm volatile("" : "+s"(x_sc_g));
 
@@ -1377,7 +1991,7 @@ static __device__ __forceinline__ void moe_4a_exact_core(
 
             #pragma nounroll
             for (uint32_t c = 0; c < 4u; ++c) {
-                const u32x4_t q = load_u4_slc(w_qs + ((uint64_t)g * 4u + c) * 64u);
+                const u32x4_t q = load_u4_opt<USE_SLC>(w_qs + ((uint64_t)g * 4u + c) * 64u);
                 run_chunk(q, g * 16u + c * 4u, acc_h);
             }
 
@@ -1588,7 +2202,7 @@ static __device__ __forceinline__ void moe_base5_run_r(
     }
 }
 
-template <int NT, bool IS_DN>
+template <int NT, bool IS_DN, bool USE_SLC = true>
 static __device__ __forceinline__ void moe_base5_core(
         const u32x2_t *s_lut,
         Q_CGLOBAL(uint64_t) w_qs,
@@ -1608,18 +2222,18 @@ static __device__ __forceinline__ void moe_base5_core(
     for (int p = 0; p < NT; ++p) acc_f32[p] = 0.0f;
 
     if constexpr (NT <= 4) {
-        // Double-buffered (v0_next, v1_next, dh_next) global_load_dwordx2/ushort glc slc prefetch!
+        // Double-buffered (v0_next, v1_next, dh_next) weight prefetch!
         if (n_grp > 0u) {
-            uint64_t v0_next = load_u64_slc(w_qs + 0u);
-            uint64_t v1_next = load_u64_slc(w_qs + 64u);
-            _Float16 dh_next = load_h16_slc(w_sc);
+            uint64_t v0_next = load_u64_opt<USE_SLC>(w_qs + 0u);
+            uint64_t v1_next = load_u64_opt<USE_SLC>(w_qs + 64u);
+            _Float16 dh_next = load_h16_opt<USE_SLC>(w_sc);
             const uint32_t n_r_tot = n_grp * 5u;
 
             #pragma nounroll
             for (uint32_t g = 0; g < n_grp; ++g) {
                 const _Float16 dh = dh_next;
                 if (g + 1u < n_grp) {
-                    dh_next = load_h16_slc(w_sc + (uint64_t)(g + 1u) * 64u);
+                    dh_next = load_h16_opt<USE_SLC>(w_sc + (uint64_t)(g + 1u) * 64u);
                 }
                 Q_CONST(uint32_t) x_h2_g = x_h2 + (uint64_t)g * 128u;
                 Q_CONST(float)    x_sc_g = x_sc + g;
@@ -1635,8 +2249,8 @@ static __device__ __forceinline__ void moe_base5_core(
                     const uint64_t v1 = v1_next;
                     const uint32_t next_r = g * 5u + r + 1u;
                     if (next_r < n_r_tot) {
-                        v0_next = load_u64_slc(w_qs + ((uint64_t)next_r * 2u + 0u) * 64u);
-                        v1_next = load_u64_slc(w_qs + ((uint64_t)next_r * 2u + 1u) * 64u);
+                        v0_next = load_u64_opt<USE_SLC>(w_qs + ((uint64_t)next_r * 2u + 0u) * 64u);
+                        v1_next = load_u64_opt<USE_SLC>(w_qs + ((uint64_t)next_r * 2u + 1u) * 64u);
                     }
                     moe_base5_run_r<NT, IS_DN>(s_lut, v0, v1, r, x_h2_g, row_ids, k_h2, acc_h);
                 }
@@ -1654,7 +2268,7 @@ static __device__ __forceinline__ void moe_base5_core(
     } else {
         #pragma nounroll
         for (uint32_t g = 0; g < n_grp; ++g) {
-            const _Float16 dh = load_h16_slc(w_sc + (uint64_t)g * 64u);
+            const _Float16 dh = load_h16_opt<USE_SLC>(w_sc + (uint64_t)g * 64u);
             Q_CONST(uint32_t) x_h2_g = x_h2 + (uint64_t)g * 128u;
             Q_CONST(float)    x_sc_g = x_sc + g;
             asm volatile("" : "+s"(x_h2_g), "+s"(x_sc_g));
@@ -1665,8 +2279,8 @@ static __device__ __forceinline__ void moe_base5_core(
 
             #pragma nounroll
             for (uint32_t r = 0; r < 5u; ++r) {
-                const uint64_t v0 = load_u64_slc(w_qs + ((uint64_t)g * 10u + r * 2u + 0u) * 64u);
-                const uint64_t v1 = load_u64_slc(w_qs + ((uint64_t)g * 10u + r * 2u + 1u) * 64u);
+                const uint64_t v0 = load_u64_opt<USE_SLC>(w_qs + ((uint64_t)g * 10u + r * 2u + 0u) * 64u);
+                const uint64_t v1 = load_u64_opt<USE_SLC>(w_qs + ((uint64_t)g * 10u + r * 2u + 1u) * 64u);
                 moe_base5_run_r<NT, IS_DN>(s_lut, v0, v1, r, x_h2_g, row_ids, k_h2, acc_h);
             }
 
@@ -1684,11 +2298,330 @@ static __device__ __forceinline__ void moe_base5_core(
 }
 
 // ============================================================================
-// Unified MoE Dispatch Wrapper (pcnt == 1, 2, <=4, <=8 zero-scratch fast paths)
+// 4E. Alg-1 VQ4D-S8 Deduplicated MoE (2.0625 bpw, +0 B vs 4A, +8..34.5% faster than 4A-Exact!)
+//     Cold-Pool #227 Hybrid Winner (same disk layout!):
+//       - pcnt <= 4: Pos (128 B s_pos[16] strictly 0 bank conflict + v_lshl_or_b32/v_and_or_b32 sign-OR)
+//       - pcnt >  4: Full (2 KiB s_lut[256] ds_read_b64, 0 unpack ALU)
+//     Scale: C_f16 = float16(C_i8), sc = fp16(s_opt), outer FP32 *(1.0f / 121.0f), vp_scale = 1.0f!
 // ============================================================================
-enum MoeFmtKind { MOE_W4G64 = 0, MOE_4ABM = 1, MOE_4A_EXACT = 2, MOE_BASE5 = 3 };
+static __device__ __forceinline__ void init_lut_vq4d_s8_pos(u32x2_t *s_lut, uint32_t tid) {
+    if (tid < 16u) {
+        s_lut[tid] = { kVq4dS8PosLo[tid], kVq4dS8PosHi[tid] };
+    }
+    __syncthreads();
+}
 
-template <MoeFmtKind FMT, bool IS_DN, int NT>
+static __device__ __forceinline__ void init_lut_vq4d_s8_full(u32x2_t *s_lut, uint32_t tid) {
+    #pragma unroll
+    for (uint32_t i = tid; i < 256u; i += 128u) {
+        const uint32_t sh = i & 15u;
+        const uint32_t sm = i >> 4;
+        const uint32_t mx = (((sm & 1u) << 15) | ((sm & 2u) << 30));
+        const uint32_t my = ((((sm >> 2) & 1u) << 15) | (((sm >> 2) & 2u) << 30));
+        s_lut[i] = { kVq4dS8PosLo[sh] | mx, kVq4dS8PosHi[sh] | my };
+    }
+    __syncthreads();
+}
+
+template <int NT, bool IS_DN, bool FULL_LUT, bool USE_SLC = true>
+static __device__ __forceinline__ void moe_vq4d_s8_core(
+        const u32x2_t *s_lut,
+        Q_CGLOBAL(u32x4_t)  w_qs,
+        Q_CGLOBAL(_Float16) w_sc,
+        Q_CONST(u32x8_t)    x_u8,
+        Q_CONST(float)      x_sc,
+        Q_CONST(int32_t)    pair_tok,
+        uint32_t n_grp,
+        uint32_t poff,
+        uint32_t valid_cnt,
+        float (&acc_f32)[NT]) {
+    MoeRowIds<NT, IS_DN> row_ids;
+    row_ids.load(pair_tok, poff, valid_cnt);
+
+    uint32_t s_8000 = 0x80008000u;
+    if constexpr (!FULL_LUT) asm volatile("" : "+s"(s_8000));
+
+    #pragma unroll
+    for (int p = 0; p < NT; ++p) acc_f32[p] = 0.0f;
+
+    const uint32_t x_stride_u8 = n_grp << 4;
+
+    auto decode_byte = [&](uint32_t b, half2_t &w0, half2_t &w1) {
+        if constexpr (FULL_LUT) {
+            const u32x2_t p = s_lut[b];
+            w0 = u32_to_h2(p.x);
+            w1 = u32_to_h2(p.y);
+        } else {
+            const u32x2_t p = s_lut[b & 15u];
+            const uint32_t m0 = (b & 0x30u) << 11;
+            const uint32_t m1 = b << 9; // b is 8-bit -> bits [31:8] == 0!
+            w0 = u32_to_h2(gcn5_and_or_b32(gcn5_lshl_or_b32(m0, 15u, m0), s_8000, p.x));
+            w1 = u32_to_h2(gcn5_and_or_b32(gcn5_lshl_or_b32(m1, 15u, m1), s_8000, p.y));
+        }
+    };
+
+    auto run_chunk = [&](const u32x4_t &q, uint32_t x_c_off_u8, half2_t (&acc_h)[NT]) {
+        Q_CONST(u32x8_t) x_c_ptr = x_u8 + x_c_off_u8;
+        if constexpr (NT >= 8) asm volatile("" : "+s"(x_c_ptr));
+
+        auto step_word = [&](uint32_t pk, uint32_t w_idx) {
+            moe_step_pair_u8<NT, IS_DN>(
+                pk, x_c_ptr + w_idx, row_ids, x_stride_u8,
+                [&](uint32_t pw, half2_t &w0, half2_t &w1, half2_t &w2, half2_t &w3) {
+                    decode_byte( pw       & 0xFFu, w0, w1);
+                    decode_byte((pw >> 8) & 0xFFu, w2, w3);
+                },
+                [&](uint32_t pw, half2_t &w4, half2_t &w5, half2_t &w6, half2_t &w7) {
+                    decode_byte((pw >> 16) & 0xFFu, w4, w5);
+                    decode_byte( pw >> 24,          w6, w7);
+                },
+                acc_h);
+        };
+        step_word(q.x, 0u);
+        step_word(q.y, 1u);
+        step_word(q.z, 2u);
+        step_word(q.w, 3u);
+    };
+
+    if constexpr (NT <= 4) {
+        if (n_grp > 0u) {
+            u32x4_t  q_next  = load_u4_opt<USE_SLC>(w_qs);
+            _Float16 dh_next = load_h16_opt<USE_SLC>(w_sc);
+            const uint32_t n_c_tot = n_grp * 4u;
+
+            #pragma nounroll
+            for (uint32_t g = 0; g < n_grp; ++g) {
+                const _Float16 dh = dh_next;
+                if (g + 1u < n_grp) {
+                    dh_next = load_h16_opt<USE_SLC>(w_sc + (uint64_t)(g + 1u) * 64u);
+                }
+
+                half2_t acc_h[NT];
+                #pragma unroll
+                for (int p = 0; p < NT; ++p) acc_h[p] = { (_Float16)0.0f, (_Float16)0.0f };
+
+                #pragma nounroll
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    const u32x4_t q = q_next;
+                    const uint32_t next_idx = g * 4u + c + 1u;
+                    if (next_idx < n_c_tot) {
+                        q_next = load_u4_opt<USE_SLC>(w_qs + (uint64_t)next_idx * 64u);
+                    }
+                    run_chunk(q, g * 16u + c * 4u, acc_h);
+                }
+
+                const float dw = (float)dh * (1.0f / 121.0f);
+                #pragma unroll
+                for (int p = 0; p < NT; ++p) {
+                    const float xs = x_sc[(uint32_t)(row_ids.get(p) * n_grp) + g];
+                    acc_f32[p] = __builtin_fmaf(hsum_h2(acc_h[p]), dw * xs, acc_f32[p]);
+                }
+            }
+        }
+    } else {
+        #pragma nounroll
+        for (uint32_t g = 0; g < n_grp; ++g) {
+            const _Float16 dh = load_h16_opt<USE_SLC>(w_sc + (uint64_t)g * 64u);
+            Q_CONST(float) x_sc_g = x_sc + g;
+            asm volatile("" : "+s"(x_sc_g));
+
+            half2_t acc_h[NT];
+            #pragma unroll
+            for (int p = 0; p < NT; ++p) acc_h[p] = { (_Float16)0.0f, (_Float16)0.0f };
+
+            #pragma nounroll
+            for (uint32_t c = 0; c < 4u; ++c) {
+                const u32x4_t q = load_u4_opt<USE_SLC>(w_qs + ((uint64_t)g * 4u + c) * 64u);
+                run_chunk(q, g * 16u + c * 4u, acc_h);
+            }
+
+            const float dw = (float)dh * (1.0f / 121.0f);
+            uint32_t ng_i = n_grp;
+            asm volatile("" : "+s"(ng_i));
+            #pragma unroll
+            for (int p = 0; p < NT; ++p) {
+                const float xs = x_sc_g[(uint32_t)(row_ids.get(p) * ng_i)];
+                acc_f32[p] = __builtin_fmaf(hsum_h2(acc_h[p]), dw * xs, acc_f32[p]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4F. Alg-1 VQ4D-S10 Option A 4+1 Zero-Cross-Word MoE (2.5625 bpw, +0 B vs Base-5!)
+//     Cold-Pool #227 Winners:
+//       - GU: ALL pcnt -> Full (8 KiB s_lut[1024], beats Base-5 by +15..19%!)
+//       - DN: pcnt <= 4 -> Full (8 KiB s_lut[1024]); pcnt > 4 -> Pos (512 B s_pos[64])!
+//     Wave64 SoA Layout: [E][M/64][K/256][4 sub64], each sub64 = 320 uint32 (1280 B):
+//       [0..255] = qlo[64] uvec4 (1024 B) + [256..319] = qhi[64] uint32 (256 B)
+// ============================================================================
+static __device__ __forceinline__ void init_lut_vq4d_s10_pos(u32x2_t *s_lut, uint32_t tid) {
+    if (tid < 64u) {
+        s_lut[tid] = { kVq4dS10PosLo[tid], kVq4dS10PosHi[tid] };
+    }
+    __syncthreads();
+}
+
+static __device__ __forceinline__ void init_lut_vq4d_s10_full(u32x2_t *s_lut, uint32_t tid) {
+    #pragma unroll
+    for (uint32_t i = tid; i < 1024u; i += 128u) {
+        const uint32_t sh = i & 63u;
+        const uint32_t sm = i >> 6;
+        const uint32_t mx = (((sm & 1u) << 15) | ((sm & 2u) << 30));
+        const uint32_t my = ((((sm >> 2) & 1u) << 15) | (((sm >> 2) & 2u) << 30));
+        s_lut[i] = { kVq4dS10PosLo[sh] | mx, kVq4dS10PosHi[sh] | my };
+    }
+    __syncthreads();
+}
+
+template <int NT, bool IS_DN, bool FULL_LUT, bool USE_SLC = true>
+static __device__ __forceinline__ void moe_vq4d_s10_core(
+        const u32x2_t *s_lut,
+        Q_CGLOBAL(uint32_t) w_qs_base,
+        Q_CGLOBAL(_Float16) w_sc,
+        Q_CONST(u32x8_t)    x_u8,
+        Q_CONST(float)      x_sc,
+        Q_CONST(int32_t)    pair_tok,
+        uint32_t n_grp,
+        uint32_t lane,
+        uint32_t poff,
+        uint32_t valid_cnt,
+        float (&acc_f32)[NT]) {
+    MoeRowIds<NT, IS_DN> row_ids;
+    row_ids.load(pair_tok, poff, valid_cnt);
+
+    uint32_t s_8000 = 0x80008000u;
+    if constexpr (!FULL_LUT) asm volatile("" : "+s"(s_8000));
+
+    #pragma unroll
+    for (int p = 0; p < NT; ++p) acc_f32[p] = 0.0f;
+
+    const uint32_t x_stride_u8 = n_grp << 4;
+
+    auto decode_s10 = [&](uint32_t b, uint32_t c2, half2_t &w0, half2_t &w1) {
+        if constexpr (FULL_LUT) {
+            const u32x2_t p = s_lut[b | (c2 << 8)];
+            w0 = u32_to_h2(p.x);
+            w1 = u32_to_h2(p.y);
+        } else {
+            const u32x2_t p = s_lut[b & 63u];
+            const uint32_t m0 = b << 9;  // b is 8-bit -> bits [31:8] == 0!
+            const uint32_t m1 = c2 << 15;
+            w0 = u32_to_h2(gcn5_and_or_b32(gcn5_lshl_or_b32(m0, 15u, m0), s_8000, p.x));
+            w1 = u32_to_h2(gcn5_and_or_b32(gcn5_lshl_or_b32(m1, 15u, m1), s_8000, p.y));
+        }
+    };
+
+    auto run_chunk = [&](const u32x4_t &qlo, uint32_t qhi, uint32_t x_c_off_u8, half2_t (&acc_h)[NT]) {
+        Q_CONST(u32x8_t) x_c_ptr = x_u8 + x_c_off_u8;
+        if constexpr (NT >= 8) asm volatile("" : "+s"(x_c_ptr));
+
+        auto step_word = [&](uint32_t pk, uint32_t hb, uint32_t w_idx) {
+            moe_step_pair_u8<NT, IS_DN>(
+                pk, x_c_ptr + w_idx, row_ids, x_stride_u8,
+                [&](uint32_t pw, half2_t &w0, half2_t &w1, half2_t &w2, half2_t &w3) {
+                    decode_s10( pw       & 0xFFu,  hb       & 3u, w0, w1);
+                    decode_s10((pw >> 8) & 0xFFu, (hb >> 2) & 3u, w2, w3);
+                },
+                [&](uint32_t pw, half2_t &w4, half2_t &w5, half2_t &w6, half2_t &w7) {
+                    decode_s10((pw >> 16) & 0xFFu, (hb >> 4) & 3u, w4, w5);
+                    decode_s10( pw >> 24,          (hb >> 6) & 3u, w6, w7);
+                },
+                acc_h);
+        };
+        step_word(qlo.x, qhi,       0u);
+        step_word(qlo.y, qhi >> 8,  1u);
+        step_word(qlo.z, qhi >> 16, 2u);
+        step_word(qlo.w, qhi >> 24, 3u);
+    };
+
+    if constexpr (NT <= 4) {
+        if (n_grp > 0u) {
+            u32x4_t  qlo_next = load_u4_opt<USE_SLC>((Q_CGLOBAL(u32x4_t))(w_qs_base) + lane);
+            uint32_t qhi_next = load_u32_opt<USE_SLC>(w_qs_base + 256u + lane);
+            _Float16 dh_next  = load_h16_opt<USE_SLC>(w_sc);
+            const uint32_t n_c_tot = n_grp * 4u;
+
+            #pragma nounroll
+            for (uint32_t g = 0; g < n_grp; ++g) {
+                const _Float16 dh = dh_next;
+                if (g + 1u < n_grp) {
+                    dh_next = load_h16_opt<USE_SLC>(w_sc + (uint64_t)(g + 1u) * 64u);
+                }
+
+                half2_t acc_h[NT];
+                #pragma unroll
+                for (int p = 0; p < NT; ++p) acc_h[p] = { (_Float16)0.0f, (_Float16)0.0f };
+
+                #pragma nounroll
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    const u32x4_t  qlo = qlo_next;
+                    const uint32_t qhi = qhi_next;
+                    const uint32_t next_idx = g * 4u + c + 1u;
+                    if (next_idx < n_c_tot) {
+                        Q_CGLOBAL(uint32_t) sub_p = w_qs_base + (uint64_t)next_idx * 320u;
+                        qlo_next = load_u4_opt<USE_SLC>((Q_CGLOBAL(u32x4_t))(sub_p) + lane);
+                        qhi_next = load_u32_opt<USE_SLC>(sub_p + 256u + lane);
+                    }
+                    run_chunk(qlo, qhi, g * 16u + c * 4u, acc_h);
+                }
+
+                const float dw = (float)dh * (1.0f / 121.0f);
+                #pragma unroll
+                for (int p = 0; p < NT; ++p) {
+                    const float xs = x_sc[(uint32_t)(row_ids.get(p) * n_grp) + g];
+                    acc_f32[p] = __builtin_fmaf(hsum_h2(acc_h[p]), dw * xs, acc_f32[p]);
+                }
+            }
+        }
+    } else {
+        #pragma nounroll
+        for (uint32_t g = 0; g < n_grp; ++g) {
+            const _Float16 dh = load_h16_opt<USE_SLC>(w_sc + (uint64_t)g * 64u);
+            Q_CONST(float) x_sc_g = x_sc + g;
+            asm volatile("" : "+s"(x_sc_g));
+
+            half2_t acc_h[NT];
+            #pragma unroll
+            for (int p = 0; p < NT; ++p) acc_h[p] = { (_Float16)0.0f, (_Float16)0.0f };
+
+            #pragma nounroll
+            for (uint32_t c = 0; c < 4u; ++c) {
+                Q_CGLOBAL(uint32_t) sub_p = w_qs_base + (uint64_t)(g * 4u + c) * 320u;
+                const u32x4_t  qlo = load_u4_opt<USE_SLC>((Q_CGLOBAL(u32x4_t))(sub_p) + lane);
+                const uint32_t qhi = load_u32_opt<USE_SLC>(sub_p + 256u + lane);
+                run_chunk(qlo, qhi, g * 16u + c * 4u, acc_h);
+            }
+
+            const float dw = (float)dh * (1.0f / 121.0f);
+            uint32_t ng_i = n_grp;
+            asm volatile("" : "+s"(ng_i));
+            #pragma unroll
+            for (int p = 0; p < NT; ++p) {
+                const float xs = x_sc_g[(uint32_t)(row_ids.get(p) * ng_i)];
+                acc_f32[p] = __builtin_fmaf(hsum_h2(acc_h[p]), dw * xs, acc_f32[p]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unified MoE Dispatch Wrappers (Decode/Verify *_dedup AND Alg-5 *_prefill!)
+// ============================================================================
+enum MoeFmtKind {
+    MOE_W4G64         = 0,
+    MOE_4ABM          = 1,
+    MOE_4A_EXACT      = 2,
+    MOE_BASE5         = 3,
+    MOE_VQ4D_S8_POS   = 4,
+    MOE_VQ4D_S8_FULL  = 5,
+    MOE_VQ4D_S10_POS  = 6,
+    MOE_VQ4D_S10_FULL = 7,
+};
+
+template <MoeFmtKind FMT, bool IS_DN, int NT, bool USE_SLC = true>
 static __device__ __forceinline__ void moe_exec_nt(
         QumaMoeMatmulArgs a,
         const u32x2_t *s_lut,
@@ -1706,29 +2639,44 @@ static __device__ __forceinline__ void moe_exec_nt(
         Q_CGLOBAL(u32x4_t)  w_qs = (Q_CGLOBAL(u32x4_t))w_exp_va + ((uint64_t)m_blk * n_grp * 2u) * 64u + lane;
         Q_CGLOBAL(_Float16) w_sc = (Q_CGLOBAL(_Float16))(w_exp_va + a.qs_bytes) + ((uint64_t)m_blk * n_grp) * 64u + lane;
         Q_CONST(u32x8_t)    x_u8 = (Q_CONST(u32x8_t))a.x_f16_va;
-        moe_w4g64_core<NT, IS_DN>(w_qs, w_sc, x_u8, x_sc, pair_tok, n_grp, poff, valid_cnt, acc);
+        moe_w4g64_core<NT, IS_DN, USE_SLC>(w_qs, w_sc, x_u8, x_sc, pair_tok, n_grp, poff, valid_cnt, acc);
     } else if constexpr (FMT == MOE_4ABM) {
         const uint32_t n_grp = a.K >> 8;
         Q_CGLOBAL(u32x4_t)  w_qs = (Q_CGLOBAL(u32x4_t))w_exp_va + ((uint64_t)m_blk * n_grp * 4u) * 64u + lane;
         Q_CGLOBAL(_Float16) w_sc = (Q_CGLOBAL(_Float16))(w_exp_va + a.qs_bytes) + ((uint64_t)m_blk * n_grp) * 64u + lane;
         Q_CONST(u32x8_t)    x_u8 = (Q_CONST(u32x8_t))a.x_f16_va;
-        moe_4abm_core<NT, IS_DN>(w_qs, w_sc, x_u8, x_sc, pair_tok, n_grp, poff, valid_cnt, acc);
+        moe_4abm_core<NT, IS_DN, USE_SLC>(w_qs, w_sc, x_u8, x_sc, pair_tok, n_grp, poff, valid_cnt, acc);
     } else if constexpr (FMT == MOE_4A_EXACT) {
         const uint32_t n_grp = a.K >> 8;
         Q_CGLOBAL(u32x4_t)  w_qs = (Q_CGLOBAL(u32x4_t))w_exp_va + ((uint64_t)m_blk * n_grp * 4u) * 64u + lane;
         Q_CGLOBAL(_Float16) w_sc = (Q_CGLOBAL(_Float16))(w_exp_va + a.qs_bytes) + ((uint64_t)m_blk * n_grp) * 64u + lane;
         Q_CONST(u32x8_t)    x_u8 = (Q_CONST(u32x8_t))a.x_f16_va;
-        moe_4a_exact_core<NT, IS_DN>(w_qs, w_sc, x_u8, x_sc, pair_tok, n_grp, poff, valid_cnt, acc);
-    } else {
+        moe_4a_exact_core<NT, IS_DN, USE_SLC>(w_qs, w_sc, x_u8, x_sc, pair_tok, n_grp, poff, valid_cnt, acc);
+    } else if constexpr (FMT == MOE_BASE5) {
         const uint32_t n_grp = a.K >> 8;
         const uint32_t k_h2  = a.K >> 1;
         Q_CGLOBAL(uint64_t) w_qs = (Q_CGLOBAL(uint64_t))w_exp_va + ((uint64_t)m_blk * n_grp * 10u) * 64u + lane;
         Q_CGLOBAL(_Float16) w_sc = (Q_CGLOBAL(_Float16))(w_exp_va + a.qs_bytes) + ((uint64_t)m_blk * n_grp) * 64u + lane;
         Q_CONST(uint32_t)   x_h2 = (Q_CONST(uint32_t))a.x_f16_va;
-        moe_base5_core<NT, IS_DN>(s_lut, w_qs, w_sc, x_h2, x_sc, pair_tok, n_grp, k_h2, poff, valid_cnt, acc);
+        moe_base5_core<NT, IS_DN, USE_SLC>(s_lut, w_qs, w_sc, x_h2, x_sc, pair_tok, n_grp, k_h2, poff, valid_cnt, acc);
+    } else if constexpr (FMT == MOE_VQ4D_S8_POS || FMT == MOE_VQ4D_S8_FULL) {
+        const uint32_t n_grp = a.K >> 8;
+        Q_CGLOBAL(u32x4_t)  w_qs = (Q_CGLOBAL(u32x4_t))w_exp_va + ((uint64_t)m_blk * n_grp * 4u) * 64u + lane;
+        Q_CGLOBAL(_Float16) w_sc = (Q_CGLOBAL(_Float16))(w_exp_va + a.qs_bytes) + ((uint64_t)m_blk * n_grp) * 64u + lane;
+        Q_CONST(u32x8_t)    x_u8 = (Q_CONST(u32x8_t))a.x_f16_va;
+        moe_vq4d_s8_core<NT, IS_DN, (FMT == MOE_VQ4D_S8_FULL), USE_SLC>(
+            s_lut, w_qs, w_sc, x_u8, x_sc, pair_tok, n_grp, poff, valid_cnt, acc);
+    } else {
+        const uint32_t n_grp = a.K >> 8;
+        Q_CGLOBAL(uint32_t) w_qs_base = (Q_CGLOBAL(uint32_t))w_exp_va + ((uint64_t)m_blk * n_grp * 4u) * 320u;
+        Q_CGLOBAL(_Float16) w_sc      = (Q_CGLOBAL(_Float16))(w_exp_va + a.qs_bytes) + ((uint64_t)m_blk * n_grp) * 64u + lane;
+        Q_CONST(u32x8_t)    x_u8      = (Q_CONST(u32x8_t))a.x_f16_va;
+        moe_vq4d_s10_core<NT, IS_DN, (FMT == MOE_VQ4D_S10_FULL), USE_SLC>(
+            s_lut, w_qs_base, w_sc, x_u8, x_sc, pair_tok, n_grp, lane, poff, valid_cnt, acc);
     }
 }
 
+// Single-strip GU dispatch (pcnt <= 8, SLC=true, existing formats + VQ4D-S10 Full!)
 template <MoeFmtKind FMT, int GU_SLOTS, bool ALIASES_LUT>
 static __device__ __forceinline__ void moe_gu_dispatch(
         QumaMoeMatmulArgs a,
@@ -1739,7 +2687,8 @@ static __device__ __forceinline__ void moe_gu_dispatch(
     if (u >= n_uniq) return;
 
     const uint32_t tid = threadIdx.x;
-    if constexpr (FMT == MOE_BASE5)    init_lut125_base5(const_cast<u32x2_t*>(s_lut), tid);
+    if constexpr (FMT == MOE_BASE5)         init_lut125_base5(const_cast<u32x2_t*>(s_lut), tid);
+    if constexpr (FMT == MOE_VQ4D_S10_FULL) init_lut_vq4d_s10_full(const_cast<u32x2_t*>(s_lut), tid);
 
     const uint32_t exp_id  = (uint32_t)((Q_CONST(int32_t))a.uniq_exp_va)[u];
     const uint32_t poff    = (uint32_t)((Q_CONST(int32_t))a.uniq_off_va)[u];
@@ -1754,24 +2703,24 @@ static __device__ __forceinline__ void moe_gu_dispatch(
 
     if (pcnt == 1u) {
         float acc[1];
-        moe_exec_nt<FMT, false, 1>(a, s_lut, w_exp, m_blk, lane, poff, 1u, acc);
+        moe_exec_nt<FMT, false, 1, true>(a, s_lut, w_exp, m_blk, lane, poff, 1u, acc);
         moe_gu_store<1, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave, lane, out_row, poff, 1u);
     } else if (pcnt == 2u) {
         float acc[2];
-        moe_exec_nt<FMT, false, 2>(a, s_lut, w_exp, m_blk, lane, poff, 2u, acc);
+        moe_exec_nt<FMT, false, 2, true>(a, s_lut, w_exp, m_blk, lane, poff, 2u, acc);
         moe_gu_store<2, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave, lane, out_row, poff, 2u);
     } else if (pcnt <= 4u) {
         float acc[4];
-        moe_exec_nt<FMT, false, 4>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
+        moe_exec_nt<FMT, false, 4, true>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
         moe_gu_store<4, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave, lane, out_row, poff, pcnt);
     } else {
-        // pcnt in 5..8 (single pass over expert weights — MAX_VERIFY_N == 8 -> pcnt <= 8 always!)
         float acc[8];
-        moe_exec_nt<FMT, false, 8>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
+        moe_exec_nt<FMT, false, 8, true>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
         moe_gu_store<8, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave, lane, out_row, poff, pcnt);
     }
 }
 
+// Single-strip DN dispatch (pcnt <= 8, SLC=true)
 template <MoeFmtKind FMT>
 static __device__ __forceinline__ void moe_dn_dispatch(QumaMoeMatmulArgs a, const u32x2_t *s_lut) {
     const uint32_t u      = blockIdx.y;
@@ -1779,7 +2728,7 @@ static __device__ __forceinline__ void moe_dn_dispatch(QumaMoeMatmulArgs a, cons
     if (u >= n_uniq) return;
 
     const uint32_t tid = threadIdx.x;
-    if constexpr (FMT == MOE_BASE5)    init_lut125_base5(const_cast<u32x2_t*>(s_lut), tid);
+    if constexpr (FMT == MOE_BASE5) init_lut125_base5(const_cast<u32x2_t*>(s_lut), tid);
 
     const uint32_t row = blockIdx.x * 128u + tid;
     if (row >= a.M) return;
@@ -1796,27 +2745,158 @@ static __device__ __forceinline__ void moe_dn_dispatch(QumaMoeMatmulArgs a, cons
 
     if (pcnt == 1u) {
         float acc[1];
-        moe_exec_nt<FMT, true, 1>(a, s_lut, w_exp, m_blk, lane, poff, 1u, acc);
+        moe_exec_nt<FMT, true, 1, true>(a, s_lut, w_exp, m_blk, lane, poff, 1u, acc);
         moe_dn_store<1>(acc, pw, y_out, a.M, row, poff, 1u);
     } else if (pcnt == 2u) {
         float acc[2];
-        moe_exec_nt<FMT, true, 2>(a, s_lut, w_exp, m_blk, lane, poff, 2u, acc);
+        moe_exec_nt<FMT, true, 2, true>(a, s_lut, w_exp, m_blk, lane, poff, 2u, acc);
         moe_dn_store<2>(acc, pw, y_out, a.M, row, poff, 2u);
     } else if (pcnt <= 4u) {
         float acc[4];
-        moe_exec_nt<FMT, true, 4>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
+        moe_exec_nt<FMT, true, 4, true>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
         moe_dn_store<4>(acc, pw, y_out, a.M, row, poff, pcnt);
     } else {
         float acc[8];
-        moe_exec_nt<FMT, true, 8>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
+        moe_exec_nt<FMT, true, 8, true>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
         moe_dn_store<8>(acc, pw, y_out, a.M, row, poff, pcnt);
+    }
+}
+
+// Alg-5 Outer-Stripped Prefill GU helper (L2-cached weights USE_SLC=false!):
+//   - pcnt <= 4: single-strip fast path (NT=1 or NT=4, zero loop overhead)
+//   - pcnt >  4: clean NT=8 strip loop (for off = 0; off < pcnt; off += 8; handles tail vc = min(rem, 8)!)
+//   Eliminates nested rem==1/2/4/8 branches inside off-loop -> 0 SGPR/VGPR spills across ALL 6 MoE formats!
+template <MoeFmtKind FMT, int GU_SLOTS, bool ALIASES_LUT, bool REINIT_S10_LUT = false, int MODE = 0>
+static __device__ __forceinline__ void moe_gu_prefill_strips(
+        QumaMoeMatmulArgs a,
+        u32x2_t *s_lut,
+        float (&s_up)[GU_SLOTS][64],
+        uint64_t w_exp,
+        uint32_t tid, uint32_t wave, uint32_t lane,
+        uint32_t m_blk, uint32_t out_row,
+        uint32_t poff, uint32_t pcnt) {
+    Q_GLOBAL(float) y_out = (Q_GLOBAL(float))a.y_out_va;
+
+    // MODE: 0 = full (pcnt<=4 fast + pcnt>4 loop), 1 = pcnt<=4 only, 2 = pcnt>4 loop only
+    if constexpr (MODE == 1) {
+        if (pcnt == 1u) {
+            float acc[1];
+            moe_exec_nt<FMT, false, 1, false>(a, s_lut, w_exp, m_blk, lane, poff, 1u, acc);
+            moe_gu_store<1, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave, lane, out_row, poff, 1u);
+        } else {
+            float acc[4];
+            moe_exec_nt<FMT, false, 4, false>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
+            moe_gu_store<4, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave, lane, out_row, poff, pcnt);
+        }
+    } else if constexpr (MODE == 2) {
+        if constexpr (FMT == MOE_BASE5) {
+            // Base-5 GU Prefill: NT=2 double-buffered s_load_dwordx8 strips (~30V/72S, 8w/SIMD, 0 spills!)
+            #pragma nounroll
+            for (uint32_t off = 0u; off < pcnt; off += 2u) {
+                if (off > 0u) __syncthreads();
+                const uint32_t cur_poff = poff + off;
+                const uint32_t rem      = pcnt - off;
+                const uint32_t vc       = (rem < 2u) ? rem : 2u;
+                uint32_t ln = lane;
+                asm volatile("" : "+v"(ln));
+                float acc[2];
+                moe_exec_nt<FMT, false, 2, false>(a, s_lut, w_exp, m_blk, ln, cur_poff, vc, acc);
+                moe_gu_store<2, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave, ln, blockIdx.x * 64u + ln, cur_poff, vc);
+            }
+        } else if constexpr (FMT == MOE_VQ4D_S10_FULL) {
+            // VQ4D-S10 GU Prefill (4w/SIMD -> 64 VGPR budget): omit extra +s pins so SGPR <= 100, 0 spills!
+            #pragma nounroll
+            for (uint32_t off = 0u; off < pcnt; off += 8u) {
+                if (off > 0u) {
+                    __syncthreads();
+                    if constexpr (REINIT_S10_LUT) {
+                        init_lut_vq4d_s10_full(s_lut, tid);
+                    }
+                }
+                const uint32_t cur_poff = poff + off;
+                const uint32_t rem      = pcnt - off;
+                const uint32_t vc       = (rem < 8u) ? rem : 8u;
+                float acc[8];
+                moe_exec_nt<FMT, false, 8, false>(a, s_lut, w_exp, m_blk, lane, cur_poff, vc, acc);
+                moe_gu_store<8, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave, lane, out_row, cur_poff, vc);
+            }
+        } else {
+            // Pin wave-uniform SGPRs + ln VGPR so LLVM never LICM-hoists 64-bit VGPR pointers across off-loop!
+            uint32_t m_blk_s = m_blk;
+            uint32_t wave_s  = wave;
+            uint64_t w_exp_s = w_exp;
+            asm volatile("" : "+s"(m_blk_s), "+s"(wave_s), "+s"(w_exp_s));
+            #pragma nounroll
+            for (uint32_t off = 0u; off < pcnt; off += 8u) {
+                if (off > 0u) __syncthreads();
+                const uint32_t cur_poff = poff + off;
+                const uint32_t rem      = pcnt - off;
+                const uint32_t vc       = (rem < 8u) ? rem : 8u;
+                uint32_t ln = lane;
+                asm volatile("" : "+v"(ln));
+                float acc[8];
+                moe_exec_nt<FMT, false, 8, false>(a, s_lut, w_exp_s, m_blk_s, ln, cur_poff, vc, acc);
+                moe_gu_store<8, GU_SLOTS, ALIASES_LUT>(acc, s_up, y_out, wave_s, ln, blockIdx.x * 64u + ln, cur_poff, vc);
+            }
+        }
+    } else {
+        if (pcnt <= 4u) {
+            moe_gu_prefill_strips<FMT, GU_SLOTS, ALIASES_LUT, false, 1>(a, s_lut, s_up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+        } else {
+            moe_gu_prefill_strips<FMT, GU_SLOTS, ALIASES_LUT, REINIT_S10_LUT, 2>(a, s_lut, s_up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+        }
+    }
+}
+
+// Alg-5 Outer-Stripped Prefill DN helper (L2-cached weights USE_SLC=false!)
+template <MoeFmtKind FMT, int MODE = 0>
+static __device__ __forceinline__ void moe_dn_prefill_strips(
+        QumaMoeMatmulArgs a,
+        const u32x2_t *s_lut,
+        uint64_t w_exp,
+        uint32_t m_blk, uint32_t lane, uint32_t row,
+        uint32_t poff, uint32_t pcnt) {
+    Q_CONST(float)  pw    = (Q_CONST(float))a.pair_w_va;
+    Q_GLOBAL(float) y_out = (Q_GLOBAL(float))a.y_out_va;
+
+    if constexpr (MODE == 1) {
+        if (pcnt == 1u) {
+            float acc[1];
+            moe_exec_nt<FMT, true, 1, false>(a, s_lut, w_exp, m_blk, lane, poff, 1u, acc);
+            moe_dn_store<1>(acc, pw, y_out, a.M, row, poff, 1u);
+        } else {
+            float acc[4];
+            moe_exec_nt<FMT, true, 4, false>(a, s_lut, w_exp, m_blk, lane, poff, pcnt, acc);
+            moe_dn_store<4>(acc, pw, y_out, a.M, row, poff, pcnt);
+        }
+    } else if constexpr (MODE == 2) {
+        uint32_t m_blk_s = m_blk;
+        uint64_t w_exp_s = w_exp;
+        asm volatile("" : "+s"(m_blk_s), "+s"(w_exp_s));
+        #pragma nounroll
+        for (uint32_t off = 0u; off < pcnt; off += 8u) {
+            const uint32_t cur_poff = poff + off;
+            const uint32_t rem      = pcnt - off;
+            const uint32_t vc       = (rem < 8u) ? rem : 8u;
+            uint32_t ln = lane;
+            asm volatile("" : "+v"(ln));
+            float acc[8];
+            moe_exec_nt<FMT, true, 8, false>(a, s_lut, w_exp_s, m_blk_s, ln, cur_poff, vc, acc);
+            moe_dn_store<8>(acc, pw, y_out, a.M, (m_blk_s << 6) + ln, cur_poff, vc);
+        }
+    } else {
+        if (pcnt <= 4u) {
+            moe_dn_prefill_strips<FMT, 1>(a, s_lut, w_exp, m_blk, lane, row, poff, pcnt);
+        } else {
+            moe_dn_prefill_strips<FMT, 2>(a, s_lut, w_exp, m_blk, lane, row, poff, pcnt);
+        }
     }
 }
 
 } // anonymous namespace
 
 // ============================================================================
-// EXPORTED C KERNEL SYMBOLS (ALL 64 SYMBOLS OWNED BY quma_gemv_moe.hip)
+// EXPORTED C KERNEL SYMBOLS (ALL 92 SYMBOLS OWNED BY quma_gemv_moe.hip)
 // ============================================================================
 
 // --- 1. Dense & lm_head W4A16_G32_SOA (8 symbols: nt1..nt8, BX = 64) ---
@@ -1833,6 +2913,21 @@ QUMA_DEF_DENSE_W4(6, 6)
 QUMA_DEF_DENSE_W4(7, 6)
 QUMA_DEF_DENSE_W4(8, 6)
 #undef QUMA_DEF_DENSE_W4
+
+// --- 1B. Alg-3 LM4_i8 Non-Uniform 4-bit Gaussian lm_head (8 symbols: nt1..nt8, 1 KiB LDS, BX = 64) ---
+#define QUMA_DEF_LM4(NT, MINW) \
+extern "C" __global__ __launch_bounds__(64, MINW) \
+void k_quma_lm4_g32_nt##NT(QumaDenseW4Args a) { lm4_g32_impl<NT>(a); }
+
+QUMA_DEF_LM4(1, 8)
+QUMA_DEF_LM4(2, 8)
+QUMA_DEF_LM4(3, 8)
+QUMA_DEF_LM4(4, 8)
+QUMA_DEF_LM4(5, 6)
+QUMA_DEF_LM4(6, 6)
+QUMA_DEF_LM4(7, 6)
+QUMA_DEF_LM4(8, 6)
+#undef QUMA_DEF_LM4
 
 // --- 2. Narrow-M Split-K W4A16_G32_SOA (16 symbols: sk4/sk16 x nt1..nt8, Locked #37 BX) ---
 #define QUMA_DEF_DENSE_SK(SK, NT, BX, MINW) \
@@ -1906,12 +3001,102 @@ QUMA_DEF_MATVEC_F16(8, 7, 6)
 QUMA_DEF_MATVEC_F16(8, 8, 6)
 #undef QUMA_DEF_MATVEC_F16
 
-// --- 4. Deduplicated 256-Expert MoE Kernels (8 symbols: GU & DN x 4 formats, BX = 128) ---
+// --- 3B. Alg-4 Stage 1 Fused GDN beta/alpha + sigmoid/exp-softplus (1 symbol, N = 1..64!) ---
+//     - N <= 8 (Decode/Verify, 1 tile/row): SLC L2-bypass + exact unclamped NT=1..8 (matches matvec_f16_sk1!)
+//     - N >  8 (Batch Prefill, 2..8 tiles/row): L2-cached weights (no SLC), rem==8 unclamped, tail clamped
+//     - ONE shared Wave64-parallel epilogue across lanes 0..rem-1 (8x parallel expf/log1pf, compact I$!)
+extern "C" __global__ __launch_bounds__(64, 6)
+void k_quma_gdn_ba_fused(QumaGdnBaFusedArgs a) {
+    const uint32_t t0 = blockIdx.x * 8u;
+    const uint32_t r  = blockIdx.y;
+    if (t0 >= a.N || r >= 64u) return;
 
-// 4a. W4A16_G64_SOA (0 LDS in K-loop; 512B epilogue-only SwiGLU exchange on GU, 0B on DN)
+    const uint32_t rem  = (a.N - t0 < 8u) ? (a.N - t0) : 8u;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t k_u4 = a.K >> 3;
+    const uint32_t k_u2 = a.K >> 2;
+    const uint32_t k_f4 = a.K >> 2;
+
+    Q_CGLOBAL(u32x4_t) wr_u4   = (Q_CGLOBAL(u32x4_t))a.w_f16_va + (uint64_t)r * k_u4;
+    Q_CGLOBAL(u32x2_t) wr_u2   = (Q_CGLOBAL(u32x2_t))a.w_f16_va + (uint64_t)r * k_u2;
+    Q_CGLOBAL(f32x4_t) x_f4_t0 = (Q_CGLOBAL(f32x4_t))a.x_f32_va + (uint64_t)t0 * k_f4;
+
+    float my_sum;
+    if (a.N <= 8u) {
+        if      (rem == 1u) my_sum = f16_row_reduce_lane<1, true, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 1u);
+        else if (rem == 2u) my_sum = f16_row_reduce_lane<2, true, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 2u);
+        else if (rem == 3u) my_sum = f16_row_reduce_lane<3, true, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 3u);
+        else if (rem == 4u) my_sum = f16_row_reduce_lane<4, true, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 4u);
+        else if (rem == 5u) my_sum = f16_row_reduce_lane<5, true, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 5u);
+        else if (rem == 6u) my_sum = f16_row_reduce_lane<6, true, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 6u);
+        else if (rem == 7u) my_sum = f16_row_reduce_lane<7, true, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 7u);
+        else                my_sum = f16_row_reduce_lane<8, true, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 8u);
+    } else {
+        if      (rem == 8u) my_sum = f16_row_reduce_lane<8, false, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 8u);
+        else if (rem <= 4u) my_sum = f16_row_reduce_lane<4, false, true >(wr_u4, wr_u2, x_f4_t0, a.K, lane, rem);
+        else                my_sum = f16_row_reduce_lane<8, false, true >(wr_u4, wr_u2, x_f4_t0, a.K, lane, rem);
+    }
+
+    if (lane < rem) {
+        Q_GLOBAL(float) ba_out = (Q_GLOBAL(float))a.ba_out_va;
+        float val;
+        if (r < 32u) {
+            val = 1.0f / (1.0f + expf(-my_sum));
+        } else {
+            const float a_h   = ((Q_CONST(float))a.gdn_a_va)[r - 32u];
+            const float dt_h  = ((Q_CONST(float))a.dt_bias_va)[r - 32u];
+            const float alpha = my_sum + dt_h;
+            const float sp    = (alpha > 20.0f) ? alpha : log1pf(expf(alpha));
+            val = expf(sp * a_h);
+        }
+        ba_out[(uint64_t)(t0 + lane) * 64u + r] = val;
+    }
+}
+
+// --- 3C. Alg-5 L2-Tiled Batch Prefill Dense & MatVec (3 symbols, N <= 64, NO SLC!) ---
+extern "C" __global__ __launch_bounds__(64, 6)
+void k_quma_dense_w4_g32_prefill(QumaPrefillDenseArgs a) {
+    dense_w4_prefill_impl(a);
+}
+
+extern "C" __global__ __launch_bounds__(64, 6)
+void k_quma_dense_w8_g32_prefill(QumaPrefillDenseArgs a) {
+    dense_w8_prefill_impl(a);
+}
+
+extern "C" __global__ __launch_bounds__(64, 6)
+void k_quma_matvec_f16_prefill(QumaMatvecF16Args a) {
+    const uint32_t t0 = blockIdx.x * 8u;
+    const uint32_t r  = blockIdx.y;
+    if (t0 >= a.N || r >= a.M) return;
+
+    const uint32_t rem  = (a.N - t0 < 8u) ? (a.N - t0) : 8u;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t k_u4 = a.K >> 3;
+    const uint32_t k_u2 = a.K >> 2;
+    const uint32_t k_f4 = a.K >> 2;
+
+    Q_CGLOBAL(u32x4_t) wr_u4   = (Q_CGLOBAL(u32x4_t))a.w_f16_va + (uint64_t)r * k_u4;
+    Q_CGLOBAL(u32x2_t) wr_u2   = (Q_CGLOBAL(u32x2_t))a.w_f16_va + (uint64_t)r * k_u2;
+    Q_CGLOBAL(f32x4_t) x_f4_t0 = (Q_CGLOBAL(f32x4_t))a.x_f32_va + (uint64_t)t0 * k_f4;
+
+    float my_sum;
+    if      (rem == 8u) my_sum = f16_row_reduce_lane<8, false, false>(wr_u4, wr_u2, x_f4_t0, a.K, lane, 8u);
+    else if (rem <= 4u) my_sum = f16_row_reduce_lane<4, false, true >(wr_u4, wr_u2, x_f4_t0, a.K, lane, rem);
+    else                my_sum = f16_row_reduce_lane<8, false, true >(wr_u4, wr_u2, x_f4_t0, a.K, lane, rem);
+
+    if (lane < rem) {
+        Q_GLOBAL(float) y = (Q_GLOBAL(float))a.y_f32_va;
+        y[(uint64_t)(t0 + lane) * a.M + r] = my_sum;
+    }
+}
+
+// --- 4. Deduplicated 256-Expert MoE Kernels (12 symbols: GU & DN x 6 formats, SLC, BX = 128) ---
+
+// 4a. W4A16_G64_SOA
 extern "C" __global__ __launch_bounds__(128, 6)
 void k_quma_moe_gu_w4g64_dedup(QumaMoeMatmulArgs a) {
-    __shared__ float s_up[2][64]; // 512 B (1 GCN5 LDS quantum, epilogue-only!)
+    __shared__ float s_up[2][64]; // 512 B
     moe_gu_dispatch<MOE_W4G64, 2, false>(a, nullptr, s_up);
 }
 
@@ -1920,10 +3105,10 @@ void k_quma_moe_dn_w4g64_dedup(QumaMoeMatmulArgs a) {
     moe_dn_dispatch<MOE_W4G64>(a, nullptr);
 }
 
-// 4b. 4A-BitMask-FP16 (1-op v_and_or_b32, 0 LDS in K-loop; 512B epilogue-only SwiGLU on GU, 0B on DN)
+// 4b. 4A-BitMask-FP16
 extern "C" __global__ __launch_bounds__(128, 6)
 void k_quma_moe_gu_4abm_dedup(QumaMoeMatmulArgs a) {
-    __shared__ float s_up[2][64]; // 512 B (1 GCN5 LDS quantum, epilogue-only!)
+    __shared__ float s_up[2][64]; // 512 B
     moe_gu_dispatch<MOE_4ABM, 2, false>(a, nullptr, s_up);
 }
 
@@ -1932,10 +3117,10 @@ void k_quma_moe_dn_4abm_dedup(QumaMoeMatmulArgs a) {
     moe_dn_dispatch<MOE_4ABM>(a, nullptr);
 }
 
-// 4c. 4A-Exact (TRUE 0-LDS v_perm_b32 Register LUT in K-loop! 512B epilogue-only on GU, 0B on DN!)
+// 4c. 4A-Exact (TRUE 0-LDS v_perm_b32 Register LUT!)
 extern "C" __global__ __launch_bounds__(128, 6)
 void k_quma_moe_gu_4a_exact_dedup(QumaMoeMatmulArgs a) {
-    __shared__ float s_up[2][64]; // 512 B (1 GCN5 LDS quantum, epilogue-only!)
+    __shared__ float s_up[2][64]; // 512 B
     moe_gu_dispatch<MOE_4A_EXACT, 2, false>(a, nullptr, s_up);
 }
 
@@ -1944,13 +3129,13 @@ void k_quma_moe_dn_4a_exact_dedup(QumaMoeMatmulArgs a) {
     moe_dn_dispatch<MOE_4A_EXACT>(a, nullptr);
 }
 
-// 4d. Base-5 LUT125 (1024B static LDS LUT125, aliased cleanly with s_up[2][64] after barrier on GU)
+// 4d. Base-5 LUT125 (1024 B LDS)
 extern "C" __global__ __launch_bounds__(128, 6)
 void k_quma_moe_gu_base5_dedup(QumaMoeMatmulArgs a) {
     __shared__ union {
         u32x2_t lut[128];
         float   up[2][64];
-    } smem; // Exact 1024 B (2 x 512 B)
+    } smem; // Exact 1024 B
     moe_gu_dispatch<MOE_BASE5, 2, true>(a, smem.lut, smem.up);
 }
 
@@ -1959,3 +3144,316 @@ void k_quma_moe_dn_base5_dedup(QumaMoeMatmulArgs a) {
     __shared__ u32x2_t s_lut[128]; // Exact 1024 B
     moe_dn_dispatch<MOE_BASE5>(a, s_lut);
 }
+
+// 4e. Alg-1 VQ4D-S8 Hybrid (pcnt <= 4 -> Pos 128 B; pcnt > 4 -> Full 2 KiB; 0.0 ULP identical!)
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_gu_vq4d_s8_dedup(QumaMoeMatmulArgs a) {
+    __shared__ union {
+        u32x2_t full[256];
+        u32x2_t pos[16];
+        float   up[2][64];
+    } smem; // Exact 2048 B (4 x 512 B)
+    const uint32_t u      = blockIdx.y;
+    const uint32_t n_uniq = (uint32_t)(*((Q_CONST(int32_t))a.n_uniq_va));
+    if (u >= n_uniq) return;
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t exp_id  = (uint32_t)((Q_CONST(int32_t))a.uniq_exp_va)[u];
+    const uint32_t poff    = (uint32_t)((Q_CONST(int32_t))a.uniq_off_va)[u];
+    const uint32_t pcnt    = (uint32_t)((Q_CONST(int32_t))a.uniq_cnt_va)[u];
+    const uint32_t wave    = tid >> 6;
+    const uint32_t lane    = tid & 63u;
+    const uint32_t m_blk   = blockIdx.x + (wave ? 8u : 0u);
+    const uint32_t out_row = blockIdx.x * 64u + lane;
+    const uint64_t w_exp   = a.w_base_va + (uint64_t)exp_id * a.stride_bytes;
+    Q_GLOBAL(float) y_out  = (Q_GLOBAL(float))a.y_out_va;
+
+    if (pcnt <= 4u) {
+        init_lut_vq4d_s8_pos(smem.pos, tid);
+        if (pcnt == 1u) {
+            float acc[1];
+            moe_exec_nt<MOE_VQ4D_S8_POS, false, 1, true>(a, smem.pos, w_exp, m_blk, lane, poff, 1u, acc);
+            moe_gu_store<1, 2, true>(acc, smem.up, y_out, wave, lane, out_row, poff, 1u);
+        } else if (pcnt == 2u) {
+            float acc[2];
+            moe_exec_nt<MOE_VQ4D_S8_POS, false, 2, true>(a, smem.pos, w_exp, m_blk, lane, poff, 2u, acc);
+            moe_gu_store<2, 2, true>(acc, smem.up, y_out, wave, lane, out_row, poff, 2u);
+        } else {
+            float acc[4];
+            moe_exec_nt<MOE_VQ4D_S8_POS, false, 4, true>(a, smem.pos, w_exp, m_blk, lane, poff, pcnt, acc);
+            moe_gu_store<4, 2, true>(acc, smem.up, y_out, wave, lane, out_row, poff, pcnt);
+        }
+    } else {
+        init_lut_vq4d_s8_full(smem.full, tid);
+        float acc[8];
+        moe_exec_nt<MOE_VQ4D_S8_FULL, false, 8, true>(a, smem.full, w_exp, m_blk, lane, poff, pcnt, acc);
+        moe_gu_store<8, 2, true>(acc, smem.up, y_out, wave, lane, out_row, poff, pcnt);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_dn_vq4d_s8_dedup(QumaMoeMatmulArgs a) {
+    __shared__ union {
+        u32x2_t full[256];
+        u32x2_t pos[16];
+    } smem; // Exact 2048 B
+    const uint32_t u      = blockIdx.y;
+    const uint32_t n_uniq = (uint32_t)(*((Q_CONST(int32_t))a.n_uniq_va));
+    if (u >= n_uniq) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row = blockIdx.x * 128u + tid;
+    if (row >= a.M) return;
+
+    const uint32_t exp_id = (uint32_t)((Q_CONST(int32_t))a.uniq_exp_va)[u];
+    const uint32_t poff   = (uint32_t)((Q_CONST(int32_t))a.uniq_off_va)[u];
+    const uint32_t pcnt   = (uint32_t)((Q_CONST(int32_t))a.uniq_cnt_va)[u];
+    const uint32_t m_blk  = row >> 6;
+    const uint32_t lane   = row & 63u;
+    const uint64_t w_exp  = a.w_base_va + (uint64_t)exp_id * a.stride_bytes;
+    Q_CONST(float)  pw    = (Q_CONST(float))a.pair_w_va;
+    Q_GLOBAL(float) y_out = (Q_GLOBAL(float))a.y_out_va;
+
+    if (pcnt <= 4u) {
+        init_lut_vq4d_s8_pos(smem.pos, tid);
+        if (pcnt == 1u) {
+            float acc[1];
+            moe_exec_nt<MOE_VQ4D_S8_POS, true, 1, true>(a, smem.pos, w_exp, m_blk, lane, poff, 1u, acc);
+            moe_dn_store<1>(acc, pw, y_out, a.M, row, poff, 1u);
+        } else if (pcnt == 2u) {
+            float acc[2];
+            moe_exec_nt<MOE_VQ4D_S8_POS, true, 2, true>(a, smem.pos, w_exp, m_blk, lane, poff, 2u, acc);
+            moe_dn_store<2>(acc, pw, y_out, a.M, row, poff, 2u);
+        } else {
+            float acc[4];
+            moe_exec_nt<MOE_VQ4D_S8_POS, true, 4, true>(a, smem.pos, w_exp, m_blk, lane, poff, pcnt, acc);
+            moe_dn_store<4>(acc, pw, y_out, a.M, row, poff, pcnt);
+        }
+    } else {
+        init_lut_vq4d_s8_full(smem.full, tid);
+        float acc[8];
+        moe_exec_nt<MOE_VQ4D_S8_FULL, true, 8, true>(a, smem.full, w_exp, m_blk, lane, poff, pcnt, acc);
+        moe_dn_store<8>(acc, pw, y_out, a.M, row, poff, pcnt);
+    }
+}
+
+// 4f. Alg-1 VQ4D-S10 Option A 4+1 (GU: ALL Full 8 KiB; DN: pcnt <= 4 Full 8 KiB, pcnt > 4 Pos 512 B!)
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_quma_moe_gu_vq4d_s10_dedup(QumaMoeMatmulArgs a) {
+    __shared__ union {
+        u32x2_t full[1024];
+        float   up[2][64];
+    } smem; // Exact 8192 B (16 x 512 B -> 4w/SIMD physical LDS cap)
+    moe_gu_dispatch<MOE_VQ4D_S10_FULL, 2, true>(a, smem.full, smem.up);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_quma_moe_dn_vq4d_s10_dedup(QumaMoeMatmulArgs a) {
+    __shared__ union {
+        u32x2_t full[1024];
+        u32x2_t pos[64];
+    } smem; // Exact 8192 B
+    const uint32_t u      = blockIdx.y;
+    const uint32_t n_uniq = (uint32_t)(*((Q_CONST(int32_t))a.n_uniq_va));
+    if (u >= n_uniq) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row = blockIdx.x * 128u + tid;
+    if (row >= a.M) return;
+
+    const uint32_t exp_id = (uint32_t)((Q_CONST(int32_t))a.uniq_exp_va)[u];
+    const uint32_t poff   = (uint32_t)((Q_CONST(int32_t))a.uniq_off_va)[u];
+    const uint32_t pcnt   = (uint32_t)((Q_CONST(int32_t))a.uniq_cnt_va)[u];
+    const uint32_t m_blk  = row >> 6;
+    const uint32_t lane   = row & 63u;
+    const uint64_t w_exp  = a.w_base_va + (uint64_t)exp_id * a.stride_bytes;
+    Q_CONST(float)  pw    = (Q_CONST(float))a.pair_w_va;
+    Q_GLOBAL(float) y_out = (Q_GLOBAL(float))a.y_out_va;
+
+    if (pcnt <= 4u) {
+        init_lut_vq4d_s10_full(smem.full, tid);
+        if (pcnt == 1u) {
+            float acc[1];
+            moe_exec_nt<MOE_VQ4D_S10_FULL, true, 1, true>(a, smem.full, w_exp, m_blk, lane, poff, 1u, acc);
+            moe_dn_store<1>(acc, pw, y_out, a.M, row, poff, 1u);
+        } else if (pcnt == 2u) {
+            float acc[2];
+            moe_exec_nt<MOE_VQ4D_S10_FULL, true, 2, true>(a, smem.full, w_exp, m_blk, lane, poff, 2u, acc);
+            moe_dn_store<2>(acc, pw, y_out, a.M, row, poff, 2u);
+        } else {
+            float acc[4];
+            moe_exec_nt<MOE_VQ4D_S10_FULL, true, 4, true>(a, smem.full, w_exp, m_blk, lane, poff, pcnt, acc);
+            moe_dn_store<4>(acc, pw, y_out, a.M, row, poff, pcnt);
+        }
+    } else {
+        init_lut_vq4d_s10_pos(smem.pos, tid);
+        float acc[8];
+        moe_exec_nt<MOE_VQ4D_S10_POS, true, 8, true>(a, smem.pos, w_exp, m_blk, lane, poff, pcnt, acc);
+        moe_dn_store<8>(acc, pw, y_out, a.M, row, poff, pcnt);
+    }
+}
+
+// --- 5. Alg-5 Batch Prefill MoE Kernels (12 symbols: GU & DN x 6 formats, L2-cached, N <= 64!) ---
+
+#define QUMA_MOE_PREFILL_PROLOGUE_GU() \
+    const uint32_t u      = blockIdx.y; \
+    const uint32_t n_uniq = (uint32_t)(*((Q_CONST(int32_t))a.n_uniq_va)); \
+    if (u >= n_uniq) return; \
+    const uint32_t tid     = threadIdx.x; \
+    const uint32_t exp_id  = (uint32_t)((Q_CONST(int32_t))a.uniq_exp_va)[u]; \
+    const uint32_t poff    = (uint32_t)((Q_CONST(int32_t))a.uniq_off_va)[u]; \
+    const uint32_t pcnt    = (uint32_t)((Q_CONST(int32_t))a.uniq_cnt_va)[u]; \
+    const uint32_t wave    = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 6)); \
+    const uint32_t lane    = tid & 63u; \
+    const uint32_t m_blk   = blockIdx.x + (wave ? 8u : 0u); \
+    const uint32_t out_row = blockIdx.x * 64u + lane; \
+    const uint64_t w_exp   = a.w_base_va + (uint64_t)exp_id * a.stride_bytes
+
+#define QUMA_MOE_PREFILL_PROLOGUE_DN() \
+    const uint32_t u      = blockIdx.y; \
+    const uint32_t n_uniq = (uint32_t)(*((Q_CONST(int32_t))a.n_uniq_va)); \
+    if (u >= n_uniq) return; \
+    const uint32_t tid  = threadIdx.x; \
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 6)); \
+    const uint32_t lane = tid & 63u; \
+    const uint32_t m_blk = blockIdx.x * 2u + wave; \
+    const uint32_t row  = (m_blk << 6) + lane; \
+    if (row >= a.M) return; \
+    const uint32_t exp_id = (uint32_t)((Q_CONST(int32_t))a.uniq_exp_va)[u]; \
+    const uint32_t poff   = (uint32_t)((Q_CONST(int32_t))a.uniq_off_va)[u]; \
+    const uint32_t pcnt   = (uint32_t)((Q_CONST(int32_t))a.uniq_cnt_va)[u]; \
+    const uint64_t w_exp  = a.w_base_va + (uint64_t)exp_id * a.stride_bytes
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_gu_w4g64_prefill(QumaMoeMatmulArgs a) {
+    __shared__ float s_up[2][64]; // 512 B
+    QUMA_MOE_PREFILL_PROLOGUE_GU();
+    moe_gu_prefill_strips<MOE_W4G64, 2, false>(a, nullptr, s_up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_dn_w4g64_prefill(QumaMoeMatmulArgs a) {
+    QUMA_MOE_PREFILL_PROLOGUE_DN();
+    moe_dn_prefill_strips<MOE_W4G64>(a, nullptr, w_exp, m_blk, lane, row, poff, pcnt);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_gu_4abm_prefill(QumaMoeMatmulArgs a) {
+    __shared__ float s_up[2][64]; // 512 B
+    QUMA_MOE_PREFILL_PROLOGUE_GU();
+    moe_gu_prefill_strips<MOE_4ABM, 2, false>(a, nullptr, s_up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_dn_4abm_prefill(QumaMoeMatmulArgs a) {
+    QUMA_MOE_PREFILL_PROLOGUE_DN();
+    moe_dn_prefill_strips<MOE_4ABM>(a, nullptr, w_exp, m_blk, lane, row, poff, pcnt);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_gu_4a_exact_prefill(QumaMoeMatmulArgs a) {
+    __shared__ float s_up[2][64]; // 512 B
+    QUMA_MOE_PREFILL_PROLOGUE_GU();
+    moe_gu_prefill_strips<MOE_4A_EXACT, 2, false>(a, nullptr, s_up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_dn_4a_exact_prefill(QumaMoeMatmulArgs a) {
+    QUMA_MOE_PREFILL_PROLOGUE_DN();
+    moe_dn_prefill_strips<MOE_4A_EXACT>(a, nullptr, w_exp, m_blk, lane, row, poff, pcnt);
+}
+
+// Base-5 Prefill GU: separate non-aliased s_lut (1024 B) + s_up (512 B) = 1536 B (3 x 512 B -> 10w/SIMD!)
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_gu_base5_prefill(QumaMoeMatmulArgs a) {
+    __shared__ u32x2_t s_lut[128];
+    __shared__ float   s_up[2][64]; // Total 1536 B (no aliasing across off+=8 strips!)
+    QUMA_MOE_PREFILL_PROLOGUE_GU();
+    init_lut125_base5(s_lut, tid);
+    moe_gu_prefill_strips<MOE_BASE5, 2, false>(a, s_lut, s_up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_dn_base5_prefill(QumaMoeMatmulArgs a) {
+    __shared__ u32x2_t s_lut[128]; // 1024 B
+    QUMA_MOE_PREFILL_PROLOGUE_DN();
+    init_lut125_base5(s_lut, tid);
+    moe_dn_prefill_strips<MOE_BASE5>(a, s_lut, w_exp, m_blk, lane, row, poff, pcnt);
+}
+
+// VQ4D-S8 Prefill GU: separate non-aliased LUT (2048 B) + s_up (512 B) = 2560 B (5 x 512 B -> 10w/SIMD!)
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_gu_vq4d_s8_prefill(QumaMoeMatmulArgs a) {
+    __shared__ union {
+        u32x2_t full[256];
+        u32x2_t pos[16];
+    } s_lut;
+    __shared__ float s_up[2][64]; // Total 2560 B (no aliasing across off+=8 strips!)
+    QUMA_MOE_PREFILL_PROLOGUE_GU();
+    if (pcnt <= 4u) {
+        init_lut_vq4d_s8_pos(s_lut.pos, tid);
+        moe_gu_prefill_strips<MOE_VQ4D_S8_POS, 2, false, false, 1>(a, s_lut.pos, s_up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+    } else {
+        init_lut_vq4d_s8_full(s_lut.full, tid);
+        moe_gu_prefill_strips<MOE_VQ4D_S8_FULL, 2, false, false, 2>(a, s_lut.full, s_up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void k_quma_moe_dn_vq4d_s8_prefill(QumaMoeMatmulArgs a) {
+    __shared__ union {
+        u32x2_t full[256];
+        u32x2_t pos[16];
+    } s_lut; // 2048 B
+    QUMA_MOE_PREFILL_PROLOGUE_DN();
+    if (pcnt <= 4u) {
+        init_lut_vq4d_s8_pos(s_lut.pos, tid);
+        moe_dn_prefill_strips<MOE_VQ4D_S8_POS, 1>(a, s_lut.pos, w_exp, m_blk, lane, row, poff, pcnt);
+    } else {
+        init_lut_vq4d_s8_full(s_lut.full, tid);
+        moe_dn_prefill_strips<MOE_VQ4D_S8_FULL, 2>(a, s_lut.full, w_exp, m_blk, lane, row, poff, pcnt);
+    }
+}
+
+// VQ4D-S10 Prefill GU: aliased 8 KiB union (4w/SIMD), safely re-inits s_lut before off > 0 strips!
+//   Uses non-readfirstlane wave/m_blk so SGPR stays <= 100 while 64-VGPR 4w/SIMD budget gives 0 spills!
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_quma_moe_gu_vq4d_s10_prefill(QumaMoeMatmulArgs a) {
+    __shared__ union {
+        u32x2_t full[1024];
+        float   up[2][64];
+    } smem; // Exact 8192 B (4w/SIMD!)
+    const uint32_t u      = blockIdx.y;
+    const uint32_t n_uniq = (uint32_t)(*((Q_CONST(int32_t))a.n_uniq_va));
+    if (u >= n_uniq) return;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t exp_id  = (uint32_t)((Q_CONST(int32_t))a.uniq_exp_va)[u];
+    const uint32_t poff    = (uint32_t)((Q_CONST(int32_t))a.uniq_off_va)[u];
+    const uint32_t pcnt    = (uint32_t)((Q_CONST(int32_t))a.uniq_cnt_va)[u];
+    const uint32_t wave    = tid >> 6;
+    const uint32_t lane    = tid & 63u;
+    const uint32_t m_blk   = blockIdx.x + (wave ? 8u : 0u);
+    const uint32_t out_row = blockIdx.x * 64u + lane;
+    const uint64_t w_exp   = a.w_base_va + (uint64_t)exp_id * a.stride_bytes;
+    init_lut_vq4d_s10_full(smem.full, tid);
+    moe_gu_prefill_strips<MOE_VQ4D_S10_FULL, 2, true, true, 0>(a, smem.full, smem.up, w_exp, tid, wave, lane, m_blk, out_row, poff, pcnt);
+}
+
+// VQ4D-S10 Prefill DN: pcnt <= 4 Full (8 KiB); pcnt > 4 Pos (512 B, initialized once for all strips!)
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_quma_moe_dn_vq4d_s10_prefill(QumaMoeMatmulArgs a) {
+    __shared__ union {
+        u32x2_t full[1024];
+        u32x2_t pos[64];
+    } smem; // Exact 8192 B
+    QUMA_MOE_PREFILL_PROLOGUE_DN();
+    if (pcnt <= 4u) {
+        init_lut_vq4d_s10_full(smem.full, tid);
+        moe_dn_prefill_strips<MOE_VQ4D_S10_FULL, 1>(a, smem.full, w_exp, m_blk, lane, row, poff, pcnt);
+    } else {
+        init_lut_vq4d_s10_pos(smem.pos, tid);
+        moe_dn_prefill_strips<MOE_VQ4D_S10_POS, 2>(a, smem.pos, w_exp, m_blk, lane, row, poff, pcnt);
+    }
+}
+#undef QUMA_MOE_PREFILL_PROLOGUE_GU
+#undef QUMA_MOE_PREFILL_PROLOGUE_DN
