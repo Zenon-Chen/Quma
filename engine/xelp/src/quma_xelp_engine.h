@@ -60,11 +60,13 @@ struct XeLpEngineConfig {
     bool    isolate_jit_proc  = true;  // Hard Gate #6: compile ZEBin in short-lived child process!
     bool    flash_gqa         = true;  // 16x-KV-reuse SLM-tiled FA2 prefill (xelp_gqa_flash_prefill_f16)
     bool    mem_report        = true;  // Log K32GetProcessMemoryInfo + VRAM ledger
-    float   temp              = 0.0f;  // Issue #14: 0.0 = exact greedy GPU argmax (0 overhead)
-    float   top_p             = 1.0f;  // Issue #14: nucleus sampling top-p when temp > 0
-    float   repeat_penalty    = 1.0f;  // Issue #14: anti-repeat penalty (1.0 = off)
-    int32_t repeat_last_n     = 64;    // Issue #14: repeat penalty window size
-    uint64_t seed             = 42ULL; // Issue #14: deterministic PRNG seed for sampling
+    float    temp              = 0.0f;  // Issue #14: 0.0 = exact greedy GPU argmax (0 overhead when penalties off)
+    float    top_p             = 1.0f;  // Issue #14: nucleus sampling top-p when temp > 0
+    int32_t  top_k             = 0;     // Issue #14: top-k sampling (0 = disabled / full vocab)
+    float    presence_penalty  = 0.0f;  // Issue #14: presence penalty over request-generated tokens
+    float    frequency_penalty = 0.0f;  // Issue #14: frequency penalty over request-generated tokens
+    float    repeat_penalty    = 1.0f;  // Issue #14: repetition penalty (>0 div, <=0 mul; 1.0 = off)
+    uint64_t seed              = 42ULL; // Issue #14: deterministic SplitMix64 PRNG seed for sampling
     float   tree_temp         = 1.0f;
     float   depth_pen         = -1.0f;
     int32_t max_verify_n      = 8;
@@ -1573,7 +1575,7 @@ struct QumaXeLpEngine {
             rt.zero_device_sync(df2.scratch.d_scratch_base, df2.scratch.scratch_bytes);
         }
         spec.reset();
-        sampler.reset_rng();
+        sampler.reset_request();
         gdn_defer_pending = 0;
         last_tok[0] = -1;
         last_tok[1] = -1;
@@ -1658,8 +1660,8 @@ struct QumaXeLpEngine {
                 if (!ensure_draft_cmdlist(a, dv)) return false;
             }
         }
-        sampler.configure((int32_t) target.weights.hdr.vocab_size, cfg.temp, cfg.top_p,
-                          cfg.repeat_penalty, cfg.repeat_last_n, cfg.seed);
+        sampler.configure((int32_t) target.weights.hdr.vocab_size, cfg.temp, cfg.top_p, cfg.top_k,
+                          cfg.presence_penalty, cfg.frequency_penalty, cfg.repeat_penalty, cfg.seed);
         if (cfg.mem_report) rt.alloc.vram.print_report();
         return true;
     }
@@ -1824,8 +1826,14 @@ struct QumaXeLpEngine {
         last_tok[1] = tok_id;
         spec.kv_len     += 1;
         spec.df2_kv_ctx += 1;
-        spec.update_draft_vocab(h_top1_pin[0]);
+        if (!out_logits_opt) spec.update_draft_vocab(h_top1_pin[0]);
         return h_top1_pin[0];
+    }
+
+    // On-demand single-node logits copy from d_logits[node_idx * V] after verify_tree (0 kernel changes!)
+    void read_verify_node_logits(int32_t node_idx, float * dst_v) {
+        const size_t V = target.weights.hdr.vocab_size;
+        rt.copy_sync(dst_v, target.scratch.d_logits + (size_t) node_idx * V, V * sizeof(float));
     }
 
     void verify_tree(const XeLpDraftTree & tree, int32_t * out_top1,
@@ -1882,10 +1890,8 @@ struct QumaXeLpEngine {
         rt.wait_and_reset_fence();
         if (cd_xray_out) collect_draft_xray(*cd_xray_out, budget.A);
 
-        const float st = sampler.is_stochastic() ? sampler.temp : 0.0f;
-        XeLpRng * sr   = sampler.is_stochastic() ? &sampler.rng : nullptr;
-        const bool ok = spec.build_tree_from_draft_outputs(anchor_tok, budget, h_df2_ids, h_df2_vals, h_df2_gate, next_tree,
-                                                           nullptr, 0, st, sr);
+        // DFlash2 draft_tree is always a deterministic function of prefix (never consumes sampler.rng!)
+        const bool ok = spec.build_tree_from_draft_outputs(anchor_tok, budget, h_df2_ids, h_df2_vals, h_df2_gate, next_tree);
         if (out_draft_ms) *out_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return ok;
     }
@@ -1954,10 +1960,8 @@ struct QumaXeLpEngine {
             collect_draft_xray(*cd_xray_out, budget.A);
         }
 
-        const float st = sampler.is_stochastic() ? sampler.temp : 0.0f;
-        XeLpRng * sr   = sampler.is_stochastic() ? &sampler.rng : nullptr;
-        const bool ok = spec.build_tree_from_draft_outputs(acc.next_anchor_tok, budget, h_df2_ids, h_df2_vals, h_df2_gate, next_tree,
-                                                           nullptr, 0, st, sr);
+        // DFlash2 draft_tree is always a deterministic function of prefix (never consumes sampler.rng!)
+        const bool ok = spec.build_tree_from_draft_outputs(acc.next_anchor_tok, budget, h_df2_ids, h_df2_vals, h_df2_gate, next_tree);
         if (out_draft_ms) *out_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return ok;
     }
@@ -2690,44 +2694,46 @@ struct QumaXeLpEngine {
             std::fprintf(stderr, "[Quma-XeLP] --verify-spec requires a prompt and DFlash2 draft model (--draft)\n");
             return false;
         }
-        if (sampler.is_stochastic()) {
-            std::fprintf(stderr, "[Quma-XeLP] --verify-spec checks deterministic parity (requires --temp 0; --repeat-penalty is supported!)\n");
-            return false;
-        }
         const size_t V = target.weights.hdr.vocab_size;
-        const bool use_rp = sampler.is_active();
+        const bool use_smp = sampler.is_active();
         std::vector<float> host_logits;
-        if (use_rp) host_logits.resize(8ULL * V);
+        if (use_smp) host_logits.resize(V);
 
-        std::printf("\n[Quma-XeLP] === --verify-spec (100%% Lossless Parity: Spec vs Pure N=1, n=%d, rp=%.2f) ===\n",
-                    n_gen, sampler.repeat_penalty);
+        std::printf("\n[Quma-XeLP] === --verify-spec (100%% Bit-Exact Parity: Spec vs Pure N=1, n=%d, temp=%.3f, top_p=%.3f, top_k=%d, pres=%.3f, freq=%.3f, rep=%.3f, seed=%llu) ===\n",
+                    n_gen, sampler.temp, sampler.top_p, sampler.top_k,
+                    sampler.presence_penalty, sampler.frequency_penalty, sampler.repeat_penalty,
+                    (unsigned long long) sampler.init_seed);
 
         std::vector<int32_t> gold_toks;
-        std::vector<int32_t> gold_hist(prompt.begin(), prompt.end());
         gold_toks.reserve((size_t) n_gen);
         reset_state();
-        int32_t cur = prefill(prompt.data(), (int32_t) prompt.size(), nullptr, use_rp ? host_logits.data() : nullptr);
-        if (use_rp) cur = sampler.sample_logits_inplace(host_logits.data(), (int32_t) V, gold_hist.data(), gold_hist.size());
+        int32_t cur = prefill(prompt.data(), (int32_t) prompt.size(), nullptr, use_smp ? host_logits.data() : nullptr);
+        if (use_smp) {
+            cur = sampler.sample_logits_inplace(host_logits.data(), (int32_t) V);
+            sampler.record_generated(cur);
+        }
         gold_toks.push_back(cur);
-        gold_hist.push_back(cur);
         auto t0_g = std::chrono::steady_clock::now();
         while ((int32_t) gold_toks.size() < n_gen && spec.kv_len < cfg.max_ctx - 1 && !tok.is_eog(cur)) {
-            cur = decode_one(cur, use_rp ? host_logits.data() : nullptr);
-            if (use_rp) cur = sampler.sample_logits_inplace(host_logits.data(), (int32_t) V, gold_hist.data(), gold_hist.size());
+            cur = decode_one(cur, use_smp ? host_logits.data() : nullptr);
+            if (use_smp) {
+                cur = sampler.sample_logits_inplace(host_logits.data(), (int32_t) V);
+                sampler.record_generated(cur);
+            }
             gold_toks.push_back(cur);
-            gold_hist.push_back(cur);
         }
         const double gold_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_g).count();
 
         std::vector<int32_t> spec_toks;
-        std::vector<int32_t> spec_hist(prompt.begin(), prompt.end());
         spec_toks.reserve((size_t) n_gen);
         reset_state();
-        int32_t first_tok = prefill(prompt.data(), (int32_t) prompt.size(), nullptr, use_rp ? host_logits.data() : nullptr);
-        if (use_rp) first_tok = sampler.sample_logits_inplace(host_logits.data(), (int32_t) V, spec_hist.data(), spec_hist.size());
+        int32_t first_tok = prefill(prompt.data(), (int32_t) prompt.size(), nullptr, use_smp ? host_logits.data() : nullptr);
+        if (use_smp) {
+            first_tok = sampler.sample_logits_inplace(host_logits.data(), (int32_t) V);
+            sampler.record_generated(first_tok);
+        }
         spec.init_after_prefill(prompt.data(), prompt.size(), first_tok);
         spec_toks.push_back(first_tok);
-        spec_hist.push_back(first_tok);
 
         int32_t n_rounds = 0, tot_acc = 0;
         auto t0_s = std::chrono::steady_clock::now();
@@ -2741,16 +2747,16 @@ struct QumaXeLpEngine {
                     const bool was_bypass = spec.should_bypass_spec();
                     const bool last_byp   = (was_bypass && spec.bypass_rem == 1);
                     auto tb0 = std::chrono::steady_clock::now();
-                    anchor_tok = decode_one_with_df2_inject(anchor_tok, use_rp ? host_logits.data() : nullptr, last_byp);
-                    if (use_rp) {
-                        anchor_tok = sampler.sample_logits_inplace(host_logits.data(), (int32_t) V, spec_hist.data(), spec_hist.size());
+                    anchor_tok = decode_one_with_df2_inject(anchor_tok, use_smp ? host_logits.data() : nullptr, last_byp);
+                    if (use_smp) {
+                        anchor_tok = sampler.sample_logits_inplace(host_logits.data(), (int32_t) V);
+                        sampler.record_generated(anchor_tok);
                         spec.update_draft_vocab(anchor_tok);
                     }
                     const float b1_ms = (float) std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
                     spec.record_b1_time_ms(b1_ms);
                     if (was_bypass) spec.on_bypass_step();
                     spec_toks.push_back(anchor_tok);
-                    spec_hist.push_back(anchor_tok);
                     ++n_rounds; ++tot_acc;
                     has_tree = false;
                     if (tok.is_eog(anchor_tok)) break;
@@ -2766,19 +2772,19 @@ struct QumaXeLpEngine {
                 }
                 if (spec.kv_len + cur_tree.N > cfg.max_ctx) break;
                 int32_t top1[16] = {};
-                verify_tree(cur_tree, top1, use_rp ? host_logits.data() : nullptr);
+                verify_tree(cur_tree, top1, nullptr);
                 XeLpAcceptResult acc{};
                 const int32_t rem = n_gen - (int32_t) spec_toks.size();
-                if (use_rp) {
-                    sampler.extract_accept_path_sampled(cur_tree, host_logits.data(), (int32_t) V,
-                                                        spec_hist.data(), spec_hist.size(),
-                                                        rem, spec.cfg.eos_id, spec.cfg.pad_id, acc);
+                if (use_smp) {
+                    sampler.extract_accept_path_sampled_ondemand(
+                        cur_tree, (int32_t) V, rem, spec.cfg.eos_id, spec.cfg.pad_id, acc,
+                        [&](int32_t node_idx, float * dst) { read_verify_node_logits(node_idx, dst); });
                 } else {
                     xelp_extract_accept_path(cur_tree, top1, rem, spec.cfg.eos_id, spec.cfg.pad_id, acc);
                 }
                 for (int i = 0; i < acc.n_emitted; ++i) {
                     spec_toks.push_back(acc.emitted_tokens[i]);
-                    spec_hist.push_back(acc.emitted_tokens[i]);
+                    if (use_smp) sampler.record_generated(acc.emitted_tokens[i]);
                 }
                 ++n_rounds; tot_acc += acc.valid_acc;
                 const int32_t next_kv = spec.kv_len + acc.valid_acc;

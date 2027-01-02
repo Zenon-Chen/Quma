@@ -58,11 +58,15 @@ static void print_usage(const char * prog) {
         "  --no-moe-w4s-gu-opt    Disable fused gate+up X_q8 reuse for W4_SYM_G256 MoE GU (default: ON)\n"
         "  --no-moe-w4s-dn-m16    Disable 2xM 128-row/WG for W4_SYM_G256 MoE DN (default: ON)\n"
         "  --two-fence-cd         Use separate fences for cl_commit & cl_draft (A/B knob)\n"
-        "  --temp <float>         Sampling temperature (default: 0.0 = exact greedy; >0 = lossless SpecInfer)\n"
-        "  --top-p <float>        Nucleus sampling top-p when --temp > 0 (default: 1.0)\n"
-        "  --repeat-penalty <f>   Anti-repeat penalty over last-N window (default: 1.0 = off)\n"
-        "  --repeat-last-n <int>  Repeat penalty history window (default: 64)\n"
-        "  --seed <uint64>        Deterministic PRNG seed for sampling (default: 42)\n"
+        "  --temp <float>             Sampling temperature (default: 0.0 = exact greedy; >0 = exact deterministic-tree spec sampling)\n"
+        "  --top-p <float>            Nucleus sampling top-p when --temp > 0 (default: 1.0)\n"
+        "  --top-k <int>              Top-k sampling when --temp > 0 (default: 0 = disabled / full vocab)\n"
+        "  --presence-penalty <f>     Presence penalty over request-generated tokens (default: 0.0)\n"
+        "  --frequency-penalty <f>    Frequency penalty over request-generated tokens (default: 0.0)\n"
+        "  --repeat-penalty <f>       Repetition penalty over request-generated tokens (>0 div, <=0 mul; default: 1.0 = off)\n"
+        "  --seed <uint64>            Deterministic SplitMix64 PRNG seed for sampling (default: 42)\n"
+        "                             (Qwen4 presets -- Thinking: --temp 1.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0;\n"
+        "                                              Non-thinking: --temp 0.7 --top-p 0.80 --top-k 20 --presence-penalty 1.5)\n"
         "  --no-isolate-jit       Compile ZEBin in-process instead of isolated JIT child process\n"
         "  --xray                 Capture and print L0 hardware timestamp breakdown\n"
         "  --mem-report           Print full VRAM + K32GetProcessMemoryInfo ledger (default: ON)\n"
@@ -291,13 +295,34 @@ int main(int argc, char ** argv) {
             cfg.moe_w4s_dn_m16 = false;
         } else if (arg == "--temp") {
             cfg.temp = (float) std::atof(need_val(arg.c_str()));
-            if (cfg.temp < 0.0f) cfg.temp = 0.0f;
+            if (!std::isfinite(cfg.temp) || cfg.temp < 0.0f) cfg.temp = 0.0f;
         } else if (arg == "--top-p") {
             cfg.top_p = (float) std::atof(need_val(arg.c_str()));
-        } else if (arg == "--repeat-penalty") {
+            if (!std::isfinite(cfg.top_p) || cfg.top_p <= 0.0f || cfg.top_p > 1.0f) cfg.top_p = 1.0f;
+        } else if (arg == "--top-k") {
+            cfg.top_k = std::atoi(need_val(arg.c_str()));
+            if (cfg.top_k < 0) cfg.top_k = 0;
+        } else if (arg == "--presence-penalty") {
+            cfg.presence_penalty = (float) std::atof(need_val(arg.c_str()));
+            if (!std::isfinite(cfg.presence_penalty)) {
+                std::fprintf(stderr, "[Quma-XeLP] --presence-penalty must be finite\n");
+                return 1;
+            }
+        } else if (arg == "--frequency-penalty") {
+            cfg.frequency_penalty = (float) std::atof(need_val(arg.c_str()));
+            if (!std::isfinite(cfg.frequency_penalty)) {
+                std::fprintf(stderr, "[Quma-XeLP] --frequency-penalty must be finite\n");
+                return 1;
+            }
+        } else if (arg == "--repeat-penalty" || arg == "--repetition-penalty") {
             cfg.repeat_penalty = (float) std::atof(need_val(arg.c_str()));
+            if (!std::isfinite(cfg.repeat_penalty) || cfg.repeat_penalty <= 0.0f) {
+                std::fprintf(stderr, "[Quma-XeLP] --repeat-penalty must be finite and > 0.0\n");
+                return 1;
+            }
         } else if (arg == "--repeat-last-n") {
-            cfg.repeat_last_n = std::atoi(need_val(arg.c_str()));
+            (void) std::atoi(need_val(arg.c_str()));
+            std::fprintf(stderr, "[Quma-XeLP] Note: --repeat-last-n is deprecated; penalties apply across all request-generated tokens.\n");
         } else if (arg == "--seed") {
             cfg.seed = (uint64_t) std::strtoull(need_val(arg.c_str()), nullptr, 0);
         } else if (arg == "--no-isolate-jit") {
@@ -387,17 +412,13 @@ int main(int argc, char ** argv) {
         return ok ? 0 : 1;
     }
 
-    // Standard Generation Loop (Zero-overhead GPU argmax when temp==0 & rp==1; exact SpecInfer when active!)
+    // Standard Generation Loop (Zero-overhead GPU argmax when temp==0 & penalties off;
+    // exact deterministic-tree speculative sampling + on-demand node logits when active!)
     eng.reset_state();
     const size_t V_vocab = eng.target.weights.hdr.vocab_size;
     const bool   use_smp = eng.sampler.is_active();
     std::vector<float> host_logits;
-    if (use_smp) host_logits.resize(8ULL * V_vocab);
-    std::vector<int32_t> tok_hist;
-    if (use_smp) {
-        tok_hist.reserve(prompt_ids.size() + (size_t) n_predict + 16);
-        tok_hist.assign(prompt_ids.begin(), prompt_ids.end());
-    }
+    if (use_smp) host_logits.resize(V_vocab);
 
     double prefill_ms = 0.0;
     XeLpXRaySummary pf_xray_sample{};
@@ -405,9 +426,8 @@ int main(int argc, char ** argv) {
                                     use_smp ? host_logits.data() : nullptr,
                                     cfg.enable_xray ? &pf_xray_sample : nullptr);
     if (use_smp) {
-        first_tok = eng.sampler.sample_logits_inplace(host_logits.data(), (int32_t) V_vocab,
-                                                      tok_hist.data(), tok_hist.size());
-        tok_hist.push_back(first_tok);
+        first_tok = eng.sampler.sample_logits_inplace(host_logits.data(), (int32_t) V_vocab);
+        eng.sampler.record_generated(first_tok);
     }
     if (eng.has_df2) eng.spec.init_after_prefill(prompt_ids.data(), prompt_ids.size(), first_tok);
     const double prefill_tps = (prefill_ms > 0.0) ? ((double) prompt_ids.size() * 1000.0 / prefill_ms) : 0.0;
@@ -444,9 +464,8 @@ int main(int argc, char ** argv) {
                 XeLpXRaySummary * xr = (cfg.enable_xray && !got_xray && n_rounds == 1) ? &xray_sample : nullptr;
                 cur = eng.decode_one(cur, use_smp ? host_logits.data() : nullptr, xr);
                 if (use_smp) {
-                    cur = eng.sampler.sample_logits_inplace(host_logits.data(), (int32_t) V_vocab,
-                                                            tok_hist.data(), tok_hist.size());
-                    tok_hist.push_back(cur);
+                    cur = eng.sampler.sample_logits_inplace(host_logits.data(), (int32_t) V_vocab);
+                    eng.sampler.record_generated(cur);
                 }
                 if (xr) got_xray = true;
                 generated.push_back(cur);
@@ -466,9 +485,8 @@ int main(int argc, char ** argv) {
                     auto tb0 = std::chrono::steady_clock::now();
                     anchor_tok = eng.decode_one_with_df2_inject(anchor_tok, use_smp ? host_logits.data() : nullptr, last_byp);
                     if (use_smp) {
-                        anchor_tok = eng.sampler.sample_logits_inplace(host_logits.data(), (int32_t) V_vocab,
-                                                                       tok_hist.data(), tok_hist.size());
-                        tok_hist.push_back(anchor_tok);
+                        anchor_tok = eng.sampler.sample_logits_inplace(host_logits.data(), (int32_t) V_vocab);
+                        eng.sampler.record_generated(anchor_tok);
                         eng.spec.update_draft_vocab(anchor_tok);
                     }
                     const float b1_ms = (float) std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
@@ -495,21 +513,21 @@ int main(int argc, char ** argv) {
 
                 int32_t top1[16] = {};
                 XeLpXRaySummary * xr = (cfg.enable_xray && !got_xray && n_rounds == 1) ? &xray_sample : nullptr;
-                eng.verify_tree(cur_tree, top1, use_smp ? host_logits.data() : nullptr, xr);
+                eng.verify_tree(cur_tree, top1, nullptr, xr);
                 if (xr) got_xray = true;
 
                 XeLpAcceptResult acc{};
                 const int32_t rem = n_predict - (int32_t) generated.size();
                 if (use_smp) {
-                    eng.sampler.extract_accept_path_sampled(cur_tree, host_logits.data(), (int32_t) V_vocab,
-                                                            tok_hist.data(), tok_hist.size(),
-                                                            rem, eng.spec.cfg.eos_id, eng.spec.cfg.pad_id, acc);
+                    eng.sampler.extract_accept_path_sampled_ondemand(
+                        cur_tree, (int32_t) V_vocab, rem, eng.spec.cfg.eos_id, eng.spec.cfg.pad_id, acc,
+                        [&](int32_t node_idx, float * dst) { eng.read_verify_node_logits(node_idx, dst); });
                 } else {
                     xelp_extract_accept_path(cur_tree, top1, rem, eng.spec.cfg.eos_id, eng.spec.cfg.pad_id, acc);
                 }
                 for (int i = 0; i < acc.n_emitted; ++i) {
                     generated.push_back(acc.emitted_tokens[i]);
-                    if (use_smp) tok_hist.push_back(acc.emitted_tokens[i]);
+                    if (use_smp) eng.sampler.record_generated(acc.emitted_tokens[i]);
                     emit_tok_stdout(acc.emitted_tokens[i]);
                 }
                 ++n_rounds; tot_acc += acc.valid_acc;

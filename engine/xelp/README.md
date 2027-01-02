@@ -16,8 +16,8 @@ Zero-dependency, driver-level C++17 / Level Zero / OpenCL 3.0 inference engine f
 - **Static Immutable Level Zero Graph Replay + Zero-`MapViewOfFile` I/O**:
   - Pre-recorded closed `IN_ORDER` (`0x8`) command lists (`cl_verify[1..8]`, `cl_decode1_df2`, `cl_draft[1..7]`, `cl_commit`, `cl_gdn_flush`) with single-fence dual-list commit+draft submission, PR #5 4-step deferred GDN rank-1 writeback (`+0 B` VRAM), 8-tok SLM-tiled online-softmax GQA Split-KV (supporting `--ctx` up to `32768`), and `19.2 MHz` hardware X-Ray timestamps.
   - Strict zero-`MapViewOfFile` host I/O: Win32 `OVERLAPPED` `QD=16` asynchronous `ReadFile` for the `10.73 GiB` `IQ4_NL` PLE table and `tok_embd` keeps non-VRAM host RSS at **`~182-190 MiB`** (total peak working set **`17.19 GiB`** for `uhd-w4s`, **`13.44 GiB`** for `uhd-int3`).
-- **Lossless Tree Speculative Decoding + Dynamic Ratio-Calibrated Bypass + SpecInfer**:
-  - Calibrated DFlash2 candidate tree (`N=8`) with Heavy-Light DFS zero-snapshot GDN recurrence, circular `SWA=2048` clobber-free DFlash2 KV ring, runtime `ema_spec_ms / ema_b1_ms` dynamic `N=1` bypass (`cl_decode1_df2`) eliminating low-entropy negative speedup, plus `--repeat-penalty` and lossless residual rejection sampling (`--temp > 0 --top-p <p>`).
+- **Lossless Tree Speculative Decoding + Dynamic Ratio-Calibrated Bypass + Exact Sampling & Penalties**:
+  - Calibrated DFlash2 candidate tree (`N=8`) with Heavy-Light DFS zero-snapshot GDN recurrence, circular `SWA=2048` clobber-free DFlash2 KV ring, runtime `ema_spec_ms / ema_b1_ms` dynamic `N=1` bypass (`cl_decode1_df2`) eliminating low-entropy negative speedup, plus request-scoped penalties (`--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`) and exact deterministic-tree speculative sampling (`--temp`, `--top-p`, `--top-k`, `--seed`) achieving 100% bit-exact parity (`--verify-spec first_diff = -1`) with pure `N=1` decoding at zero overhead in greedy mode.
 
 ## Build (Zero External GPU SDKs)
 
@@ -66,12 +66,12 @@ engine\xelp\build\quma_xelp.exe ^
   --draft dflash-Qwen4-35B-A3B-Q8_0.gguf ^
   --tokenizer tiktoken.model --ctx 8192 --prefill-chunk 128 --xray -n 128
 
-REM 6. Sampling with anti-repeat penalty + lossless SpecInfer
+REM 6. Sampling with penalties + exact deterministic-tree speculative sampling (100% --verify-spec parity!)
 engine\xelp\build\quma_xelp.exe ^
   -m qwen4-35b-a3b-uhd770-w4s.quma ^
   --ple Qwen4-35B-A3B-engram-IQ4_NL.gguf_file ^
   --draft dflash-Qwen4-35B-A3B-Q8_0.gguf ^
-  --tokenizer tiktoken.model --temp 0.6 --top-p 0.9 --repeat-penalty 1.05 --seed 42 -n 256
+  --tokenizer tiktoken.model --temp 0.7 --top-p 0.80 --top-k 20 --presence-penalty 1.5 --seed 42 -n 256
 ```
 
 Locked defaults (all overridable via CLI flags):
@@ -125,7 +125,8 @@ Correctness gates passed live on real weights: **`93/93` `0 B` spill**, **`--syn
 - `src/xelp_runtime.h` -- Pure-`LoadLibrary` Level Zero + isolated-child lazy OpenCL IGC JIT + `.ze_info` v1.58 zero-spill parser + VRAM tracker.
 - `src/quma_xelp_types.h` -- Shared `XeLpStepMeta`, `.quma` v3 / v2 header (`QZEN4V1\0`), quantized weight/state/scratch descriptors.
 - `src/quma_xelp_loader.h` -- `.quma` streaming loader (`<= 32 MiB` staging, zero `MapViewOfFile`), load-time transposes, Win32 `OVERLAPPED` `QD=16` PLE reader, DFlash2 BF16/GGUF loader.
-- `src/quma_xelp_tree.h` -- Heavy-Light DFS bytecode emitter, calibrated tree builder, PR #12 dynamic ratio-calibrated `N=1` bypass, Issue #14 anti-repeat & lossless SpecInfer sampler.
+- `src/quma_xelp_tree.h` -- Heavy-Light DFS bytecode emitter, calibrated tree builder, PR #12 dynamic ratio-calibrated `N=1` bypass, Issue #14 request-scoped penalties & exact deterministic-tree speculative sampler.
+- `tests/test_xelp_sampling.cpp` -- Standalone C++17 host unit tests for penalty math, path-incremental penalties, multi-branch tree + bypass bit-exact parity vs pure `N=1`, and Monte Carlo unbiasedness.
 - `src/quma_xelp_tokenizer.h` -- Standalone Tiktoken + GGUF tokenizer & Qwen4 anti-injection chat template.
 - `src/quma_xelp_engine.h` -- Full 40L + 5L DFlash2 static command-list orchestrator, PR #5 4-step deferred GDN state machine, `N=16/64/128` prefill pipeline, & `--synthetic-gate` / `--debug-det` / `--verify-spec` suites.
 - `src/main.cpp` -- Pure-`KERNEL32.dll` UTF-8 Windows CLI entry point.
