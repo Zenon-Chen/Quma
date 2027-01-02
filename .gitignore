@@ -3,6 +3,7 @@ engine/quma-cli.exe
 engine/gfx90c/build/
 engine/xelp/build/
 xelp_cache/
+engine/xe2/build/
 shell/target/
 *.exe
 *.dll
@@ -12,6 +13,7 @@ shell/target/
 *.pdb
 *.exp
 *.hsaco
+*.zebin
 *.bc
 __pycache__/
 *.pyc

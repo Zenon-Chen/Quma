@@ -1,6 +1,6 @@
 {
   "schema_version": "quma.catalog.v1",
-  "catalog_revision": "2027.01.02-1",
+  "catalog_revision": "2027.01.02-2",
   "min_launcher_version": "0.2.3",
   "mirrors": {
     "github_releases": {
@@ -187,6 +187,50 @@
       "recommended_bundles": []
     },
     {
+      "profile_id": "intel-xe2-lpg-11g-combined",
+      "status": "cli_supported",
+      "priority": 60,
+      "family": "Intel Xe2-LPG (Lunar Lake / Arc 140V / 130V — Windows Level Zero CLI supported, Launcher/Server planned)",
+      "match": {
+        "vendor_id": "0x8086",
+        "pci_device_ids": [
+          "0x64A0",
+          "0x64B0",
+          "0x6420"
+        ],
+        "gfx_arches": [
+          "xe2_lpg"
+        ],
+        "pci_id_labels": {
+          "0x64A0": "Intel Arc 140V / 130V GPU (Lunar Lake, Xe2-LPG)",
+          "0x64B0": "Intel Arc 140V / 130V GPU (Lunar Lake, Xe2-LPG)",
+          "0x6420": "Intel Arc Graphics (Lunar Lake, Xe2-LPG)"
+        },
+        "memory_gate_mode": "shared_system_memory",
+        "min_combined_gpu_mem_gib": 11.0,
+        "min_combined_gpu_mem_bytes": 11811160064,
+        "min_physical_ram_gib": 16.0,
+        "recommended_physical_ram_gib": 32.0,
+        "min_disk_free_gib": 30.0,
+        "prefer_ssd_nvme": true,
+        "os_min_build": 22621,
+        "os_recommended_build": 22621,
+        "notes_intel": "Verified on Intel Core Ultra 7 258V / Arc 140V (0x8086:0x64A0, 32 GiB LPDDR5X-8533, Windows 11, Intel Graphics Driver 32.0.101.9261). Uses pure System32 ze_loader.dll + lazy OpenCL.dll with zero external SDKs; explicit GPU allocation 10.58 GiB (<= 11.00 GiB strict incl. driver overhead)."
+      },
+      "diagnostic_code": "INTEL_XE2_CLI_ONLY",
+      "recommended_bundles": [
+        {
+          "bundle_id": "qwen4-35b-a3b-xe2-p2-deep14",
+          "role": "default",
+          "display_name": "Qwen4-35B-A3B · P2-Deep14-Strict11 + DFlash2 Q8_0 (Intel Xe2-LPG CLI)",
+          "manifest_path": "manifests/qwen4-35b-a3b-xe2.json",
+          "hip_gpu_alloc_gib": 10.58,
+          "disk_footprint_gib": 22.14,
+          "notes": "Zero-SDK Windows Level Zero CLI engine (engine/xe2/, KERNEL32.dll only). 10.5759 GiB explicit GPU VRAM (10.9759 GiB <= 11.00 GiB incl. driver overhead) at ctx=4096 with N=128 prefill + Q8_0 DFlash2 + IQ4_NL PLE. 100% bit-exact (--verify-spec)."
+        }
+      ]
+    },
+    {
       "profile_id": "intel-xelp-gen12-cli",
       "status": "cli_supported",
       "priority": 55,
@@ -361,6 +405,14 @@
       "message_zh": "检测到受支持的 Intel Gen12.2 Xe-LP 核显（{gpu_name}，PCI {vendor_id}:{device_id}）。当前仓库已提供零 SDK 依赖的 Windows 原生 Level Zero CLI 引擎（engine/xelp/，单二进制仅静态链接 KERNEL32.dll，93/93 内核零溢出），请运行 engine\\xelp\\build.bat 构建并配合 bundles/manifests/qwen4-35b-a3b-xelp.json（推荐 4-bit）或 qwen4-35b-a3b-xelp-int3.json（紧凑 3-bit）使用；Windows 启动器与 OpenAI 服务壳层集成在规划中。",
       "message_en": "Supported Intel Gen12.2 Xe-LP iGPU ({gpu_name}, PCI {vendor_id}:{device_id}) detected. Quma provides a zero-SDK native Windows Level Zero CLI engine under engine/xelp/ (single binary linking KERNEL32.dll only, 93/93 zero-spill kernels); build with engine\\xelp\\build.bat and use bundles/manifests/qwen4-35b-a3b-xelp.json (recommended 4-bit) or qwen4-35b-a3b-xelp-int3.json (compact 3-bit). Windows Launcher / OpenAI server DLL integration is planned.",
       "docs_url": "https://github.com/Zenon-Chen/Quma/tree/main/engine/xelp"
+    },
+    "INTEL_XE2_CLI_ONLY": {
+      "severity": "info",
+      "title_zh": "检测到已支持 CLI 引擎的 Intel Xe2-LPG 核显（Lunar Lake / Arc 140V）",
+      "title_en": "Intel Xe2-LPG iGPU Detected (Windows CLI Engine Supported)",
+      "message_zh": "检测到受支持的 Intel Xe2-LPG 核显（{gpu_name}，PCI {vendor_id}:{device_id}）。当前仓库已提供零 SDK 依赖的 Windows 原生 Level Zero CLI 引擎（engine/xe2/，单二进制仅静态链接 KERNEL32.dll），请运行 engine\\xe2\\build.bat 构建并配合 bundles/manifests/qwen4-35b-a3b-xe2.json 权重使用；Windows 启动器与 OpenAI 服务壳层（quma_engine.dll）集成计划中。",
+      "message_en": "Supported Intel Xe2-LPG iGPU ({gpu_name}, PCI {vendor_id}:{device_id}) detected. Quma provides a zero-SDK native Windows Level Zero CLI engine under engine/xe2/ (single binary linking KERNEL32.dll only); build with engine\\xe2\\build.bat and use bundles/manifests/qwen4-35b-a3b-xe2.json. Windows Launcher / OpenAI server DLL integration is planned.",
+      "docs_url": "https://github.com/Zenon-Chen/Quma/tree/main/engine/xe2"
     },
     "GPU_UNSUPPORTED_PLANNED": {
       "severity": "block",
