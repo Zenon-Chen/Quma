@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Windows host test, independent of ROCm, weights and the graphics driver.
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include "../quma_ple_win.h"
+// 此宿主机测试无需 ROCm、模型权重或图形驱动。
+#include "../quma_ple.h"
 #include <array>
 #include <cassert>
 #include <filesystem>
@@ -52,8 +50,13 @@ static void fixture(const fs::path & path, uint32_t dtype, bool truncate = false
 }
 
 int main() {
+#ifdef _WIN32
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto pid = getpid();
+#endif
     const auto path = fs::temp_directory_path() /
-        ("quma-ple-" + std::to_string(GetCurrentProcessId()) + ".gguf");
+        ("quma-ple-" + std::to_string(pid) + ".gguf");
     QumaHeader h{};
     for (int i = 0; i < 16; ++i) {
         h.ple_offsets[i] = i;
@@ -103,6 +106,19 @@ int main() {
     assert(reader.open(path.u8string().c_str(), h, error) == QUMA_ERR_INVALID_FORMAT);
     assert(error.find("single-tensor") != std::string::npos);
 
+    // 使用非页对齐的切片验证映射与文件流的生命周期彼此独立。
+    fixture(path, 20u);
+    const std::string path_utf8 = path.u8string();
+    QumaFilePath mapped_path;
+    assert(mapped_path.assign(path_utf8.c_str()));
+    FILE * fp = mapped_path.open_stream();
+    assert(fp);
+    QumaReadMapping mapping;
+    assert(!mapping.map(fp, 1ULL << 32, 1));
+    const auto * view = mapping.map(fp, 1, 3);
+    std::fclose(fp);
+    assert(view && std::memcmp(view, "GUF", 3) == 0);
+    mapping.reset();
     fs::remove(path);
     std::puts("PLE IQ4_NL/Q8_0, 4D, long-key, cache, alignment and format checks passed");
 }

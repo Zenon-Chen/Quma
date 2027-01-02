@@ -10,13 +10,7 @@
 //   - Bounds-checked GGUF & safetensors parsers + token-ID bounds checks
 //   - Checked HIP calls + hipStreamCaptureModeThreadLocal + stream sync before graph destroy/teardown
 //   - KV capacity allocated with +16 headroom (max_ctx >= target_max_ctx + 16)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "quma_host.h"
 #include "quma_kernels.cuh"
 #include "quma_capi.h"
 #include <cstdio>
@@ -32,7 +26,7 @@
 #include <thread>
 
 // ============================================================================
-// Shared UTF-8 -> UTF-16 Helper & Logger (used by both Engine and DFlash2)
+// 引擎和 DFlash2 共用的日志接口。
 // ============================================================================
 struct QumaLogger {
     quma_log_callback cb = nullptr;
@@ -56,8 +50,6 @@ struct QumaLogger {
         }
     }
 };
-
-#include "quma_host_win.h"
 
 static inline QumaStatus quma_hip_err(hipError_t e, const char * where, std::string & err_out) {
     if (e == hipSuccess) return QUMA_OK;
@@ -599,8 +591,7 @@ struct QumaDFlash2Lib {
     float adapt_try = 10.0f;
     int   adapt_last_depth = 0;
 
-    HANDLE h_file = INVALID_HANDLE_VALUE;
-    HANDLE h_map  = nullptr;
+    QumaReadMapping draft_mapping;
     const uint8_t * mmap_base = nullptr;
     size_t          file_size = 0;
     const uint8_t * sel_prev_ptr = nullptr;
@@ -909,31 +900,27 @@ struct QumaDFlash2Lib {
         vocab_size = target_vocab_size;
         auto t0 = std::chrono::steady_clock::now();
 
-        std::wstring wpath;
-        if (!quma_utf8_to_wide(path, wpath)) {
+        QumaFilePath draft_path;
+        if (!draft_path.assign(path)) {
             err_out = "DFlash2: invalid UTF-8 draft_path";
             return QUMA_ERR_INVALID_ARG;
         }
-        h_file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h_file == INVALID_HANDLE_VALUE) {
+        FILE * fp = draft_path.open_stream();
+        if (!fp) {
             err_out = std::string("DFlash2: cannot open draft file: ") + path;
             return QUMA_ERR_IO;
         }
-        LARGE_INTEGER fsz{};
-        if (!GetFileSizeEx(h_file, &fsz) || fsz.QuadPart < 16) {
+        const int64_t size = quma_file_seek(fp, 0, SEEK_END) == 0 ? quma_file_tell(fp) : -1;
+        if (size < 16) {
+            std::fclose(fp);
             err_out = "DFlash2: draft file is empty or unreadable";
             return QUMA_ERR_INVALID_FORMAT;
         }
-        file_size = (size_t) fsz.QuadPart;
-        h_map = CreateFileMappingW(h_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!h_map) {
-            err_out = "DFlash2: CreateFileMappingW failed";
-            return QUMA_ERR_IO;
-        }
-        mmap_base = (const uint8_t *) MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0);
+        file_size = (size_t) size;
+        mmap_base = draft_mapping.map(fp, 0, file_size);
+        std::fclose(fp);
         if (!mmap_base) {
-            err_out = "DFlash2: MapViewOfFile failed";
+            err_out = "DFlash2: failed to map draft file";
             return QUMA_ERR_IO;
         }
 
@@ -2058,9 +2045,8 @@ struct QumaDFlash2Lib {
         }
         if (d_kv)       { (void) hipFree(d_kv);      d_kv = nullptr; }
         if (d_scratch)  { (void) hipFree(d_scratch); d_scratch = nullptr; }
-        if (mmap_base)  { UnmapViewOfFile(mmap_base); mmap_base = nullptr; }
-        if (h_map)      { CloseHandle(h_map); h_map = nullptr; }
-        if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
+        draft_mapping.reset();
+        mmap_base = nullptr;
         sel_prev_ptr = nullptr;
         sel_next_ptr = nullptr;
     }

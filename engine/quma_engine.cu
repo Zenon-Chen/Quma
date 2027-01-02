@@ -6,12 +6,10 @@
 //     + 30L Gated DeltaNet + 10L QSA Full Attention (IMRoPE) + 40L L2-Dedup SoA MoE
 //     + Shared Expert + Final HC Head + Exact W4A8_G32_SOA LM_HEAD
 //   - Portable across RDNA 3 & RDNA 3.5 APUs (gfx1103 / gfx1150 / gfx1151 / gfx1152)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#include "quma_host.h"
 #include "quma_kernels.cuh"
 #include "quma_forward.cuh"
-#include "quma_ple_win.h"
+#include "quma_ple.h"
 #include "quma_dflash2.cuh"
 #include <cstdio>
 #include <cstdlib>
@@ -92,9 +90,7 @@ struct QumaLayerWeights {
 struct QumaEngine {
     QumaHeader hdr{};
     FILE * fp_model = nullptr; // fallback reader for CPU tok_embd
-    HANDLE h_embd_file = INVALID_HANDLE_VALUE;
-    HANDLE h_embd_map  = nullptr;
-    const void     * embd_map_view = nullptr;
+    QumaReadMapping embd_mapping;
     const uint16_t * tok_embd_mmap = nullptr; // zero-commit read-only mmap of CPU tok_embd!
     uint64_t tok_embd_file_off = 0;
     QumaPleReader ple_reader;
@@ -223,7 +219,7 @@ struct QumaEngine {
         }
         moe_dn_is_vq4d_s10 = (hdr.moe_mode == QUMA_MOE_MIXED_4A_VQ4DS10);
         std::vector<QumaTensorDesc> descs(hdr.n_tensors);
-        _fseeki64(fp_model, (int64_t) hdr.dir_off, SEEK_SET);
+        quma_file_seek(fp_model, (int64_t) hdr.dir_off, SEEK_SET);
         if (std::fread(descs.data(), sizeof(QumaTensorDesc), hdr.n_tensors, fp_model) != hdr.n_tensors) {
             std::fprintf(stderr, "[Quma] Failed to read directory!\n"); return false;
         }
@@ -240,7 +236,7 @@ struct QumaEngine {
 
         auto t0 = std::chrono::steady_clock::now();
         quma_check(hipMalloc(&d_weights, hdr.gpu_arena_bytes), "hipMalloc d_weights");
-        _fseeki64(fp_model, (int64_t) hdr.gpu_arena_off, SEEK_SET);
+        quma_file_seek(fp_model, (int64_t) hdr.gpu_arena_off, SEEK_SET);
         constexpr size_t CHUNK = 64ULL * 1024 * 1024;
         std::vector<uint8_t> buf(CHUNK);
         size_t rem = hdr.gpu_arena_bytes, off = 0;
@@ -272,25 +268,12 @@ struct QumaEngine {
 
         tok_embd_file_off = hdr.cpu_arena_off + dmap.at("tok_embd").offset;
         // Map ONLY the read-only CPU tok_embd slice (~0.947 GiB, zero commit charge!)
-        {
-            const uint64_t gran = 65536ULL;
-            const uint64_t map_off = tok_embd_file_off & ~(gran - 1ULL);
-            const uint64_t map_delta = tok_embd_file_off - map_off;
-            const size_t   map_bytes = (size_t) map_delta + (size_t) hdr.vocab_size * 2048ULL * 2ULL;
-            h_embd_file = CreateFileA(quma_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h_embd_file != INVALID_HANDLE_VALUE) {
-                h_embd_map = CreateFileMappingA(h_embd_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-                if (h_embd_map) {
-                    embd_map_view = MapViewOfFile(h_embd_map, FILE_MAP_READ,
-                                                  (DWORD)(map_off >> 32), (DWORD)(map_off & 0xFFFFFFFFu), map_bytes);
-                    if (embd_map_view) {
-                        tok_embd_mmap = (const uint16_t *)((const uint8_t *) embd_map_view + map_delta);
-                        std::printf("[Quma] Mapped CPU tok_embd view (%.3f GiB read-only, 0 commit)\n",
-                                    (hdr.vocab_size * 2048.0 * 2.0) / 1073741824.0);
-                    }
-                }
-            }
+        const uint64_t tok_embd_bytes = (uint64_t) hdr.vocab_size * 2048ULL * 2ULL;
+        tok_embd_mmap = reinterpret_cast<const uint16_t *>(
+            embd_mapping.map(fp_model, tok_embd_file_off, tok_embd_bytes));
+        if (tok_embd_mmap) {
+            std::printf("[Quma] Mapped CPU tok_embd view (%.3f GiB read-only, 0 commit)\n",
+                        tok_embd_bytes / 1073741824.0);
         }
         head_hc_norm = (const float *) get_ptr("head.hc_norm");
         head_hc_down = get_w4("head.hc_down");
@@ -505,7 +488,7 @@ struct QumaEngine {
             for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
         } else {
             uint16_t row_f16[2048];
-            _fseeki64(fp_model, (int64_t)(tok_embd_file_off + (uint64_t) tok * 2048ULL * 2ULL), SEEK_SET);
+            quma_file_seek(fp_model, (int64_t)(tok_embd_file_off + (uint64_t) tok * 2048ULL * 2ULL), SEEK_SET);
             std::fread(row_f16, 2, 2048, fp_model);
             for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
         }
@@ -941,9 +924,8 @@ struct QumaEngine {
         if (h_par_pin)   (void) hipHostFree(h_par_pin);
         if (h_dfs_pin)   (void) hipHostFree(h_dfs_pin);
         if (h_path_pin)  (void) hipHostFree(h_path_pin);
-        if (embd_map_view) UnmapViewOfFile(embd_map_view);
-        if (h_embd_map)    CloseHandle(h_embd_map);
-        if (h_embd_file != INVALID_HANDLE_VALUE) CloseHandle(h_embd_file);
+        embd_mapping.reset();
+        tok_embd_mmap = nullptr;
         if (fp_model) std::fclose(fp_model);
         if (d_weights) (void) hipFree(d_weights);
         if (d_state)   (void) hipFree(d_state);

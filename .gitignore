@@ -4,6 +4,7 @@ engine/gfx90c/build/
 engine/xelp/build/
 xelp_cache/
 engine/xe2/build/
+/engine/build-linux/
 shell/target/
 *.exe
 *.dll

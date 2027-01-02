@@ -1449,6 +1449,7 @@ mod tests {
         assert!(!pf.diagnostics.iter().any(|d| d.contains("HIP_DRIVER_TOO_OLD")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_storage_path_resolution_handles_relative_nonexistent_and_extended_prefix() {
         let cwd = Path::new(r"D:\workspace\Quma");

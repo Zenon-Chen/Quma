@@ -8,13 +8,7 @@
 //   - Fuses attn_q+k+v [2560,2048] (with zero-copy [512,2048] K+V slice for inject!) and ffn_gate+up [12288,2048]!
 //   - Zero-VRAM CPU mmap for selector_predecessor/successor (BF16 / Q8_0 / Q4_0 -> 0 GPU VRAM, ~0.04 ms!)
 //   - Zero-scratch-spill 2-Stage GPU Top-16 + Calibrated Adaptive Expected-Gain Tree Scheduler!
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "quma_host.h"
 #include "quma_kernels.cuh"
 #include <cstdio>
 #include <cstdlib>
@@ -565,8 +559,7 @@ struct QumaDFlash2 {
     int   adapt_last_depth = 0;
 
     // Memory-mapped file for zero-VRAM CPU selector tables
-    HANDLE h_file = INVALID_HANDLE_VALUE;
-    HANDLE h_map  = nullptr;
+    QumaReadMapping draft_mapping;
     const uint8_t * mmap_base = nullptr;
     size_t          file_size = 0;
     const uint8_t * sel_prev_ptr = nullptr;
@@ -842,15 +835,18 @@ struct QumaDFlash2 {
         max_ctx = ctx_len;
         auto t0 = std::chrono::steady_clock::now();
 
-        h_file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h_file == INVALID_HANDLE_VALUE) { std::fprintf(stderr, "[DFlash2] Cannot open %s\n", path); return false; }
-        LARGE_INTEGER fsz{};
-        GetFileSizeEx(h_file, &fsz);
-        file_size = (size_t) fsz.QuadPart;
-        h_map = CreateFileMappingA(h_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!h_map) { std::fprintf(stderr, "[DFlash2] CreateFileMapping failed\n"); return false; }
-        mmap_base = (const uint8_t *) MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0);
-        if (!mmap_base) { std::fprintf(stderr, "[DFlash2] MapViewOfFile failed\n"); return false; }
+        FILE * fp = std::fopen(path, "rb");
+        if (!fp) { std::fprintf(stderr, "[DFlash2] Cannot open %s\n", path); return false; }
+        const int64_t size = quma_file_seek(fp, 0, SEEK_END) == 0 ? quma_file_tell(fp) : -1;
+        if (size < 16) {
+            std::fclose(fp);
+            std::fprintf(stderr, "[DFlash2] Draft file is too small or unreadable\n");
+            return false;
+        }
+        file_size = (size_t) size;
+        mmap_base = draft_mapping.map(fp, 0, file_size);
+        std::fclose(fp);
+        if (!mmap_base) { std::fprintf(stderr, "[DFlash2] Failed to map draft file\n"); return false; }
 
         bool is_gguf = (file_size >= 16 && std::memcmp(mmap_base, "GGUF", 4) == 0);
         std::vector<uint8_t> h_arena;
@@ -1653,8 +1649,7 @@ struct QumaDFlash2 {
         for (int s = 0; s < 3; ++s) if (d_weight_slabs[s]) (void) hipFree(d_weight_slabs[s]);
         if (d_kv)       (void) hipFree(d_kv);
         if (d_scratch)  (void) hipFree(d_scratch);
-        if (mmap_base)  UnmapViewOfFile(mmap_base);
-        if (h_map)      CloseHandle(h_map);
-        if (h_file != INVALID_HANDLE_VALUE) CloseHandle(h_file);
+        draft_mapping.reset();
+        mmap_base = nullptr;
     }
 };

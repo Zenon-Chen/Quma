@@ -3,9 +3,6 @@
 //   1. DFlash2 SWA power-of-two ring KV buffer bit-exact parity across wrap points (2048, 2064, 4096, 5000).
 //   2. GQA-8Q Shared-KV + Graph-Safe Split-KV FlashDecoding accuracy & speedup vs legacy k_quma_gqa_attn_gated
 //      across kv_len={1,64,511,512,513,2048,8192,32768}, N={1,8,16}, causal & random tree_mask.
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 #include "../quma_dflash2_lib.cuh"
 #include <cassert>
 #include <cmath>

@@ -1,7 +1,7 @@
 #pragma once
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Shared host-side Qwen4 PLE reader for the GFX11 CLI and DLL.
-#include "quma_host_win.h"
+#include "quma_host.h"
 #include "quma_format.h"
 #include "quma_capi.h"
 #include <atomic>
@@ -32,7 +32,7 @@ struct QumaPleReader {
         uint64_t row_id;
     };
 
-    HANDLE h_io[N_IO];
+    QumaReadHandle h_io[N_IO];
     uint64_t data_start = 0;
     uint64_t n_rows = 0;
     uint64_t file_size = 0;
@@ -60,16 +60,11 @@ struct QumaPleReader {
     uint8_t prefetch_bufs[16 * Q8_BYTES];
 
     QumaPleReader() {
-        for (int i = 0; i < N_IO; ++i) h_io[i] = INVALID_HANDLE_VALUE;
+        for (int i = 0; i < N_IO; ++i) h_io[i] = QUMA_INVALID_READ_HANDLE;
     }
 
-    void read_row(HANDLE h, uint64_t row, uint8_t * dst) {
-        const uint64_t off = data_start + row * row_bytes;
-        OVERLAPPED ov{};
-        ov.Offset     = (DWORD)(off & 0xFFFFFFFFu);
-        ov.OffsetHigh = (DWORD)(off >> 32);
-        DWORD br = 0;
-        if (row >= n_rows || !ReadFile(h, dst, (DWORD)row_bytes, &br, &ov) || br != row_bytes)
+    void read_row(QumaReadHandle handle, uint64_t row, uint8_t * dst) {
+        if (row >= n_rows || !quma_read_at(handle, dst, row_bytes, data_start + row * row_bytes))
             io_failed.store(true, std::memory_order_relaxed);
     }
 
@@ -96,21 +91,21 @@ struct QumaPleReader {
 
     QumaStatus open(const char * gguf_path, const QumaHeader & hdr, std::string & err_out) {
         close();
-        std::wstring wpath;
-        if (!quma_utf8_to_wide(gguf_path, wpath)) {
+        QumaFilePath path;
+        if (!path.assign(gguf_path)) {
             err_out = "PLE: invalid UTF-8 ple_path";
             return QUMA_ERR_INVALID_ARG;
         }
-        FILE * fp = _wfopen(wpath.c_str(), L"rb");
+        FILE * fp = path.open_stream();
         if (!fp) {
             err_out = std::string("PLE: cannot open PLE GGUF: ") + gguf_path;
             return QUMA_ERR_IO;
         }
-        if (_fseeki64(fp, 0, SEEK_END) != 0) { std::fclose(fp); err_out = "PLE: seek failed"; return QUMA_ERR_IO; }
-        int64_t fsz = _ftelli64(fp);
+        if (quma_file_seek(fp, 0, SEEK_END) != 0) { std::fclose(fp); err_out = "PLE: seek failed"; return QUMA_ERR_IO; }
+        int64_t fsz = quma_file_tell(fp);
         if (fsz < 32) { std::fclose(fp); err_out = "PLE: file too small"; return QUMA_ERR_INVALID_FORMAT; }
         file_size = (uint64_t) fsz;
-        _fseeki64(fp, 0, SEEK_SET);
+        quma_file_seek(fp, 0, SEEK_SET);
 
         auto rd = [&](void * dst, size_t n) -> bool {
             return std::fread(dst, 1, n, fp) == n;
@@ -131,9 +126,9 @@ struct QumaPleReader {
         auto skip_str = [&]() -> bool {
             uint64_t l = 0;
             if (!rd(&l, 8) || l > (16ULL * 1024 * 1024)) return false;
-            int64_t cur_pos = _ftelli64(fp);
+            int64_t cur_pos = quma_file_tell(fp);
             if (cur_pos < 0 || (uint64_t) cur_pos > file_size || l > file_size - (uint64_t) cur_pos) return false;
-            return _fseeki64(fp, (int64_t) l, SEEK_CUR) == 0;
+            return quma_file_seek(fp, (int64_t) l, SEEK_CUR) == 0;
         };
         auto skip_val = [&](auto & self, uint32_t vt, int depth) -> bool {
             static const int sz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
@@ -142,18 +137,18 @@ struct QumaPleReader {
             if (vt == 9) {
                 uint32_t et = 0; uint64_t n = 0;
                 if (!rd(&et, 4) || !rd(&n, 8)) return false;
-                int64_t cur_pos = _ftelli64(fp);
+                int64_t cur_pos = quma_file_tell(fp);
                 if (cur_pos < 0 || (uint64_t) cur_pos > file_size) return false;
                 const uint64_t rem = file_size - (uint64_t) cur_pos;
                 if (et < 13 && sz[et] > 0) {
                     if (n > rem / (uint64_t) sz[et]) return false;
-                    return _fseeki64(fp, (int64_t)(n * (uint64_t) sz[et]), SEEK_CUR) == 0;
+                    return quma_file_seek(fp, (int64_t)(n * (uint64_t) sz[et]), SEEK_CUR) == 0;
                 }
                 if (n > rem) return false;
                 for (uint64_t i = 0; i < n; ++i) if (!self(self, et, depth + 1)) return false;
                 return true;
             }
-            if (vt < 13) return _fseeki64(fp, sz[vt], SEEK_CUR) == 0;
+            if (vt < 13) return quma_file_seek(fp, sz[vt], SEEK_CUR) == 0;
             return false;
         };
         uint32_t alignment = 32;
@@ -174,9 +169,9 @@ struct QumaPleReader {
                 }
                 is_alignment = (std::memcmp(key, "general.alignment", 17) == 0);
             } else {
-                int64_t cur_pos = _ftelli64(fp);
+                int64_t cur_pos = quma_file_tell(fp);
                 if (cur_pos < 0 || (uint64_t) cur_pos > file_size || len > file_size - (uint64_t) cur_pos ||
-                    _fseeki64(fp, (int64_t) len, SEEK_CUR) != 0) {
+                    quma_file_seek(fp, (int64_t) len, SEEK_CUR) != 0) {
                     std::fclose(fp);
                     err_out = "PLE: invalid GGUF key";
                     return QUMA_ERR_INVALID_FORMAT;
@@ -232,7 +227,7 @@ struct QumaPleReader {
             n_rows = dims[1];
             t_off = off;
         }
-        int64_t pos = _ftelli64(fp);
+        int64_t pos = quma_file_tell(fp);
         std::fclose(fp);
         if (pos < 0 || n_rows == 0) {
             err_out = "PLE: empty PLE tensor table";
@@ -257,11 +252,10 @@ struct QumaPleReader {
         }
 
         for (int i = 0; i < N_IO; ++i) {
-            h_io[i] = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                  OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-            if (h_io[i] == INVALID_HANDLE_VALUE) {
+            h_io[i] = path.open_random();
+            if (h_io[i] == QUMA_INVALID_READ_HANDLE) {
                 close();
-                err_out = "PLE: CreateFileW failed while opening parallel handles";
+                err_out = "PLE: failed to open parallel read handles";
                 return QUMA_ERR_IO;
             }
         }
@@ -288,7 +282,7 @@ struct QumaPleReader {
             if (workers[i].joinable()) workers[i].join();
         }
         for (int i = 0; i < N_IO; ++i) {
-            if (h_io[i] != INVALID_HANDLE_VALUE) { CloseHandle(h_io[i]); h_io[i] = INVALID_HANDLE_VALUE; }
+            if (h_io[i] != QUMA_INVALID_READ_HANDLE) { quma_close_read_handle(h_io[i]); h_io[i] = QUMA_INVALID_READ_HANDLE; }
         }
         cache.clear();
         tags.clear();
@@ -350,7 +344,7 @@ struct QumaPleReader {
     // Launch anchor-token PLE misses asynchronously on the existing I/O worker pool
     // so NVMe reads overlap both GPU draft execution and CPU selector evaluation.
     void prefetch_one_async(const QumaHeader & hdr, int32_t tok, int32_t p2, int32_t p1) {
-        if (h_io[0] == INVALID_HANDLE_VALUE) return;
+        if (h_io[0] == QUMA_INVALID_READ_HANDLE) return;
         wait_prefetch();
         const int64_t eos = (int64_t) hdr.ple_eos_id;
         int32_t prev[2] = { p2, p1 };
@@ -386,7 +380,7 @@ struct QumaPleReader {
     }
 
     void prefetch_one(const QumaHeader & hdr, int32_t tok, int32_t p2, int32_t p1) {
-        if (h_io[0] == INVALID_HANDLE_VALUE) return;
+        if (h_io[0] == QUMA_INVALID_READ_HANDLE) return;
         float dummy[2048];
         read_batch_ple(hdr, &tok, 1, p2, p1, dummy, nullptr);
     }
@@ -395,7 +389,7 @@ struct QumaPleReader {
                         int32_t p2, int32_t p1, float * out_n2048, const int32_t * parent = nullptr) {
         wait_prefetch();
         if (N <= 0 || N > MAX_BATCH_N) return false;
-        if (h_io[0] == INVALID_HANDLE_VALUE) { std::memset(out_n2048, 0, (size_t) N * 2048 * 4); return true; }
+        if (h_io[0] == QUMA_INVALID_READ_HANDLE) { std::memset(out_n2048, 0, (size_t) N * 2048 * 4); return true; }
         MissReq * misses = miss_reqs.data();
         uint8_t * bufs   = miss_bufs.data();
         int n_miss = 0;
