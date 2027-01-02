@@ -32,14 +32,6 @@ static inline double elapsed_ms(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-static inline uint64_t xorshift64star(uint64_t & x) {
-    if (x == 0) x = 0x9E3779B97F4A7C15ULL;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    return x * 2685821657736338717ULL;
-}
-
 } // namespace
 
 QumaEngine::~QumaEngine() {
@@ -1759,7 +1751,8 @@ bool QumaEngine::enqueue_dflash_inject_n1(GraphHandle g) {
 bool QumaEngine::forward_step_dflash_n1(int32_t tok,
                                         int32_t & out_next_tok,
                                         double * out_io_ms,
-                                        double * out_gpu_ms) {
+                                        double * out_gpu_ms,
+                                        float * out_logits) {
     if (!initialized_ || !df2_.loaded() || kv_len_ + 1 > cfg_.max_ctx) return false;
 
     const auto tio0 = std::chrono::steady_clock::now();
@@ -1805,6 +1798,11 @@ bool QumaEngine::forward_step_dflash_n1(int32_t tok,
     kv_len_     += 1;
     df2_kv_ctx_ += 1;
     if (!backend_->copy_d2h(&out_next_tok, d_top1_, sizeof(int32_t))) return false;
+    if (out_logits) {
+        if (!backend_->copy_d2h(out_logits, d_logits_, (size_t) model_.hdr.vocab_size * sizeof(float))) {
+            return false;
+        }
+    }
     if (out_gpu_ms) *out_gpu_ms += elapsed_ms(tg0);
     return true;
 }
@@ -2633,55 +2631,74 @@ int QumaEngine::adaptive_depth_for(double ema_acc, int max_d) const {
     return max_d;
 }
 
-int32_t QumaEngine::sample_logits_host(const float * logits, uint32_t V, float temp, uint64_t & rng_state) const {
-    if (V == 0) return 0;
-    if (temp <= 0.0f) {
-        int32_t best = 0;
-        float best_v = -std::numeric_limits<float>::infinity();
-        for (uint32_t i = 0; i < V; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best = (int32_t) i; }
+// Exact Deterministic-Tree Speculative Sampling Walk (Issue #14):
+//   DFlash2 / Fast-MTP draft trees are deterministic functions of the committed prefix (never touch rng).
+//   At each visited tree node `cur`, we read ONLY d_logits_[cur] on demand, apply request-level baseline +
+//   path-incremental penalties, and sample y ~ p_cur via SplitMix64 rng. If y hits a child v of `cur`,
+//   we accept v and descend (with y immediately recorded in tracker so children see exact cnt+1);
+//   otherwise we stop and emit bonus_tok = y. Guarantees 100% lossless bit-exact parity vs pure Batch=1!
+bool QumaEngine::walk_verify_tree_sampled(const QumaDraftTree & tree,
+                                          const QumaSamplingParams & params,
+                                          QumaSplitMix64 & rng,
+                                          QumaGenTracker & tracker,
+                                          std::vector<float> & host_logits,
+                                          int max_new_tokens,
+                                          std::vector<int32_t> & out_tokens,
+                                          int32_t * out_path,
+                                          int & out_valid_acc,
+                                          int32_t & out_bonus_tok,
+                                          bool & out_stopped_eog) {
+    const uint32_t V       = model_.hdr.vocab_size;
+    const bool     has_pen = params.has_penalties();
+    const auto     is_eog  = [&](int32_t tok) {
+        return tok == (int32_t) model_.hdr.eos_id || tok == (int32_t) model_.hdr.ple_eos_id;
+    };
+
+    out_valid_acc   = 0;
+    out_bonus_tok   = 0;
+    out_stopped_eog = false;
+    int cur = 0;
+
+    for (;;) {
+        out_path[out_valid_acc++] = cur;
+        const uint64_t node_logits_va = d_logits_ + (uint64_t) cur * (uint64_t) V * sizeof(float);
+        if (!backend_->copy_d2h(host_logits.data(), node_logits_va, (size_t) V * sizeof(float))) {
+            return false;
         }
-        return best;
-    }
-    // Top-40 temperature sampling
-    constexpr int TOP_K = 40;
-    std::vector<std::pair<float, int32_t>> top;
-    top.reserve(TOP_K + 1);
-    float max_l = -std::numeric_limits<float>::infinity();
-    for (uint32_t i = 0; i < V; ++i) {
-        const float v = logits[i];
-        if (v > max_l) max_l = v;
-        if ((int) top.size() < TOP_K) {
-            top.emplace_back(v, (int32_t) i);
-            if ((int) top.size() == TOP_K) {
-                std::make_heap(top.begin(), top.end(),
-                               [](const auto & a, const auto & b) { return a.first > b.first; });
+        if (has_pen) tracker.apply_penalties(host_logits.data(), params);
+        const int32_t sampled = sample_logits_vector(host_logits.data(), V, params, rng);
+
+        out_tokens.push_back(sampled);
+        if (has_pen) tracker.record(sampled);
+
+        if (is_eog(sampled)) {
+            out_stopped_eog = true;
+            out_bonus_tok   = sampled;
+            break;
+        }
+        if ((int) out_tokens.size() >= max_new_tokens || kv_len_ + out_valid_acc >= cfg_.max_ctx - 1) {
+            out_bonus_tok = sampled;
+            break;
+        }
+
+        int match = -1;
+        for (int v = cur + 1; v < tree.N; ++v) {
+            if (tree.parent[v] == cur && tree.tokens[v] == sampled) {
+                match = v;
+                break;
             }
-        } else if (v > top.front().first) {
-            std::pop_heap(top.begin(), top.end(),
-                          [](const auto & a, const auto & b) { return a.first > b.first; });
-            top.back() = { v, (int32_t) i };
-            std::push_heap(top.begin(), top.end(),
-                           [](const auto & a, const auto & b) { return a.first > b.first; });
         }
+        if (match < 0) {
+            out_bonus_tok = sampled;
+            break;
+        }
+        cur = match;
     }
-    double sum = 0.0;
-    std::vector<double> probs(top.size());
-    for (size_t i = 0; i < top.size(); ++i) {
-        probs[i] = std::exp((double)(top[i].first - max_l) / (double) temp);
-        sum += probs[i];
-    }
-    const double u = (double)(xorshift64star(rng_state) >> 11) * (1.0 / 9007199254740992.0) * sum;
-    double acc = 0.0;
-    for (size_t i = 0; i < top.size(); ++i) {
-        acc += probs[i];
-        if (acc >= u) return top[i].second;
-    }
-    return top.back().second;
+    return true;
 }
 
 // ============================================================================
-// End-to-End Generation (Pure Batch=1 OR Adaptive Fast-MTP Speculative)
+// End-to-End Generation (Pure Batch=1, Adaptive Fast-MTP, or DFlash2 Speculative)
 // ============================================================================
 bool QumaEngine::generate(const std::vector<int32_t> & prompt,
                           int max_new_tokens,
@@ -2689,27 +2706,49 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
                           uint64_t rng_seed,
                           std::vector<int32_t> & out_tokens,
                           QumaGenStats * out_stats) {
+    QumaSamplingParams params{};
+    params.temperature = temperature;
+    params.seed        = rng_seed;
+    return generate(prompt, max_new_tokens, params, out_tokens, out_stats);
+}
+
+bool QumaEngine::generate(const std::vector<int32_t> & prompt,
+                          int max_new_tokens,
+                          const QumaSamplingParams & params,
+                          std::vector<int32_t> & out_tokens,
+                          QumaGenStats * out_stats) {
     out_tokens.clear();
     QumaGenStats st{};
     st.prompt_tokens = (int) prompt.size();
     if (!initialized_ || prompt.empty() || max_new_tokens <= 0) return false;
 
-    const bool use_dflash = (df2_.loaded() && cfg_.dflash_len > 0 && temperature <= 0.0f);
-    const bool use_spec   = (!use_dflash && model_.mtp.present && cfg_.mtp_max_depth > 0 && temperature <= 0.0f);
+    const uint32_t V           = model_.hdr.vocab_size;
+    const bool     pure_greedy = params.is_pure_greedy();
+    const bool     need_logits = !pure_greedy;
+    const bool     has_pen     = params.has_penalties();
+    const bool     use_dflash  = (df2_.loaded() && cfg_.dflash_len > 0);
+    const bool     use_spec    = (!use_dflash && model_.mtp.present && cfg_.mtp_max_depth > 0);
+
+    QumaSplitMix64 rng(params.seed);
+    QumaGenTracker tracker;
+    if (has_pen) tracker.init(V);
+
     std::vector<float> host_logits;
-    if (temperature > 0.0f) host_logits.resize(model_.hdr.vocab_size);
+    if (need_logits) host_logits.resize(V);
 
     const auto t_pp0 = std::chrono::steady_clock::now();
     int32_t anchor_tok = 0;
-    if (!prefill(prompt, anchor_tok, temperature > 0.0f ? &host_logits : nullptr,
+    if (!prefill(prompt, anchor_tok, need_logits ? &host_logits : nullptr,
                  &st.ple_io_ms, /*mirror_draft=*/(use_dflash || use_spec))) {
         return false;
     }
-    if (temperature > 0.0f) {
-        anchor_tok = sample_logits_host(host_logits.data(), model_.hdr.vocab_size, temperature, rng_seed);
+    if (need_logits) {
+        // First generated token sees empty tracker (prompt tokens are NEVER penalized!)
+        anchor_tok = sample_logits_vector(host_logits.data(), V, params, rng);
     }
     st.prefill_ms = elapsed_ms(t_pp0);
     out_tokens.push_back(anchor_tok);
+    if (has_pen) tracker.record(anchor_tok);
 
     const auto is_eog = [&](int32_t tok) {
         return tok == (int32_t) model_.hdr.eos_id || tok == (int32_t) model_.hdr.ple_eos_id;
@@ -2719,7 +2758,8 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
     if (use_dflash) {
         // Native DFlash2 Parallel Block (Chain K=1..7 OR Tree N=2..8) Speculative Decoding
         // + Alg-6: 2048 Circular KV Ring + Unbiased EMA Adaptive 0-Hole Batch=1 Bypass (decode1_df2_graph_)
-        // Guaranteed 100% lossless bit-exact parity vs pure Batch=1 (target always verifies full 248K!)
+        // + Issue #14: Exact Deterministic-Tree Speculative Sampling & Request-Level Penalties
+        // Guaranteed 100% lossless bit-exact parity vs pure Batch=1 for BOTH greedy & sampling+penalties!
         const float bypass_thresh = dflash_bypass_threshold(cfg_.dflash_len, cfg_.dflash_tree);
         float bypass_ema         = 0.0f;
         int   bypass_rounds_seen = 0;
@@ -2735,7 +2775,14 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
             const bool in_bypass = (cfg_.dflash_bypass && bypass_b1_rem > 0);
             if (max_k <= 0 || in_bypass) {
                 int32_t next_tok = 0;
-                if (!forward_step_dflash_n1(anchor_tok, next_tok, &st.ple_io_ms, &st.verify_ms)) return false;
+                if (!forward_step_dflash_n1(anchor_tok, next_tok, &st.ple_io_ms, &st.verify_ms,
+                                            need_logits ? host_logits.data() : nullptr)) {
+                    return false;
+                }
+                if (need_logits) {
+                    if (has_pen) tracker.apply_penalties(host_logits.data(), params);
+                    next_tok = sample_logits_vector(host_logits.data(), V, params, rng);
+                }
                 if (in_bypass) {
                     ++st.spec_b1_bypasses;
                     --bypass_b1_rem;
@@ -2745,6 +2792,7 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
                     }
                 }
                 out_tokens.push_back(next_tok);
+                if (has_pen) tracker.record(next_tok);
                 anchor_tok = next_tok;
                 continue;
             }
@@ -2757,34 +2805,43 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
             int32_t top1[MAX_VERIFY_N] = {};
             if (!verify_tree(tree, top1, &st.ple_io_ms, &st.verify_ms)) return false;
 
-            // C. Exact greedy accept walk
+            // C. Accept walk (zero-overhead GPU argmax fast path when pure_greedy; exact tree sampling otherwise!)
             int32_t path[MAX_VERIFY_N] = {};
-            int n_acc = 0;
-            int cur = 0;
-            int32_t bonus_tok = top1[0];
-            for (;;) {
-                path[n_acc++] = cur;
-                const int32_t pred = top1[cur];
-                int match = -1;
-                for (int v = cur + 1; v < tree.N; ++v) {
-                    if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
-                }
-                if (match < 0) { bonus_tok = pred; break; }
-                cur = match;
-            }
+            int     valid_acc          = 1;
+            int32_t bonus_tok          = top1[0];
+            bool    stopped_eog        = false;
 
-            const int emit_limit = max_new_tokens - (int) out_tokens.size();
-            bool stopped_eog = false;
-            int valid_acc = 1;
-            for (int k = 1; k < n_acc; ++k) {
-                if ((int) out_tokens.size() >= max_new_tokens) break;
-                const int32_t dt = tree.tokens[path[k]];
-                out_tokens.push_back(dt);
-                ++valid_acc;
-                if (is_eog(dt)) { stopped_eog = true; break; }
-            }
-            if (!stopped_eog && (int) out_tokens.size() < max_new_tokens && emit_limit > (valid_acc - 1)) {
-                out_tokens.push_back(bonus_tok);
+            if (pure_greedy) {
+                int n_acc = 0;
+                int cur   = 0;
+                for (;;) {
+                    path[n_acc++] = cur;
+                    const int32_t pred = top1[cur];
+                    int match = -1;
+                    for (int v = cur + 1; v < tree.N; ++v) {
+                        if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+                    }
+                    if (match < 0 || kv_len_ + n_acc >= cfg_.max_ctx - 1) { bonus_tok = pred; break; }
+                    cur = match;
+                }
+
+                const int emit_limit = max_new_tokens - (int) out_tokens.size();
+                valid_acc = 1;
+                for (int k = 1; k < n_acc; ++k) {
+                    if ((int) out_tokens.size() >= max_new_tokens) break;
+                    const int32_t dt = tree.tokens[path[k]];
+                    out_tokens.push_back(dt);
+                    ++valid_acc;
+                    if (is_eog(dt)) { stopped_eog = true; break; }
+                }
+                if (!stopped_eog && (int) out_tokens.size() < max_new_tokens && emit_limit > (valid_acc - 1)) {
+                    out_tokens.push_back(bonus_tok);
+                }
+            } else {
+                if (!walk_verify_tree_sampled(tree, params, rng, tracker, host_logits, max_new_tokens,
+                                              out_tokens, path, valid_acc, bonus_tok, stopped_eog)) {
+                    return false;
+                }
             }
 
             // D. Commit accepted path in Target (2-launch 30L GDN commit + PLE + optional QSA compact)
@@ -2838,14 +2895,16 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
             if (is_eog(cur)) break;
             int32_t next_tok = 0;
             if (!forward_step(&cur, 1, true, &next_tok,
-                              temperature > 0.0f ? host_logits.data() : nullptr,
+                              need_logits ? host_logits.data() : nullptr,
                               &st.ple_io_ms, true)) {
                 return false;
             }
-            if (temperature > 0.0f) {
-                next_tok = sample_logits_host(host_logits.data(), model_.hdr.vocab_size, temperature, rng_seed);
+            if (need_logits) {
+                if (has_pen) tracker.apply_penalties(host_logits.data(), params);
+                next_tok = sample_logits_vector(host_logits.data(), V, params, rng);
             }
             out_tokens.push_back(next_tok);
+            if (has_pen) tracker.record(next_tok);
         }
     } else {
         // Adaptive Fast-MTP (blk.40) Speculative Chain Verify + 2-Launch Commit + KV-Only Catch-Up
@@ -2875,14 +2934,21 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
                 // Fast Batch=1 bypass (keeps MTP KV synchronized with 1 KV-only token!)
                 if (adaptive_bypass) ++st.spec_b1_bypasses;
                 int32_t next_tok = 0;
-                if (!forward_step(&anchor_tok, 1, true, &next_tok, nullptr, &st.ple_io_ms, true)) {
+                if (!forward_step(&anchor_tok, 1, true, &next_tok,
+                                  need_logits ? host_logits.data() : nullptr,
+                                  &st.ple_io_ms, true)) {
                     return false;
+                }
+                if (need_logits) {
+                    if (has_pen) tracker.apply_penalties(host_logits.data(), params);
+                    next_tok = sample_logits_vector(host_logits.data(), V, params, rng);
                 }
                 // Ground MTP KV at mtp_kv_len_ with (anchor_tok, d_mtp_h_anchor_) and advance anchor h!
                 const int32_t h0 = 0;
                 if (!mtp_kv_only_catchup(&anchor_tok, d_mtp_h_anchor_, &h0, 1, mtp_kv_len_)) return false;
                 if (!backend_->copy_d2d(d_mtp_h_anchor_, d_res_hc_, 8192ULL * sizeof(float))) return false;
                 out_tokens.push_back(next_tok);
+                if (has_pen) tracker.record(next_tok);
                 anchor_tok = next_tok;
                 if (b1_cooldown == 0) {
                     const double probe_floor = (active_draft_vocab() <= 65536u) ? 0.20 : 0.30;
@@ -2899,35 +2965,44 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
             int32_t top1[MAX_VERIFY_N] = {};
             if (!verify_tree(chain, top1, &st.ple_io_ms, &st.verify_ms)) return false;
 
-            // C. Exact greedy accept walk
+            // C. Accept walk (zero-overhead GPU argmax fast path when pure_greedy; exact sampling otherwise!)
             int32_t path[MAX_VERIFY_N] = {};
-            int n_acc = 0;
-            int cur = 0;
-            int32_t bonus_tok = top1[0];
-            for (;;) {
-                path[n_acc++] = cur;
-                const int32_t pred = top1[cur];
-                int match = -1;
-                for (int v = cur + 1; v < chain.N; ++v) {
-                    if (chain.parent[v] == cur && chain.tokens[v] == pred) { match = v; break; }
-                }
-                if (match < 0) { bonus_tok = pred; break; }
-                cur = match;
-            }
+            int     valid_acc          = 1;
+            int32_t bonus_tok          = top1[0];
+            bool    stopped_eog        = false;
 
-            // Clamp n_acc if we hit EOG or max_new_tokens mid-chain
-            int emit_limit = max_new_tokens - (int) out_tokens.size();
-            bool stopped_eog = false;
-            int valid_acc = 1; // Anchor was already emitted on previous round
-            for (int k = 1; k < n_acc; ++k) {
-                if ((int) out_tokens.size() >= max_new_tokens) break;
-                const int32_t dt = chain.tokens[path[k]];
-                out_tokens.push_back(dt);
-                ++valid_acc;
-                if (is_eog(dt)) { stopped_eog = true; break; }
-            }
-            if (!stopped_eog && (int) out_tokens.size() < max_new_tokens && emit_limit > (valid_acc - 1)) {
-                out_tokens.push_back(bonus_tok);
+            if (pure_greedy) {
+                int n_acc = 0;
+                int cur   = 0;
+                for (;;) {
+                    path[n_acc++] = cur;
+                    const int32_t pred = top1[cur];
+                    int match = -1;
+                    for (int v = cur + 1; v < chain.N; ++v) {
+                        if (chain.parent[v] == cur && chain.tokens[v] == pred) { match = v; break; }
+                    }
+                    if (match < 0 || kv_len_ + n_acc >= cfg_.max_ctx - 1) { bonus_tok = pred; break; }
+                    cur = match;
+                }
+
+                // Clamp n_acc if we hit EOG or max_new_tokens mid-chain
+                const int emit_limit = max_new_tokens - (int) out_tokens.size();
+                valid_acc = 1; // Anchor was already emitted on previous round
+                for (int k = 1; k < n_acc; ++k) {
+                    if ((int) out_tokens.size() >= max_new_tokens) break;
+                    const int32_t dt = chain.tokens[path[k]];
+                    out_tokens.push_back(dt);
+                    ++valid_acc;
+                    if (is_eog(dt)) { stopped_eog = true; break; }
+                }
+                if (!stopped_eog && (int) out_tokens.size() < max_new_tokens && emit_limit > (valid_acc - 1)) {
+                    out_tokens.push_back(bonus_tok);
+                }
+            } else {
+                if (!walk_verify_tree_sampled(chain, params, rng, tracker, host_logits, max_new_tokens,
+                                              out_tokens, path, valid_acc, bonus_tok, stopped_eog)) {
+                    return false;
+                }
             }
 
             // D. Commit ONLY accepted nodes (`valid_acc`) in 2 batched 30L GDN launches!
@@ -3280,12 +3355,13 @@ bool QumaEngine::profile_xray(int N, QumaXrayStats & s, bool detail) {
 }
 
 // ============================================================================
-// Verification Gates: 2x Greedy Determinism + BATCH vs SEQ + MTP vs Batch=1
+// Verification Gates: 2x Determinism + BATCH vs SEQ + Speculative vs Batch=1
 // ============================================================================
 bool QumaEngine::verify_determinism(const std::vector<int32_t> & prompt,
                                     int n_gen,
                                     int & out_first_diff,
-                                    float & out_batch_seq_max_diff) {
+                                    float & out_batch_seq_max_diff,
+                                    const QumaSamplingParams & params) {
     out_first_diff = -1;
     out_batch_seq_max_diff = 0.0f;
     if (!initialized_ || prompt.empty()) return false;
@@ -3295,9 +3371,9 @@ bool QumaEngine::verify_determinism(const std::vector<int32_t> & prompt,
     cfg_.mtp_max_depth = 0;
     cfg_.dflash_len    = 0;
 
-    // 1. Two independent greedy runs from clean reset_state() -> must match token-for-token!
+    // 1. Two independent runs from clean reset_state() with identical params/seed -> must match token-for-token!
     std::vector<int32_t> r1, r2;
-    if (!generate(prompt, n_gen, 0.0f, 42, r1) || !generate(prompt, n_gen, 0.0f, 42, r2)) {
+    if (!generate(prompt, n_gen, params, r1) || !generate(prompt, n_gen, params, r2)) {
         cfg_.mtp_max_depth = saved_mtp;
         cfg_.dflash_len    = saved_df2;
         return false;
@@ -3965,7 +4041,8 @@ bool QumaEngine::verify_speculative_parity(const std::vector<int32_t> & prompt,
                                            int mtp_depth,
                                            int & out_first_diff,
                                            QumaGenStats * out_b1_stats,
-                                           QumaGenStats * out_spec_stats) {
+                                           QumaGenStats * out_spec_stats,
+                                           const QumaSamplingParams & params) {
     out_first_diff = -1;
     const bool test_dflash = (df2_.loaded() && cfg_.dflash_len > 0);
     if (!initialized_ || prompt.empty() || (!test_dflash && !model_.mtp.present)) return false;
@@ -3976,7 +4053,7 @@ bool QumaEngine::verify_speculative_parity(const std::vector<int32_t> & prompt,
 
     cfg_.mtp_max_depth = 0;
     cfg_.dflash_len    = 0;
-    if (!generate(prompt, n_gen, 0.0f, 0, ref_b1, out_b1_stats)) {
+    if (!generate(prompt, n_gen, params, ref_b1, out_b1_stats)) {
         cfg_.mtp_max_depth = saved_mtp;
         cfg_.dflash_len    = saved_df2;
         return false;
@@ -3989,7 +4066,7 @@ bool QumaEngine::verify_speculative_parity(const std::vector<int32_t> & prompt,
         cfg_.dflash_len    = 0;
         cfg_.mtp_max_depth = std::clamp(mtp_depth, 1, MAX_MTP_DEPTH);
     }
-    if (!generate(prompt, n_gen, 0.0f, 0, got_spec, out_spec_stats)) {
+    if (!generate(prompt, n_gen, params, got_spec, out_spec_stats)) {
         cfg_.mtp_max_depth = saved_mtp;
         cfg_.dflash_len    = saved_df2;
         return false;
