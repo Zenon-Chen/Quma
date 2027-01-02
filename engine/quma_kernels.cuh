@@ -6128,10 +6128,10 @@ k_quma_top128_merge(
         s_i[128 + tid] = part_id [sb + rev];
         __syncthreads();
 
-        if (quma_top_better(s_v[255], s_i[255], s_v[127], s_i[127])) {
+        const bool do_merge = quma_top_better(s_v[255], s_i[255], s_v[127], s_i[127]);
+        __syncthreads();
+        if (do_merge) {
             quma_bitonic_merge_256_desc(s_v, s_i, tid);
-        } else {
-            __syncthreads();
         }
     }
 
