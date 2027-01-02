@@ -1024,6 +1024,7 @@ int main(int argc, char ** argv) {
     if (draft_path && draft_path[0]) {
         if (!df2.init(draft_path, ctx_len)) return 1;
         df2.adapt_enabled = use_adapt;
+        df2.use_graph = do_graph;
         has_draft = true;
         eng.tap_enabled = true;
     }

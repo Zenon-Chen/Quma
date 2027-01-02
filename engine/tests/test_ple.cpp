@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// 此宿主机测试无需 ROCm、模型权重或图形驱动。
+// Host-only test; requires no ROCm, model weights, or GPU driver.
 #include "../quma_ple.h"
 #include <array>
 #include <cassert>
@@ -106,7 +106,7 @@ int main() {
     assert(reader.open(path.u8string().c_str(), h, error) == QUMA_ERR_INVALID_FORMAT);
     assert(error.find("single-tensor") != std::string::npos);
 
-    // 使用非页对齐的切片验证映射与文件流的生命周期彼此独立。
+    // Verify with a non-page-aligned slice that the mapping outlives the FILE stream.
     fixture(path, 20u);
     const std::string path_utf8 = path.u8string();
     QumaFilePath mapped_path;

@@ -1645,7 +1645,7 @@ struct QumaDFlash2Lib {
             if (d_tap_feats == cached_inject_tap_ptr) mode = 0;
         }
 
-        if (mode >= 0) {
+        if (use_graph && mode >= 0) {
             const uint32_t slot = (inj_kv_idx++) & 15u;
             h_inj_kv_ring[slot] = kv_ctx;
             hipError_t e = hipMemcpyAsync(d_inj_kv_ctx, &h_inj_kv_ring[slot], 4, hipMemcpyHostToDevice, stream);

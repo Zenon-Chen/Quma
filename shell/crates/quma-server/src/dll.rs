@@ -123,6 +123,7 @@ mod platform {
                     GetLastError()
                 );
             }
+            assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&ptr));
             Ok(std::mem::transmute_copy(&ptr))
         }
     }
@@ -164,6 +165,7 @@ mod platform {
         }
 
         pub(super) unsafe fn symbol<T: Copy>(&self, name: &'static CStr) -> Result<T> {
+            let _ = libc::dlerror();
             let ptr = libc::dlsym(self.0, name.as_ptr());
             if ptr.is_null() {
                 bail!(
@@ -172,6 +174,7 @@ mod platform {
                     dl_error()
                 );
             }
+            assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&ptr));
             Ok(std::mem::transmute_copy(&ptr))
         }
     }

@@ -136,7 +136,7 @@ public:
 
     const uint8_t * map(FILE * fp, uint64_t offset, uint64_t length) {
         reset();
-        if (!length) return nullptr;
+        if (!fp || !length) return nullptr;
 #ifdef _WIN32
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
@@ -148,7 +148,7 @@ public:
 #endif
         const uint64_t delta = offset % granularity;
         const uint64_t aligned = offset - delta;
-        if (length > std::numeric_limits<size_t>::max() - delta) return nullptr;
+        if (length > (std::numeric_limits<size_t>::max)() - delta) return nullptr;
         const size_t bytes = (size_t) (length + delta);
 #ifdef _WIN32
         HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(fp)));
@@ -159,6 +159,7 @@ public:
         CloseHandle(mapping);
 #else
         const int fd = fileno(fp);
+        if (fd < 0) return nullptr;
         struct stat file_info{};
         if (fstat(fd, &file_info) != 0 || file_info.st_size < 0) return nullptr;
         const uint64_t file_size = (uint64_t) file_info.st_size;

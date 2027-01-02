@@ -553,6 +553,7 @@ struct QumaDFlash2 {
 
     // Adaptive tree/length state (decayed mean accepted tokens tracker)
     bool  adapt_enabled = true;
+    bool  use_graph     = true;
     float ema_acc = 4.2f;
     float adapt_acc = 8.2f;
     float adapt_try = 10.0f;
@@ -1334,7 +1335,7 @@ struct QumaDFlash2 {
             if (d_tap_feats == cached_inject_tap_ptr) mode = 0;
         }
 
-        if (mode >= 0 && n_acc <= 16) {
+        if (use_graph && mode >= 0 && n_acc <= 16) {
             const uint32_t slot = (inj_kv_idx++) & 15u;
             h_inj_kv_ring[slot] = kv_ctx;
             (void) hipMemcpyAsync(d_inj_kv_ctx, &h_inj_kv_ring[slot], 4, hipMemcpyHostToDevice, stream);
@@ -1518,15 +1519,19 @@ struct QumaDFlash2 {
             cached_logits = d_shared_logits; cached_vocab = draft_vocab;
             cached_lm_is_lm4 = lm_head_is_lm4;
         }
-        if (!draft_graphs[A]) {
-            hipGraph_t g = nullptr;
-            (void) hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal);
+        if (use_graph) {
+            if (!draft_graphs[A]) {
+                hipGraph_t g = nullptr;
+                (void) hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal);
+                enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A, lm_head_is_lm4);
+                (void) hipStreamEndCapture(stream, &g);
+                (void) hipGraphInstantiate(&draft_graphs[A], g, nullptr, nullptr, 0);
+                (void) hipGraphDestroy(g);
+            }
+            (void) hipGraphLaunch(draft_graphs[A], stream);
+        } else {
             enqueue_draft_block_body(stream, lm_head_ptr, lm_head_sc_off, d_shared_logits, draft_vocab, A, lm_head_is_lm4);
-            (void) hipStreamEndCapture(stream, &g);
-            (void) hipGraphInstantiate(&draft_graphs[A], g, nullptr, nullptr, 0);
-            (void) hipGraphDestroy(g);
         }
-        (void) hipGraphLaunch(draft_graphs[A], stream);
 
         (void) hipMemcpyAsync(h_ids_pin,  d_top_ids,  (size_t) A * 16 * 4,  hipMemcpyDeviceToHost, stream);
         (void) hipMemcpyAsync(h_vals_pin, d_top_vals, (size_t) A * 16 * 4,  hipMemcpyDeviceToHost, stream);

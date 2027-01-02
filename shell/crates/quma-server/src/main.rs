@@ -115,7 +115,7 @@ struct Cli {
     #[arg(long)]
     no_prewarm: bool,
 
-    /// 使用单硬件队列，关闭 HIP Graph、预热、SDMA 和分页内存的 USERPTR 路径
+    /// Use a single hardware queue and disable hipGraph, prewarming, SDMA, and pageable-memory USERPTR paths
     #[cfg(target_os = "linux")]
     #[arg(long)]
     hip_conservative: bool,
