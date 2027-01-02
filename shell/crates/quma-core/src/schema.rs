@@ -572,18 +572,41 @@ fn default_reasoning_field() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamplingProfile {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    #[serde(default)]
+    pub presence_penalty: f32,
+    #[serde(default)]
+    pub frequency_penalty: f32,
+    #[serde(default = "default_repetition_penalty")]
+    pub repetition_penalty: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationDefaults {
     pub max_new_tokens: i32,
-    #[serde(default = "default_true")]
-    pub greedy: bool,
-    #[serde(default = "default_gen_flags")]
-    pub gen_flags: u32,
     #[serde(default)]
+    pub greedy: bool,
+    #[serde(default)]
+    pub gen_flags: u32,
+    #[serde(default = "default_thinking_temp")]
     pub temperature: f32,
     #[serde(default = "default_top_p")]
     pub top_p: f32,
     #[serde(default)]
     pub top_k: i32,
+    #[serde(default)]
+    pub presence_penalty: f32,
+    #[serde(default)]
+    pub frequency_penalty: f32,
+    #[serde(default = "default_repetition_penalty")]
+    pub repetition_penalty: f32,
+    #[serde(default)]
+    pub thinking_defaults: Option<SamplingProfile>,
+    #[serde(default)]
+    pub non_thinking_defaults: Option<SamplingProfile>,
     #[serde(default)]
     pub seed: u64,
     #[serde(default)]
@@ -596,11 +619,15 @@ pub struct GenerationDefaults {
     pub default_stop_strings: Vec<String>,
 }
 
-fn default_gen_flags() -> u32 {
-    crate::capi::QUMA_GEN_FLAG_GREEDY
+fn default_thinking_temp() -> f32 {
+    1.0
 }
 
 fn default_top_p() -> f32 {
+    0.95
+}
+
+fn default_repetition_penalty() -> f32 {
     1.0
 }
 

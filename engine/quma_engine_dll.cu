@@ -21,6 +21,7 @@
 #include "quma_ple.h"
 #include "quma_dflash2_lib.cuh"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,7 +42,9 @@
 // Verify deterministic zero-implicit-padding x64 C ABI struct sizes
 static_assert(sizeof(QumaEngineConfig) == 96,  "QumaEngineConfig ABI size mismatch");
 static_assert(sizeof(QumaEngineInfo)   == 240, "QumaEngineInfo ABI size mismatch");
-static_assert(sizeof(QumaGenParams)    == 48,  "QumaGenParams ABI size mismatch");
+static_assert(sizeof(QumaGenParams)    == 64,  "QumaGenParams ABI size mismatch");
+static_assert(offsetof(QumaGenParams, presence_penalty) == QUMA_GEN_PARAMS_V1_0_SIZE,
+              "QumaGenParams v1.0 prefix size mismatch");
 static_assert(sizeof(QumaGenStats)     == 72,  "QumaGenStats ABI size mismatch");
 
 static constexpr uint64_t QUMA_COMPILED_CAPS =
@@ -51,7 +54,9 @@ static constexpr uint64_t QUMA_COMPILED_CAPS =
     QUMA_CAP_PREFIX_REUSE  |
     QUMA_CAP_UTF8_PATHS    |
     QUMA_CAP_TEMP_TOP_P    |
-    QUMA_CAP_ASYNC_CANCEL;
+    QUMA_CAP_ASYNC_CANCEL  |
+    QUMA_CAP_SPEC_SAMPLING |
+    QUMA_CAP_PENALTIES;
 
 // Thread-local error message buffers (zero cross-thread races even on QUMA_ERR_BUSY / pre-lock errors)
 static thread_local char g_tls_last_error[512] = "";
@@ -202,6 +207,13 @@ struct QumaEngineCore {
     float    * d_logits = nullptr;
     int32_t  * d_top1 = nullptr;
     float    * d_top1_v = nullptr;
+    static constexpr int PEN_CHUNK_CAP = 16384;
+    float    * d_top128_val      = nullptr;
+    int32_t  * d_top128_id       = nullptr;
+    float    * d_raw_tree_logits = nullptr;
+    int32_t  * d_tree_toks       = nullptr;
+    int32_t  * d_pen_ids         = nullptr;
+    int32_t  * d_pen_cnts        = nullptr;
 
     QumaGfx11Plan plan;
     bool use_graph = true;
@@ -210,15 +222,21 @@ struct QumaEngineCore {
     hipGraphExec_t prefill64_graph_exec = nullptr;
     hipGraphExec_t tree_graph_exec[17] = {};
 
-    float    * h_embd_pin  = nullptr;
-    float    * h_ple_pin   = nullptr;
-    int32_t  * h_pos_pin   = nullptr;
-    int32_t  * h_kv_pin    = nullptr;
-    int32_t  * h_top1_pin  = nullptr;
-    uint64_t * h_tmask_pin = nullptr;
-    int32_t  * h_par_pin   = nullptr;
-    int32_t  * h_dfs_pin   = nullptr;
-    int32_t  * h_path_pin  = nullptr;
+    float    * h_embd_pin       = nullptr;
+    float    * h_ple_pin        = nullptr;
+    int32_t  * h_pos_pin        = nullptr;
+    int32_t  * h_kv_pin         = nullptr;
+    int32_t  * h_top1_pin       = nullptr;
+    uint64_t * h_tmask_pin      = nullptr;
+    int32_t  * h_par_pin        = nullptr;
+    int32_t  * h_dfs_pin        = nullptr;
+    int32_t  * h_path_pin       = nullptr;
+    float    * h_top128_val_pin = nullptr;
+    int32_t  * h_top128_id_pin  = nullptr;
+    float    * h_raw_tree_pin   = nullptr;
+    int32_t  * h_tree_toks_pin  = nullptr;
+    int32_t  * h_pen_ids_pin    = nullptr;
+    int32_t  * h_pen_cnts_pin   = nullptr;
 
     char     gpu_name[128] = {};
     char     gpu_arch[32]  = {};
@@ -643,6 +661,12 @@ struct QumaEngineCore {
         d_logits            = (float   *) sc_alloc(8ULL * 248320 * 4);
         d_top1              = (int32_t *) sc_alloc((size_t) max_n * 4);
         d_top1_v            = (float   *) sc_alloc((size_t) max_n * 4);
+        d_top128_val        = (float   *) sc_alloc(8ULL * 128 * 4);
+        d_top128_id         = (int32_t *) sc_alloc(8ULL * 128 * 4);
+        d_raw_tree_logits   = (float   *) sc_alloc(8ULL * 8 * 4);
+        d_tree_toks         = (int32_t *) sc_alloc(16ULL * 4);
+        d_pen_ids           = (int32_t *) sc_alloc((size_t) PEN_CHUNK_CAP * 4);
+        d_pen_cnts          = (int32_t *) sc_alloc((size_t) PEN_CHUNK_CAP * 4);
         // Safe non-overlapping aliases (Layer-1 PLE runs before GDN/Attn; MoE runs before lm_head/GQA!)
         d_ple_key   = d_qkvz;
         d_ple_val   = d_block_out;
@@ -679,8 +703,14 @@ struct QumaEngineCore {
         if ((e = hipHostMalloc(&h_top1_pin,  (size_t) max_n * 4,        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin top1", err_out);
         if ((e = hipHostMalloc(&h_tmask_pin, (size_t) max_n * 8,        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin tmask", err_out);
         if ((e = hipHostMalloc(&h_par_pin,   (size_t) max_n * 4,        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin par", err_out);
-        if ((e = hipHostMalloc(&h_dfs_pin,   36 * 4,                    hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin dfs", err_out);
-        if ((e = hipHostMalloc(&h_path_pin,  16 * 4,                    hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin path", err_out);
+        if ((e = hipHostMalloc(&h_dfs_pin,        36 * 4,                        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin dfs", err_out);
+        if ((e = hipHostMalloc(&h_path_pin,       16 * 4,                        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin path", err_out);
+        if ((e = hipHostMalloc(&h_top128_val_pin, 8ULL * 128 * 4,                hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin top128 val", err_out);
+        if ((e = hipHostMalloc(&h_top128_id_pin,  8ULL * 128 * 4,                hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin top128 id", err_out);
+        if ((e = hipHostMalloc(&h_raw_tree_pin,   8ULL * 8 * 4,                  hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin raw tree", err_out);
+        if ((e = hipHostMalloc(&h_tree_toks_pin,  16ULL * 4,                     hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin tree toks", err_out);
+        if ((e = hipHostMalloc(&h_pen_ids_pin,    (size_t) PEN_CHUNK_CAP * 4,    hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin pen ids", err_out);
+        if ((e = hipHostMalloc(&h_pen_cnts_pin,   (size_t) PEN_CHUNK_CAP * 4,    hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin pen cnts", err_out);
 
         (void) hipMemGetInfo(&free_b, &tot_b);
         logger.logf(QUMA_LOG_INFO, "[Quma] Engine ready | VRAM Free=%.2f GiB (State=%.1f MiB, Scratch=%.1f MiB)",
@@ -763,9 +793,161 @@ struct QumaEngineCore {
         }
 
         if ((e = hipPeekAtLastError()) != hipSuccess) return quma_hip_err(e, "verify kernel launch", err_out);
-        if ((e = hipMemcpyAsync(h_top1_pin, d_top1, (size_t) N * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess) return quma_hip_err(e, "verify top1", err_out);
-        if ((e = hipStreamSynchronize(stream)) != hipSuccess) return quma_hip_err(e, "verify sync", err_out);
-        std::memcpy(out_top1, h_top1_pin, (size_t) N * 4);
+        if (out_top1) {
+            if ((e = hipMemcpyAsync(h_top1_pin, d_top1, (size_t) N * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess) return quma_hip_err(e, "verify top1", err_out);
+            if ((e = hipStreamSynchronize(stream)) != hipSuccess) return quma_hip_err(e, "verify sync", err_out);
+            std::memcpy(out_top1, h_top1_pin, (size_t) N * 4);
+        }
+        return QUMA_OK;
+    }
+
+    QumaStatus apply_penalties_gpu(int N, size_t logits_row_off, const int32_t * tree_toks,
+                                   const QumaGenCounts & gen_counts, const QumaSamplingConfig & cfg,
+                                   std::string & err_out) {
+        if (!cfg.has_penalty()) return QUMA_OK;
+        hipError_t e;
+        float * d_base = d_logits + logits_row_off * hdr.vocab_size;
+        if (N > 1 && tree_toks != nullptr) {
+            std::memcpy(h_tree_toks_pin, tree_toks, (size_t) N * 4);
+            if ((e = hipMemcpyAsync(d_tree_toks, h_tree_toks_pin, (size_t) N * 4, hipMemcpyHostToDevice, stream)) != hipSuccess)
+                return quma_hip_err(e, "pen tree_toks H2D", err_out);
+            k_quma_save_raw_tree_logits<<<1, 64, 0, stream>>>(d_base, d_tree_toks, d_raw_tree_logits, N, (int) hdr.vocab_size);
+        }
+        const size_t total_pen = gen_counts.active.size();
+        for (size_t off = 0; off < total_pen; off += (size_t) PEN_CHUNK_CAP) {
+            if (off > 0) {
+                if ((e = hipStreamSynchronize(stream)) != hipSuccess)
+                    return quma_hip_err(e, "pen chunk sync", err_out);
+            }
+            const int chunk = (int) std::min<size_t>((size_t) PEN_CHUNK_CAP, total_pen - off);
+            for (int i = 0; i < chunk; ++i) {
+                const int32_t id = gen_counts.active[off + (size_t) i];
+                h_pen_ids_pin[i]  = id;
+                h_pen_cnts_pin[i] = gen_counts.counts[id];
+            }
+            if ((e = hipMemcpyAsync(d_pen_ids,  h_pen_ids_pin,  (size_t) chunk * 4, hipMemcpyHostToDevice, stream)) != hipSuccess)
+                return quma_hip_err(e, "pen ids H2D", err_out);
+            if ((e = hipMemcpyAsync(d_pen_cnts, h_pen_cnts_pin, (size_t) chunk * 4, hipMemcpyHostToDevice, stream)) != hipSuccess)
+                return quma_hip_err(e, "pen cnts H2D", err_out);
+            k_quma_apply_penalties<<<dim3((chunk + 255) / 256, N), 256, 0, stream>>>(
+                d_base, d_pen_ids, d_pen_cnts, chunk, (int) hdr.vocab_size,
+                cfg.presence_penalty, cfg.frequency_penalty, cfg.repetition_penalty);
+        }
+        if ((e = hipPeekAtLastError()) != hipSuccess) return quma_hip_err(e, "penalty kernel launch", err_out);
+        return QUMA_OK;
+    }
+
+    QumaStatus sample_single_from_d_logits(
+            size_t logits_row_off, const QumaGenCounts & gen_counts, const QumaSamplingConfig & cfg,
+            QumaSplitMix64 & rng, std::vector<float> & h_logits,
+            std::vector<std::pair<float, int32_t>> & cands,
+            int32_t & out_tok, std::string & err_out) {
+        QumaStatus st = apply_penalties_gpu(1, logits_row_off, nullptr, gen_counts, cfg, err_out);
+        if (st != QUMA_OK) return st;
+        hipError_t e;
+        float * d_row = d_logits + logits_row_off * hdr.vocab_size;
+        const int32_t V = (int32_t) hdr.vocab_size;
+        if (cfg.use_top128()) {
+            quma_launch_top128(stream, d_row, V, 1, d_splitk_buf, d_top128_val, d_top128_id);
+            if ((e = hipPeekAtLastError()) != hipSuccess) return quma_hip_err(e, "top128 launch", err_out);
+            if ((e = hipMemcpyAsync(h_top128_val_pin, d_top128_val, 128 * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                return quma_hip_err(e, "top128 val D2H", err_out);
+            if ((e = hipMemcpyAsync(h_top128_id_pin,  d_top128_id,  128 * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                return quma_hip_err(e, "top128 id D2H", err_out);
+            if ((e = hipStreamSynchronize(stream)) != hipSuccess)
+                return quma_hip_err(e, "top128 sync", err_out);
+            out_tok = quma_sample_top128_node(
+                h_top128_val_pin, h_top128_id_pin, V, nullptr, nullptr, nullptr, 0,
+                gen_counts, cfg, rng, cands);
+        } else {
+            if ((int32_t) h_logits.size() != V) h_logits.resize((size_t) V);
+            if ((e = hipMemcpyAsync(h_logits.data(), d_row, (size_t) V * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                return quma_hip_err(e, "full logits D2H", err_out);
+            if ((e = hipStreamSynchronize(stream)) != hipSuccess)
+                return quma_hip_err(e, "full logits sync", err_out);
+            out_tok = quma_sample_full_logits_node(
+                h_logits.data(), V, nullptr, nullptr, nullptr, 0,
+                gen_counts, cfg, rng, cands);
+        }
+        return QUMA_OK;
+    }
+
+    QumaStatus sample_tree_from_d_logits(
+            const QumaDraftTree & tree, const QumaGenCounts & gen_counts, const QumaSamplingConfig & cfg,
+            QumaSplitMix64 & rng, std::vector<float> & h_logits,
+            std::vector<std::pair<float, int32_t>> & cands,
+            int32_t * out_path, int & out_n_acc, int32_t & out_bonus_tok, std::string & err_out) {
+        const int N = tree.N;
+        const int32_t V = (int32_t) hdr.vocab_size;
+        QumaStatus st = apply_penalties_gpu(N, 0, tree.tokens, gen_counts, cfg, err_out);
+        if (st != QUMA_OK) return st;
+        hipError_t e;
+        if (cfg.use_top128()) {
+            quma_launch_top128(stream, d_logits, V, N, d_splitk_buf, d_top128_val, d_top128_id);
+            if ((e = hipPeekAtLastError()) != hipSuccess) return quma_hip_err(e, "tree top128 launch", err_out);
+            if ((e = hipMemcpyAsync(h_top128_val_pin, d_top128_val, (size_t) N * 128 * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                return quma_hip_err(e, "tree top128 val D2H", err_out);
+            if ((e = hipMemcpyAsync(h_top128_id_pin,  d_top128_id,  (size_t) N * 128 * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                return quma_hip_err(e, "tree top128 id D2H", err_out);
+            if (cfg.has_penalty() && N > 1) {
+                if ((e = hipMemcpyAsync(h_raw_tree_pin, d_raw_tree_logits, (size_t) N * 8 * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                    return quma_hip_err(e, "tree raw logits D2H", err_out);
+            }
+            if ((e = hipStreamSynchronize(stream)) != hipSuccess)
+                return quma_hip_err(e, "tree top128 sync", err_out);
+
+            int n_acc = 0, cur = 0, n_delta = 0;
+            int32_t path_toks[8], path_jidx[8];
+            int32_t bonus_tok = -1;
+            for (;;) {
+                out_path[n_acc++] = cur;
+                const float * raw_row = (cfg.has_penalty() && N > 1) ? (h_raw_tree_pin + cur * 8) : nullptr;
+                const int32_t pred = quma_sample_top128_node(
+                    h_top128_val_pin + cur * 128, h_top128_id_pin + cur * 128, V,
+                    raw_row, path_toks, path_jidx, n_delta, gen_counts, cfg, rng, cands);
+                int match = -1;
+                for (int v = cur + 1; v < N; ++v) {
+                    if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+                }
+                if (match < 0) { bonus_tok = pred; break; }
+                path_toks[n_delta] = pred;
+                path_jidx[n_delta] = match;
+                n_delta++;
+                cur = match;
+            }
+            out_n_acc     = n_acc;
+            out_bonus_tok = bonus_tok;
+        } else {
+            if ((int32_t) h_logits.size() != V) h_logits.resize((size_t) V);
+            if (cfg.has_penalty() && N > 1) {
+                if ((e = hipMemcpyAsync(h_raw_tree_pin, d_raw_tree_logits, (size_t) N * 8 * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                    return quma_hip_err(e, "tree raw logits D2H", err_out);
+            }
+            int n_acc = 0, cur = 0, n_delta = 0;
+            int32_t path_toks[8], path_jidx[8];
+            int32_t bonus_tok = -1;
+            for (;;) {
+                out_path[n_acc++] = cur;
+                if ((e = hipMemcpyAsync(h_logits.data(), d_logits + (size_t) cur * V, (size_t) V * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                    return quma_hip_err(e, "tree full logits D2H", err_out);
+                if ((e = hipStreamSynchronize(stream)) != hipSuccess)
+                    return quma_hip_err(e, "tree full logits sync", err_out);
+                const float * raw_row = (cfg.has_penalty() && N > 1) ? (h_raw_tree_pin + cur * 8) : nullptr;
+                const int32_t pred = quma_sample_full_logits_node(
+                    h_logits.data(), V, raw_row, path_toks, path_jidx, n_delta, gen_counts, cfg, rng, cands);
+                int match = -1;
+                for (int v = cur + 1; v < N; ++v) {
+                    if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+                }
+                if (match < 0) { bonus_tok = pred; break; }
+                path_toks[n_delta] = pred;
+                path_jidx[n_delta] = match;
+                n_delta++;
+                cur = match;
+            }
+            out_n_acc     = n_acc;
+            out_bonus_tok = bonus_tok;
+        }
         return QUMA_OK;
     }
 
@@ -856,7 +1038,10 @@ struct QumaEngineCore {
                     return quma_hip_err(e, "fwd logits", err_out);
             }
         }
-        if ((e = hipStreamSynchronize(stream)) != hipSuccess) return quma_hip_err(e, "fwd sync", err_out);
+        const bool defer_sync = compute_logits && (out_top1 == nullptr) && (out_logits_last == nullptr);
+        if (!defer_sync) {
+            if ((e = hipStreamSynchronize(stream)) != hipSuccess) return quma_hip_err(e, "fwd sync", err_out);
+        }
 
         for (int t = 0; t < N; ++t) { last_tok[0] = last_tok[1]; last_tok[1] = tokens[t]; }
         kv_len += N;
@@ -874,15 +1059,21 @@ struct QumaEngineCore {
             if (tree_graph_exec[i]) { (void) hipGraphExecDestroy(tree_graph_exec[i]); tree_graph_exec[i] = nullptr; }
         }
         if (prefill64_graph_exec) { (void) hipGraphExecDestroy(prefill64_graph_exec); prefill64_graph_exec = nullptr; }
-        if (h_embd_pin)  { (void) hipHostFree(h_embd_pin);  h_embd_pin = nullptr; }
-        if (h_ple_pin)   { (void) hipHostFree(h_ple_pin);   h_ple_pin = nullptr; }
-        if (h_pos_pin)   { (void) hipHostFree(h_pos_pin);   h_pos_pin = nullptr; }
-        if (h_kv_pin)    { (void) hipHostFree(h_kv_pin);    h_kv_pin = nullptr; }
-        if (h_top1_pin)  { (void) hipHostFree(h_top1_pin);  h_top1_pin = nullptr; }
-        if (h_tmask_pin) { (void) hipHostFree(h_tmask_pin); h_tmask_pin = nullptr; }
-        if (h_par_pin)   { (void) hipHostFree(h_par_pin);   h_par_pin = nullptr; }
-        if (h_dfs_pin)   { (void) hipHostFree(h_dfs_pin);   h_dfs_pin = nullptr; }
-        if (h_path_pin)  { (void) hipHostFree(h_path_pin);  h_path_pin = nullptr; }
+        if (h_embd_pin)       { (void) hipHostFree(h_embd_pin);       h_embd_pin = nullptr; }
+        if (h_ple_pin)        { (void) hipHostFree(h_ple_pin);        h_ple_pin = nullptr; }
+        if (h_pos_pin)        { (void) hipHostFree(h_pos_pin);        h_pos_pin = nullptr; }
+        if (h_kv_pin)         { (void) hipHostFree(h_kv_pin);         h_kv_pin = nullptr; }
+        if (h_top1_pin)       { (void) hipHostFree(h_top1_pin);       h_top1_pin = nullptr; }
+        if (h_tmask_pin)      { (void) hipHostFree(h_tmask_pin);      h_tmask_pin = nullptr; }
+        if (h_par_pin)        { (void) hipHostFree(h_par_pin);        h_par_pin = nullptr; }
+        if (h_dfs_pin)        { (void) hipHostFree(h_dfs_pin);        h_dfs_pin = nullptr; }
+        if (h_path_pin)       { (void) hipHostFree(h_path_pin);       h_path_pin = nullptr; }
+        if (h_top128_val_pin) { (void) hipHostFree(h_top128_val_pin); h_top128_val_pin = nullptr; }
+        if (h_top128_id_pin)  { (void) hipHostFree(h_top128_id_pin);  h_top128_id_pin = nullptr; }
+        if (h_raw_tree_pin)   { (void) hipHostFree(h_raw_tree_pin);   h_raw_tree_pin = nullptr; }
+        if (h_tree_toks_pin)  { (void) hipHostFree(h_tree_toks_pin);  h_tree_toks_pin = nullptr; }
+        if (h_pen_ids_pin)    { (void) hipHostFree(h_pen_ids_pin);    h_pen_ids_pin = nullptr; }
+        if (h_pen_cnts_pin)   { (void) hipHostFree(h_pen_cnts_pin);   h_pen_cnts_pin = nullptr; }
         ple_reader.close();
         embd_mapping.reset();
         tok_embd_mmap = nullptr;
@@ -895,86 +1086,6 @@ struct QumaEngineCore {
 
     ~QumaEngineCore() { release(); }
 };
-
-// ============================================================================
-// 3. Deterministic Host Sampler (Temperature / Top-K / Top-P when temp > 0)
-// ============================================================================
-struct QumaRng {
-    uint64_t state;
-    explicit QumaRng(uint64_t seed) {
-        if (seed == 0) {
-            seed = (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count()
-                 ^ 0x9E3779B97F4A7C15ULL;
-        }
-        state = seed;
-    }
-    uint64_t next_u64() {
-        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        return z ^ (z >> 31);
-    }
-    float next_f32() {
-        return (float)(next_u64() >> 40) * (1.0f / 16777216.0f);
-    }
-};
-
-static int32_t quma_sample_logits(const float * logits, int vocab_size,
-                                  const QumaGenParams & p, QumaRng & rng,
-                                  std::vector<std::pair<float, int32_t>> & cands) {
-    float mx = -1e30f;
-    int32_t best_id = 0;
-    for (int i = 0; i < vocab_size; ++i) {
-        float v = logits[i];
-        if (v > mx) { mx = v; best_id = i; }
-    }
-    if (p.temperature <= 0.0f) return best_id;
-
-    const float inv_t = 1.0f / p.temperature;
-    cands.clear();
-    if (cands.capacity() < 512) cands.reserve(512);
-    for (int i = 0; i < vocab_size; ++i) {
-        float sc = (logits[i] - mx) * inv_t;
-        if (sc >= -20.0f) cands.push_back({ sc, i });
-    }
-    if (cands.empty()) return best_id;
-
-    if (p.top_k > 0 && (int) cands.size() > p.top_k) {
-        std::nth_element(cands.begin(), cands.begin() + p.top_k, cands.end(),
-                         [](const auto & a, const auto & b) { return a.first > b.first; });
-        cands.resize((size_t) p.top_k);
-    }
-    std::sort(cands.begin(), cands.end(),
-              [](const auto & a, const auto & b) {
-                  return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-              });
-
-    double sum = 0.0;
-    for (auto & c : cands) {
-        c.first = std::exp(c.first);
-        sum += (double) c.first;
-    }
-    if (sum <= 0.0) return best_id;
-
-    size_t keep = cands.size();
-    if (p.top_p > 0.0f && p.top_p < 1.0f) {
-        double cum = 0.0;
-        const double thresh = (double) p.top_p * sum;
-        for (size_t i = 0; i < cands.size(); ++i) {
-            cum += (double) cands[i].first;
-            if (cum >= thresh) { keep = i + 1; break; }
-        }
-        sum = cum;
-    }
-
-    const double u = (double) rng.next_f32() * sum;
-    double acc = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        acc += (double) cands[i].first;
-        if (u <= acc) return cands[i].second;
-    }
-    return cands[keep - 1].second;
-}
 
 // ============================================================================
 // 4. Opaque Engine Handle Wrapper (Thread-Safe Lifecycle + Session State)
@@ -995,6 +1106,7 @@ struct QumaEngineOpaque {
     std::vector<int32_t>                   committed_tokens;
     std::vector<float>                     h_logits;
     std::vector<std::pair<float, int32_t>> sample_cands;
+    QumaGenCounts                          gen_counts;
 
     std::mutex            op_mtx;
     std::atomic<bool>     cancel_flag{false};
@@ -1157,8 +1269,10 @@ QUMA_API void QUMA_CALL quma_engine_config_default(QumaEngineConfig * out_config
 
 QUMA_API void QUMA_CALL quma_gen_params_default(QumaGenParams * out_params) {
     if (!out_params) return;
-    std::memset(out_params, 0, sizeof(*out_params));
-    out_params->struct_size    = (uint32_t) sizeof(QumaGenParams);
+    const bool v1_0_caller = (out_params->struct_size == QUMA_GEN_PARAMS_V1_0_SIZE);
+    const size_t zero_sz = v1_0_caller ? QUMA_GEN_PARAMS_V1_0_SIZE : sizeof(QumaGenParams);
+    std::memset(out_params, 0, zero_sz);
+    out_params->struct_size    = (uint32_t) zero_sz;
     out_params->flags          = QUMA_GEN_FLAG_NONE;
     out_params->max_new_tokens = 256;
     out_params->n_stop_ids     = 0;
@@ -1167,6 +1281,12 @@ QUMA_API void QUMA_CALL quma_gen_params_default(QumaGenParams * out_params) {
     out_params->temperature    = 0.0f;
     out_params->top_p          = 1.0f;
     out_params->top_k          = 0;
+    if (!v1_0_caller) {
+        out_params->presence_penalty   = 0.0f;
+        out_params->frequency_penalty  = 0.0f;
+        out_params->repetition_penalty = 1.0f;
+        out_params->reserved2          = 0u;
+    }
 }
 
 QUMA_API QumaStatus QUMA_CALL quma_engine_create(
@@ -1496,21 +1616,29 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
         }
 
         QumaGenParams gp{};
+        gp.struct_size = (uint32_t) sizeof(QumaGenParams);
         quma_gen_params_default(&gp);
         if (params) {
-            if (params->struct_size < sizeof(QumaGenParams)) {
+            if (params->struct_size < QUMA_GEN_PARAMS_V1_0_SIZE) {
                 set_error_tls("quma_generate: params->struct_size mismatch");
                 return QUMA_ERR_ABI_MISMATCH;
             }
-            gp = *params;
+            const size_t copy_sz = std::min<size_t>(params->struct_size, sizeof(QumaGenParams));
+            std::memcpy(&gp, params, copy_sz);
+            gp.struct_size = (uint32_t) sizeof(QumaGenParams);
         }
         if (gp.max_new_tokens < 0 || gp.n_stop_ids < 0 || (gp.n_stop_ids > 0 && !gp.stop_ids)) {
             set_error_tls("quma_generate: invalid max_new_tokens or stop_ids");
             return QUMA_ERR_INVALID_ARG;
         }
-        if (!std::isfinite(gp.temperature) || !std::isfinite(gp.top_p)) {
-            set_error_tls("quma_generate: temperature and top_p must be finite");
+        if (!std::isfinite(gp.temperature) || !std::isfinite(gp.top_p) ||
+            !std::isfinite(gp.presence_penalty) || !std::isfinite(gp.frequency_penalty) ||
+            !std::isfinite(gp.repetition_penalty) || gp.repetition_penalty < 0.0f) {
+            set_error_tls("quma_generate: sampling/penalty parameters must be finite (repetition_penalty >= 0)");
             return QUMA_ERR_INVALID_ARG;
+        }
+        if (gp.repetition_penalty == 0.0f) {
+            gp.repetition_penalty = 1.0f;
         }
 
         std::unique_lock<std::mutex> lk(engine->op_mtx, std::try_to_lock);
@@ -1596,19 +1724,31 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
 
         // Inner try/catch while holding op_mtx so mid-flight host OOM/exceptions cleanly invalidate session!
         try {
-            const bool is_greedy    = ((gp.flags & QUMA_GEN_FLAG_GREEDY) != 0) || (gp.temperature <= 0.0f);
+            QumaSamplingConfig scfg{};
+            scfg.temperature        = gp.temperature;
+            scfg.top_p              = gp.top_p;
+            scfg.top_k              = gp.top_k;
+            scfg.presence_penalty   = gp.presence_penalty;
+            scfg.frequency_penalty  = gp.frequency_penalty;
+            scfg.repetition_penalty = gp.repetition_penalty;
+            scfg.force_greedy       = (gp.flags & QUMA_GEN_FLAG_GREEDY) != 0;
+
+            const bool is_greedy    = scfg.is_greedy();
+            const bool fast_greedy  = scfg.fast_greedy();
             const bool include_stop = (gp.flags & QUMA_GEN_FLAG_INCLUDE_STOP_TOKEN) != 0;
             const bool use_def_eos  = (gp.flags & QUMA_GEN_FLAG_NO_DEFAULT_EOS) == 0;
             const bool force_reset  = (gp.flags & QUMA_GEN_FLAG_FORCE_RESET) != 0;
             const bool use_draft    = engine->has_draft &&
                                       (engine->spec_mode != QUMA_SPEC_DISABLED) &&
-                                      ((gp.flags & QUMA_GEN_FLAG_NO_DRAFT) == 0) &&
-                                      is_greedy;
+                                      ((gp.flags & QUMA_GEN_FLAG_NO_DRAFT) == 0);
 
-            if (!is_greedy && (int) engine->h_logits.size() != vocab_size) {
+            if (!fast_greedy && !scfg.use_top128() && (int) engine->h_logits.size() != vocab_size) {
                 engine->h_logits.resize((size_t) vocab_size);
             }
-            QumaRng rng(gp.seed);
+            if (!fast_greedy) {
+                engine->gen_counts.init(vocab_size);
+            }
+            QumaSplitMix64 rng(gp.seed);
 
             auto is_stop_token = [&](int32_t tk, int32_t & out_reason) -> bool {
                 if (use_def_eos && (tk == (int32_t) engine->eng.hdr.eos_id || tk == (int32_t) engine->eng.hdr.ple_eos_id)) {
@@ -1661,10 +1801,21 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                 int32_t top1[64] = {};
                 status = engine->eng.forward_batch(
                     prompt_ids + off, n, want_logits,
-                    want_logits ? top1 : nullptr,
-                    (want_logits && !is_greedy) ? engine->h_logits.data() : nullptr,
+                    (want_logits && is_greedy) ? top1 : nullptr,
+                    nullptr,
                     !is_last, err);
                 if (status != QUMA_OK) return fail_midflight(status, err);
+
+                if (want_logits) {
+                    if (is_greedy) {
+                        first_tok = top1[n - 1];
+                    } else {
+                        const size_t loff = (n <= 8) ? (size_t)(n - 1) : 0ULL;
+                        status = engine->eng.sample_single_from_d_logits(
+                            loff, engine->gen_counts, scfg, rng, engine->h_logits, engine->sample_cands, first_tok, err);
+                        if (status != QUMA_OK) return fail_midflight(status, err);
+                    }
+                }
 
                 if (engine->has_draft) {
                     status = engine->df2.inject_features(engine->eng.stream, engine->eng.d_tap_feats, nullptr, n, err);
@@ -1676,11 +1827,6 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                 engine->committed_tokens.insert(engine->committed_tokens.end(), prompt_ids + off, prompt_ids + off + n);
                 engine->cached_committed_len.store((int32_t) engine->committed_tokens.size(), std::memory_order_release);
                 st_out.n_prompt_eval += n;
-
-                if (want_logits) {
-                    first_tok = is_greedy ? top1[n - 1]
-                                          : quma_sample_logits(engine->h_logits.data(), vocab_size, gp, rng, engine->sample_cands);
-                }
                 off += n;
             }
             if (engine->has_draft && gp.max_new_tokens == 0) {
@@ -1723,6 +1869,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                 }
                 int32_t cb_rc = token_cb ? token_cb(first_tok, user_data) : 0;
                 st_out.n_generated++;
+                if (!fast_greedy) engine->gen_counts.add(first_tok);
                 if (cb_rc != 0 || engine->cancel_flag.load(std::memory_order_acquire)) {
                     st_out.finish_reason = QUMA_FINISH_CANCELLED;
                     if (engine->has_draft) {
@@ -1802,7 +1949,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     }
 
                     int32_t top1[16] = {};
-                    status = engine->eng.verify_tree(tree, top1, err);
+                    status = engine->eng.verify_tree(tree, fast_greedy ? top1 : nullptr, err);
                     if (status != QUMA_OK) return fail_midflight(status, err);
 
                     if (engine->cancel_flag.load(std::memory_order_acquire)) {
@@ -1812,17 +1959,24 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
 
                     int32_t path[16];
                     int n_acc = 0;
-                    int cur = 0;
                     int32_t bonus_tok = -1;
-                    for (;;) {
-                        path[n_acc++] = cur;
-                        int32_t pred = top1[cur];
-                        int match = -1;
-                        for (int v = cur + 1; v < tree.N; ++v) {
-                            if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+                    if (fast_greedy) {
+                        int cur = 0;
+                        for (;;) {
+                            path[n_acc++] = cur;
+                            int32_t pred = top1[cur];
+                            int match = -1;
+                            for (int v = cur + 1; v < tree.N; ++v) {
+                                if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+                            }
+                            if (match < 0) { bonus_tok = pred; break; }
+                            cur = match;
                         }
-                        if (match < 0) { bonus_tok = pred; break; }
-                        cur = match;
+                    } else {
+                        status = engine->eng.sample_tree_from_d_logits(
+                            tree, engine->gen_counts, scfg, rng, engine->h_logits, engine->sample_cands,
+                            path, n_acc, bonus_tok, err);
+                        if (status != QUMA_OK) return fail_midflight(status, err);
                     }
 
                     // Evaluate stop/cancel/max_new BEFORE committing to irreversible GDN/PLE state!
@@ -1850,6 +2004,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                         int32_t cb_rc = token_cb ? token_cb(tk, user_data) : 0;
                         st_out.n_generated++;
                         round_emitted++;
+                        if (!fast_greedy) engine->gen_counts.add(tk);
                         if (cb_rc != 0 || engine->cancel_flag.load(std::memory_order_acquire)) {
                             st_out.finish_reason = QUMA_FINISH_CANCELLED;
                             n_commit  = k;
@@ -1898,6 +2053,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                             int32_t cb_rc = token_cb ? token_cb(bonus_tok, user_data) : 0;
                             st_out.n_generated++;
                             round_emitted++;
+                            if (!fast_greedy) engine->gen_counts.add(bonus_tok);
                             if (cb_rc != 0 || engine->cancel_flag.load(std::memory_order_acquire)) {
                                 st_out.finish_reason = QUMA_FINISH_CANCELLED;
                                 stop_loop = true;
@@ -1966,8 +2122,14 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                                     break;
                                 }
                                 int32_t pred = 0;
-                                status = engine->eng.forward_batch(&anchor_tok, 1, true, &pred, nullptr, true, err, &updates);
+                                status = engine->eng.forward_batch(
+                                    &anchor_tok, 1, true, fast_greedy ? &pred : nullptr, nullptr, true, err, &updates);
                                 if (status != QUMA_OK) return fail_midflight(status, err);
+                                if (!fast_greedy) {
+                                    status = engine->eng.sample_single_from_d_logits(
+                                        0, engine->gen_counts, scfg, rng, engine->h_logits, engine->sample_cands, pred, err);
+                                    if (status != QUMA_OK) return fail_midflight(status, err);
+                                }
                                 status = engine->df2.append_target_features(engine->eng.stream, engine->eng.d_tap_feats, pending_taps, err);
                                 if (status != QUMA_OK) return fail_midflight(status, err);
                                 ++burst_steps;
@@ -1992,6 +2154,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                                 st_out.n_generated++;
                                 st_out.n_spec_rounds++;
                                 spec_emitted_sum++;
+                                if (!fast_greedy) engine->gen_counts.add(pred);
                                 if (cb_rc != 0 || engine->cancel_flag.load(std::memory_order_acquire)) {
                                     st_out.finish_reason = QUMA_FINISH_CANCELLED;
                                     burst_stopped = true;
@@ -2042,10 +2205,16 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     }
                     int32_t pred = 0;
                     status = engine->eng.forward_batch(
-                        &anchor_tok, 1, true, &pred,
-                        !is_greedy ? engine->h_logits.data() : nullptr,
+                        &anchor_tok, 1, true, fast_greedy ? &pred : nullptr, nullptr,
                         true, err, &updates);
                     if (status != QUMA_OK) return fail_midflight(status, err);
+
+                    int32_t next_tok = pred;
+                    if (!fast_greedy) {
+                        status = engine->eng.sample_single_from_d_logits(
+                            0, engine->gen_counts, scfg, rng, engine->h_logits, engine->sample_cands, next_tok, err);
+                        if (status != QUMA_OK) return fail_midflight(status, err);
+                    }
 
                     if (engine->has_draft) {
                         status = engine->eng.plan.strix_point
@@ -2059,10 +2228,6 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     engine->committed_tokens.push_back(anchor_tok);
                     engine->cached_committed_len.store((int32_t) engine->committed_tokens.size(), std::memory_order_release);
 
-                    const int32_t next_tok = is_greedy
-                        ? pred
-                        : quma_sample_logits(engine->h_logits.data(), vocab_size, gp, rng, engine->sample_cands);
-
                     int32_t sr = QUMA_FINISH_NONE;
                     if (is_stop_token(next_tok, sr)) {
                         st_out.stop_token_id = next_tok;
@@ -2075,6 +2240,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     }
                     int32_t cb_rc = token_cb ? token_cb(next_tok, user_data) : 0;
                     st_out.n_generated++;
+                    if (!fast_greedy) engine->gen_counts.add(next_tok);
                     if (cb_rc != 0 || engine->cancel_flag.load(std::memory_order_acquire)) {
                         st_out.finish_reason = QUMA_FINISH_CANCELLED;
                         break;
