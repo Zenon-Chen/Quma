@@ -31,8 +31,11 @@ extern "C" {
 #define QUMA_ABI_VERSION_MINOR(ver) ((uint32_t)(ver) & 0xFFFFu)
 
 #define QUMA_CAPI_ABI_MAJOR 1u
-#define QUMA_CAPI_ABI_MINOR 0u
+#define QUMA_CAPI_ABI_MINOR 1u
 #define QUMA_CAPI_ABI_VERSION QUMA_ABI_MAKE_VERSION(QUMA_CAPI_ABI_MAJOR, QUMA_CAPI_ABI_MINOR)
+
+/* Exact byte size of v1.0 QumaGenParams prefix (backward-compatibility floor) */
+#define QUMA_GEN_PARAMS_V1_0_SIZE 48u
 
 #if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
   #if defined(QUMA_BUILD_DLL)
@@ -114,6 +117,8 @@ typedef enum QumaFinishReason {
 #define QUMA_CAP_UTF8_PATHS     (1ULL << 4)
 #define QUMA_CAP_TEMP_TOP_P     (1ULL << 5)
 #define QUMA_CAP_ASYNC_CANCEL   (1ULL << 6)
+#define QUMA_CAP_SPEC_SAMPLING  (1ULL << 7)
+#define QUMA_CAP_PENALTIES      (1ULL << 8)
 
 /* Special QumaEngineConfig.device_id value: auto-select first AMD RDNA 3/3.5 (gfx11*)
  * HIP device (falling back to device 0 if none match). */
@@ -201,16 +206,21 @@ typedef struct QumaEngineInfo {
 } QumaEngineInfo;
 
 typedef struct QumaGenParams {
-    uint32_t        struct_size;    /* Must be sizeof(QumaGenParams) */
-    uint32_t        flags;          /* QUMA_GEN_FLAG_* bitmask */
-    int32_t         max_new_tokens; /* Max tokens to generate (>= 0; 0 = prefill only) */
-    int32_t         n_stop_ids;     /* Number of entries in stop_ids[] (>= 0) */
-    const int32_t * stop_ids;       /* Optional array of extra stop token IDs */
-    uint64_t        seed;           /* PRNG seed for sampling (0 = auto; ignored in greedy mode) */
-    float           temperature;    /* <= 0.0f => greedy argmax (enables DFlash2); >0 => B=1 sampling */
-    float           top_p;          /* Nucleus sampling threshold in (0, 1]; <=0 or >=1 disables */
-    int32_t         top_k;          /* Top-K sampling cutoff; <=0 disables */
-    uint32_t        reserved;       /* Reserved, must be 0 */
+    uint32_t        struct_size;        /* sizeof(QumaGenParams) (64 in v1.1; 48 accepted for v1.0 callers) */
+    uint32_t        flags;              /* QUMA_GEN_FLAG_* bitmask */
+    int32_t         max_new_tokens;     /* Max tokens to generate (>= 0; 0 = prefill only) */
+    int32_t         n_stop_ids;         /* Number of entries in stop_ids[] (>= 0) */
+    const int32_t * stop_ids;           /* Optional array of extra stop token IDs */
+    uint64_t        seed;               /* PRNG seed for sampling (0 = auto; ignored in greedy mode) */
+    float           temperature;        /* <= 0.0f => greedy argmax; >0 => exact speculative/B=1 sampling */
+    float           top_p;              /* Nucleus sampling threshold in (0, 1]; <=0 or >=1 disables */
+    int32_t         top_k;              /* Top-K sampling cutoff; <=0 disables */
+    uint32_t        reserved;           /* Reserved, must be 0 */
+    /* v1.1 penalty fields (appended at offset 48; strictly backward-compatible with v1.0 48B callers) */
+    float           presence_penalty;   /* Additive penalty applied once to generated tokens (default 0.0f) */
+    float           frequency_penalty;  /* Additive penalty * count applied to generated tokens (default 0.0f) */
+    float           repetition_penalty; /* Multiplicative penalty (>0 div / <0 mul; default 1.0f; 0.0f => 1.0f) */
+    uint32_t        reserved2;          /* Explicit 8-byte alignment padding, must be 0 */
 } QumaGenParams;
 
 typedef struct QumaGenStats {

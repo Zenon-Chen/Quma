@@ -99,9 +99,13 @@ struct Cli {
     #[arg(long, value_parser = clap::value_parser!(i32).range(64..=262_144))]
     ctx: Option<i32>,
 
-    /// Unlock stochastic sampling (temperature > 0) even when a DFlash2 drafter is loaded (falls back to pure Batch=1)
+    /// Deprecated no-op (sampling is now unlocked by default with lossless DFlash2 tree speculative sampling; retained for script compatibility)
     #[arg(long)]
     allow_sampling: bool,
+
+    /// Lock all requests to deterministic greedy decoding (temperature=0, no penalties) for reproducible benchmarks
+    #[arg(long)]
+    greedy_lock: bool,
 
     /// Override default reasoning effort (`off`, `low`, `high`, `xhigh`) when client omits thinking controls
     #[arg(long)]
@@ -587,7 +591,8 @@ async fn run(cli: Cli) -> Result<()> {
         .unwrap_or(0);
 
     let has_draft = worker.static_info().has_draft != 0;
-    let greedy_locked = has_draft && !cli.allow_sampling;
+    let greedy_locked = cli.greedy_lock;
+    let allow_sampling = !greedy_locked;
     let draft_is_q4 = resolved
         .draft_path
         .as_ref()
@@ -619,7 +624,7 @@ async fn run(cli: Cli) -> Result<()> {
         model_id: resolved.model_id.clone(),
         bundle_id: resolved.bundle_id.clone(),
         spec_mode: spec_mode_str.clone(),
-        allow_sampling: cli.allow_sampling,
+        allow_sampling,
         greedy_locked,
         use_graph: eng_cfg.use_graph,
         estimated_vram_gib,
@@ -636,12 +641,12 @@ async fn run(cli: Cli) -> Result<()> {
 
     let mode_banner = if greedy_locked {
         format!(
-            "DFlash2 {} (greedy locked: temperature=0, use_graph={})",
+            "DFlash2 {} (greedy locked via --greedy-lock: temperature=0, use_graph={})",
             spec_mode_str, eng_cfg.use_graph
         )
     } else if has_draft {
         format!(
-            "DFlash2 {} (sampling unlocked via --allow-sampling, use_graph={})",
+            "DFlash2 {} (lossless speculative sampling enabled, use_graph={})",
             spec_mode_str, eng_cfg.use_graph
         )
     } else {
@@ -716,6 +721,7 @@ mod tests {
             device_id: None,
             ctx: None,
             allow_sampling: false,
+            greedy_lock: false,
             default_thinking: None,
             request_timeout: None,
             no_prewarm: false,
@@ -858,5 +864,44 @@ mod tests {
         // Explicit CLI override always wins
         assert_eq!(resolve_request_timeout_sec(Some(60), 131_072, 300), 60);
         assert_eq!(resolve_request_timeout_sec(Some(0), 2048, 300), 0);
+    }
+
+    #[test]
+    fn cli_accepts_legacy_allow_sampling_and_new_greedy_lock() {
+        let legacy = Cli::parse_from([
+            "quma-server",
+            "--model",
+            "model.quma",
+            "--ple",
+            "ple.gguf",
+            "--tokenizer",
+            "tiktoken.model",
+            "--allow-sampling",
+        ]);
+        assert!(legacy.allow_sampling);
+        assert!(!legacy.greedy_lock);
+
+        let locked = Cli::parse_from([
+            "quma-server",
+            "--model",
+            "model.quma",
+            "--ple",
+            "ple.gguf",
+            "--tokenizer",
+            "tiktoken.model",
+            "--greedy-lock",
+        ]);
+        assert!(locked.greedy_lock);
+
+        let default_cli = Cli::parse_from([
+            "quma-server",
+            "--model",
+            "model.quma",
+            "--ple",
+            "ple.gguf",
+            "--tokenizer",
+            "tiktoken.model",
+        ]);
+        assert!(!default_cli.greedy_lock);
     }
 }

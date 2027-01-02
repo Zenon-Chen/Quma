@@ -184,6 +184,13 @@ struct QumaEngine {
     float    * d_logits = nullptr;    // [N, 248320]
     int32_t  * d_top1 = nullptr;      // [N]
     float    * d_top1_v = nullptr;    // [N]
+    static constexpr int PEN_CHUNK_CAP = 16384;
+    float    * d_top128_val      = nullptr;
+    int32_t  * d_top128_id       = nullptr;
+    float    * d_raw_tree_logits = nullptr;
+    int32_t  * d_tree_toks       = nullptr;
+    int32_t  * d_pen_ids         = nullptr;
+    int32_t  * d_pen_cnts        = nullptr;
 
     QumaGfx11Plan plan;
     int  wgp_count = 0;
@@ -193,16 +200,22 @@ struct QumaEngine {
     hipGraphExec_t prefill64_graph_exec = nullptr; // cached static hipGraph for N=64 causal prefill (logits=false)!
     hipGraphExec_t tree_graph_exec[17] = {}; // cached static hipGraph per N (1..8) for Chain/Tree speculative verify!
 
-    // Pinned host staging buffers (< 300 KiB total -> true async DMA H2D/D2H!)
-    float    * h_embd_pin  = nullptr;
-    float    * h_ple_pin   = nullptr;
-    int32_t  * h_pos_pin   = nullptr;
-    int32_t  * h_kv_pin    = nullptr;
-    int32_t  * h_top1_pin  = nullptr;
-    uint64_t * h_tmask_pin = nullptr;
-    int32_t  * h_par_pin   = nullptr;
-    int32_t  * h_dfs_pin   = nullptr;
-    int32_t  * h_path_pin  = nullptr;
+    // Pinned host staging buffers (< 450 KiB total -> true async DMA H2D/D2H!)
+    float    * h_embd_pin       = nullptr;
+    float    * h_ple_pin        = nullptr;
+    int32_t  * h_pos_pin        = nullptr;
+    int32_t  * h_kv_pin         = nullptr;
+    int32_t  * h_top1_pin       = nullptr;
+    uint64_t * h_tmask_pin      = nullptr;
+    int32_t  * h_par_pin        = nullptr;
+    int32_t  * h_dfs_pin        = nullptr;
+    int32_t  * h_path_pin       = nullptr;
+    float    * h_top128_val_pin = nullptr;
+    int32_t  * h_top128_id_pin  = nullptr;
+    float    * h_raw_tree_pin   = nullptr;
+    int32_t  * h_tree_toks_pin  = nullptr;
+    int32_t  * h_pen_ids_pin    = nullptr;
+    int32_t  * h_pen_cnts_pin   = nullptr;
 
     bool init(const char * quma_path, const char * ple_gguf_path, int ctx = 4096, int n_max = 64) {
         max_ctx = ctx; max_n = n_max;
@@ -434,9 +447,15 @@ struct QumaEngine {
             d_gdn_conv_save[gi] = d_gdn_conv_save_all + (size_t) gi * (8ULL * 8192);
             d_gdn_ba_save[gi]   = d_gdn_ba_save_all   + (size_t) gi * (8ULL * 64);
         }
-        d_logits    = (float   *) sc_alloc(8ULL * 248320 * 4); // N <= 8 in verify/decode; prefill N > 8 only evaluates last token!
-        d_top1      = (int32_t *) sc_alloc((size_t) max_n * 4);
-        d_top1_v    = (float   *) sc_alloc((size_t) max_n * 4);
+        d_logits          = (float   *) sc_alloc(8ULL * 248320 * 4); // N <= 8 in verify/decode; prefill N > 8 only evaluates last token!
+        d_top1            = (int32_t *) sc_alloc((size_t) max_n * 4);
+        d_top1_v          = (float   *) sc_alloc((size_t) max_n * 4);
+        d_top128_val      = (float   *) sc_alloc(8ULL * 128 * 4);
+        d_top128_id       = (int32_t *) sc_alloc(8ULL * 128 * 4);
+        d_raw_tree_logits = (float   *) sc_alloc(8ULL * 8 * 4);
+        d_tree_toks       = (int32_t *) sc_alloc(16ULL * 4);
+        d_pen_ids         = (int32_t *) sc_alloc((size_t) PEN_CHUNK_CAP * 4);
+        d_pen_cnts        = (int32_t *) sc_alloc((size_t) PEN_CHUNK_CAP * 4);
         d_ple_key   = d_qkvz;
         d_ple_val   = d_block_out;
         d_ple_gated = d_conv_out;
@@ -464,8 +483,14 @@ struct QumaEngine {
         quma_check(hipHostMalloc(&h_top1_pin,  (size_t) max_n * 4,        hipHostMallocDefault), "pin top1");
         quma_check(hipHostMalloc(&h_tmask_pin, (size_t) max_n * 8,        hipHostMallocDefault), "pin tmask");
         quma_check(hipHostMalloc(&h_par_pin,   (size_t) max_n * 4,        hipHostMallocDefault), "pin par");
-        quma_check(hipHostMalloc(&h_dfs_pin,   36 * 4,                    hipHostMallocDefault), "pin dfs");
-        quma_check(hipHostMalloc(&h_path_pin,  16 * 4,                    hipHostMallocDefault), "pin path");
+        quma_check(hipHostMalloc(&h_dfs_pin,        36 * 4,                     hipHostMallocDefault), "pin dfs");
+        quma_check(hipHostMalloc(&h_path_pin,       16 * 4,                     hipHostMallocDefault), "pin path");
+        quma_check(hipHostMalloc(&h_top128_val_pin, 8ULL * 128 * 4,             hipHostMallocDefault), "pin top128 val");
+        quma_check(hipHostMalloc(&h_top128_id_pin,  8ULL * 128 * 4,             hipHostMallocDefault), "pin top128 id");
+        quma_check(hipHostMalloc(&h_raw_tree_pin,   8ULL * 8 * 4,               hipHostMallocDefault), "pin raw tree");
+        quma_check(hipHostMalloc(&h_tree_toks_pin,  16ULL * 4,                  hipHostMallocDefault), "pin tree toks");
+        quma_check(hipHostMalloc(&h_pen_ids_pin,    (size_t) PEN_CHUNK_CAP * 4, hipHostMallocDefault), "pin pen ids");
+        quma_check(hipHostMalloc(&h_pen_cnts_pin,   (size_t) PEN_CHUNK_CAP * 4, hipHostMallocDefault), "pin pen cnts");
 
         hipMemGetInfo(&free_b, &tot_b);
         std::printf("[Quma] Engine Ready! Remaining VRAM Free: %.2f GiB (State=%.1f MiB, Scratch=%.1f MiB)\n",
@@ -537,10 +562,134 @@ struct QumaEngine {
             quma_gfx11::enqueue_40L_body(*this, N, true, true);
         }
 
-        quma_check(hipMemcpyAsync(h_top1_pin, d_top1, (size_t) N * 4, hipMemcpyDeviceToHost, stream), "top1");
-        quma_check(hipStreamSynchronize(stream), "verify sync");
-        std::memcpy(out_top1, h_top1_pin, (size_t) N * 4);
+        if (out_top1) {
+            quma_check(hipMemcpyAsync(h_top1_pin, d_top1, (size_t) N * 4, hipMemcpyDeviceToHost, stream), "top1");
+            quma_check(hipStreamSynchronize(stream), "verify sync");
+            std::memcpy(out_top1, h_top1_pin, (size_t) N * 4);
+        }
         if (out_gpu_ms) *out_gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+    }
+
+    void apply_penalties_gpu(int N, size_t logits_row_off, const int32_t * tree_toks,
+                             const QumaGenCounts & gen_counts, const QumaSamplingConfig & cfg) {
+        if (!cfg.has_penalty()) return;
+        float * d_base = d_logits + logits_row_off * hdr.vocab_size;
+        if (N > 1 && tree_toks != nullptr) {
+            std::memcpy(h_tree_toks_pin, tree_toks, (size_t) N * 4);
+            quma_check(hipMemcpyAsync(d_tree_toks, h_tree_toks_pin, (size_t) N * 4, hipMemcpyHostToDevice, stream), "pen tree_toks H2D");
+            k_quma_save_raw_tree_logits<<<1, 64, 0, stream>>>(d_base, d_tree_toks, d_raw_tree_logits, N, (int) hdr.vocab_size);
+        }
+        const size_t total_pen = gen_counts.active.size();
+        for (size_t off = 0; off < total_pen; off += (size_t) PEN_CHUNK_CAP) {
+            if (off > 0) quma_check(hipStreamSynchronize(stream), "pen chunk sync");
+            const int chunk = (int) std::min<size_t>((size_t) PEN_CHUNK_CAP, total_pen - off);
+            for (int i = 0; i < chunk; ++i) {
+                const int32_t id = gen_counts.active[off + (size_t) i];
+                h_pen_ids_pin[i]  = id;
+                h_pen_cnts_pin[i] = gen_counts.counts[id];
+            }
+            quma_check(hipMemcpyAsync(d_pen_ids,  h_pen_ids_pin,  (size_t) chunk * 4, hipMemcpyHostToDevice, stream), "pen ids H2D");
+            quma_check(hipMemcpyAsync(d_pen_cnts, h_pen_cnts_pin, (size_t) chunk * 4, hipMemcpyHostToDevice, stream), "pen cnts H2D");
+            k_quma_apply_penalties<<<dim3((chunk + 255) / 256, N), 256, 0, stream>>>(
+                d_base, d_pen_ids, d_pen_cnts, chunk, (int) hdr.vocab_size,
+                cfg.presence_penalty, cfg.frequency_penalty, cfg.repetition_penalty);
+        }
+    }
+
+    int32_t sample_single_from_d_logits(
+            size_t logits_row_off, const QumaGenCounts & gen_counts, const QumaSamplingConfig & cfg,
+            QumaSplitMix64 & rng, std::vector<float> & h_logits,
+            std::vector<std::pair<float, int32_t>> & cands) {
+        apply_penalties_gpu(1, logits_row_off, nullptr, gen_counts, cfg);
+        float * d_row = d_logits + logits_row_off * hdr.vocab_size;
+        const int32_t V = (int32_t) hdr.vocab_size;
+        if (cfg.use_top128()) {
+            quma_launch_top128(stream, d_row, V, 1, d_splitk_buf, d_top128_val, d_top128_id);
+            quma_check(hipMemcpyAsync(h_top128_val_pin, d_top128_val, 128 * 4, hipMemcpyDeviceToHost, stream), "top128 val D2H");
+            quma_check(hipMemcpyAsync(h_top128_id_pin,  d_top128_id,  128 * 4, hipMemcpyDeviceToHost, stream), "top128 id D2H");
+            quma_check(hipStreamSynchronize(stream), "top128 sync");
+            return quma_sample_top128_node(
+                h_top128_val_pin, h_top128_id_pin, V, nullptr, nullptr, nullptr, 0,
+                gen_counts, cfg, rng, cands);
+        } else {
+            if ((int32_t) h_logits.size() != V) h_logits.resize((size_t) V);
+            quma_check(hipMemcpyAsync(h_logits.data(), d_row, (size_t) V * 4, hipMemcpyDeviceToHost, stream), "full logits D2H");
+            quma_check(hipStreamSynchronize(stream), "full logits sync");
+            return quma_sample_full_logits_node(
+                h_logits.data(), V, nullptr, nullptr, nullptr, 0,
+                gen_counts, cfg, rng, cands);
+        }
+    }
+
+    void sample_tree_from_d_logits(
+            const QumaDraftTree & tree, const QumaGenCounts & gen_counts, const QumaSamplingConfig & cfg,
+            QumaSplitMix64 & rng, std::vector<float> & h_logits,
+            std::vector<std::pair<float, int32_t>> & cands,
+            int32_t * out_path, int & out_n_acc, int32_t & out_bonus_tok, double * out_gpu_ms = nullptr) {
+        auto tg0 = std::chrono::steady_clock::now();
+        const int N = tree.N;
+        const int32_t V = (int32_t) hdr.vocab_size;
+        apply_penalties_gpu(N, 0, tree.tokens, gen_counts, cfg);
+        if (cfg.use_top128()) {
+            quma_launch_top128(stream, d_logits, V, N, d_splitk_buf, d_top128_val, d_top128_id);
+            quma_check(hipMemcpyAsync(h_top128_val_pin, d_top128_val, (size_t) N * 128 * 4, hipMemcpyDeviceToHost, stream), "tree top128 val D2H");
+            quma_check(hipMemcpyAsync(h_top128_id_pin,  d_top128_id,  (size_t) N * 128 * 4, hipMemcpyDeviceToHost, stream), "tree top128 id D2H");
+            if (cfg.has_penalty() && N > 1) {
+                quma_check(hipMemcpyAsync(h_raw_tree_pin, d_raw_tree_logits, (size_t) N * 8 * 4, hipMemcpyDeviceToHost, stream), "tree raw logits D2H");
+            }
+            quma_check(hipStreamSynchronize(stream), "tree top128 sync");
+            if (out_gpu_ms) *out_gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+
+            int n_acc = 0, cur = 0, n_delta = 0;
+            int32_t path_toks[8], path_jidx[8];
+            int32_t bonus_tok = -1;
+            for (;;) {
+                out_path[n_acc++] = cur;
+                const float * raw_row = (cfg.has_penalty() && N > 1) ? (h_raw_tree_pin + cur * 8) : nullptr;
+                const int32_t pred = quma_sample_top128_node(
+                    h_top128_val_pin + cur * 128, h_top128_id_pin + cur * 128, V,
+                    raw_row, path_toks, path_jidx, n_delta, gen_counts, cfg, rng, cands);
+                int match = -1;
+                for (int v = cur + 1; v < N; ++v) {
+                    if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+                }
+                if (match < 0) { bonus_tok = pred; break; }
+                path_toks[n_delta] = pred;
+                path_jidx[n_delta] = match;
+                n_delta++;
+                cur = match;
+            }
+            out_n_acc     = n_acc;
+            out_bonus_tok = bonus_tok;
+        } else {
+            if ((int32_t) h_logits.size() != V) h_logits.resize((size_t) V);
+            if (cfg.has_penalty() && N > 1) {
+                quma_check(hipMemcpyAsync(h_raw_tree_pin, d_raw_tree_logits, (size_t) N * 8 * 4, hipMemcpyDeviceToHost, stream), "tree raw logits D2H");
+            }
+            int n_acc = 0, cur = 0, n_delta = 0;
+            int32_t path_toks[8], path_jidx[8];
+            int32_t bonus_tok = -1;
+            for (;;) {
+                out_path[n_acc++] = cur;
+                quma_check(hipMemcpyAsync(h_logits.data(), d_logits + (size_t) cur * V, (size_t) V * 4, hipMemcpyDeviceToHost, stream), "tree full logits D2H");
+                quma_check(hipStreamSynchronize(stream), "tree full logits sync");
+                const float * raw_row = (cfg.has_penalty() && N > 1) ? (h_raw_tree_pin + cur * 8) : nullptr;
+                const int32_t pred = quma_sample_full_logits_node(
+                    h_logits.data(), V, raw_row, path_toks, path_jidx, n_delta, gen_counts, cfg, rng, cands);
+                int match = -1;
+                for (int v = cur + 1; v < N; ++v) {
+                    if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+                }
+                if (match < 0) { bonus_tok = pred; break; }
+                path_toks[n_delta] = pred;
+                path_jidx[n_delta] = match;
+                n_delta++;
+                cur = match;
+            }
+            if (out_gpu_ms) *out_gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+            out_n_acc     = n_acc;
+            out_bonus_tok = bonus_tok;
+        }
     }
 
     // Commit ONLY the accepted tree path[0..n_acc-1] into PLE conv, 30L GDN conv+SSM, and 10L QSA KV (3 launches total!)
@@ -627,7 +776,10 @@ struct QumaEngine {
                                          (size_t) hdr.vocab_size * 4, hipMemcpyDeviceToHost, stream), "logits");
             }
         }
-        quma_check(hipStreamSynchronize(stream), "forward sync");
+        const bool defer_sync = compute_logits && (out_top1 == nullptr) && (out_logits_last == nullptr);
+        if (!defer_sync) {
+            quma_check(hipStreamSynchronize(stream), "forward sync");
+        }
         if (compute_logits && out_top1) std::memcpy(out_top1, h_top1_pin, (size_t) N * 4);
     }
 
@@ -922,8 +1074,14 @@ struct QumaEngine {
         if (h_top1_pin)  (void) hipHostFree(h_top1_pin);
         if (h_tmask_pin) (void) hipHostFree(h_tmask_pin);
         if (h_par_pin)   (void) hipHostFree(h_par_pin);
-        if (h_dfs_pin)   (void) hipHostFree(h_dfs_pin);
-        if (h_path_pin)  (void) hipHostFree(h_path_pin);
+        if (h_dfs_pin)        (void) hipHostFree(h_dfs_pin);
+        if (h_path_pin)       (void) hipHostFree(h_path_pin);
+        if (h_top128_val_pin) (void) hipHostFree(h_top128_val_pin);
+        if (h_top128_id_pin)  (void) hipHostFree(h_top128_id_pin);
+        if (h_raw_tree_pin)   (void) hipHostFree(h_raw_tree_pin);
+        if (h_tree_toks_pin)  (void) hipHostFree(h_tree_toks_pin);
+        if (h_pen_ids_pin)    (void) hipHostFree(h_pen_ids_pin);
+        if (h_pen_cnts_pin)   (void) hipHostFree(h_pen_cnts_pin);
         embd_mapping.reset();
         tok_embd_mmap = nullptr;
         if (fp_model) std::fclose(fp_model);
@@ -956,6 +1114,8 @@ int main(int argc, char ** argv) {
     bool do_verify_spec = false;
     float opt_gu_scale = 1.063f;
     float opt_dn_scale = 0.0f; // 0 = auto (1.0 for VQ4D-S10, 1.042 for Base-5)
+    QumaSamplingConfig scfg{};
+    uint64_t opt_seed = 0;
     // Default prompt: Qwen4 chat template ("Hello, world" / assistant empty think)
     std::vector<int32_t> prompt = { 248045, 846, 198, 9454, 11, 1879, 248046, 198, 248045, 74759, 198, 248068, 271, 248069, 271 };
     std::string dump_logits_path;
@@ -968,6 +1128,13 @@ int main(int argc, char ** argv) {
         else if (std::strcmp(argv[i], "--draft-n") == 0 && i + 1 < argc) draft_n = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--draft-vocab") == 0 && i + 1 < argc) draft_vocab_opt = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--tree-temp") == 0 && i + 1 < argc) tree_temp = (float) std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--temp") == 0 && i + 1 < argc) scfg.temperature = (float) std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) scfg.top_p = (float) std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) scfg.top_k = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) scfg.presence_penalty = (float) std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--frequency-penalty") == 0 && i + 1 < argc) scfg.frequency_penalty = (float) std::atof(argv[++i]);
+        else if ((std::strcmp(argv[i], "--repeat-penalty") == 0 || std::strcmp(argv[i], "--repetition-penalty") == 0) && i + 1 < argc) scfg.repetition_penalty = (float) std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) opt_seed = std::strtoull(argv[++i], nullptr, 10);
         else if (std::strcmp(argv[i], "--no-adapt") == 0) use_adapt = false;
         else if (std::strcmp(argv[i], "--adapt") == 0) use_adapt = true;
         else if (std::strcmp(argv[i], "--debug-draft") == 0) do_debug_draft = true;
@@ -1000,11 +1167,21 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "[Quma] --ctx out of supported range [64..262144] (got %d)\n", ctx_len);
         return 1;
     }
+    if (scfg.repetition_penalty < 0.0f || !std::isfinite(scfg.temperature) || !std::isfinite(scfg.top_p) ||
+        !std::isfinite(scfg.presence_penalty) || !std::isfinite(scfg.frequency_penalty) || !std::isfinite(scfg.repetition_penalty)) {
+        std::fprintf(stderr, "[Quma] Invalid sampling/penalty arguments\n");
+        return 1;
+    }
+    if (scfg.repetition_penalty == 0.0f) scfg.repetition_penalty = 1.0f;
     if (draft_n < 2) draft_n = 2;
     if (draft_n > 8) draft_n = 8;
 
     if (!model_path || !ple_path) {
-        std::fprintf(stderr, "Usage: %s -m <weights.quma> --ple <ple.gguf> [--draft <dflash2 weights>] [-n <tokens>] [options]\n", argv[0]);
+        std::fprintf(stderr,
+            "Usage: %s -m <weights.quma> --ple <ple.gguf> [--draft <dflash2 weights>] [-n <tokens>]\n"
+            "          [--temp <f>] [--top-p <f>] [--top-k <k>] [--presence-penalty <f>]\n"
+            "          [--frequency-penalty <f>] [--repeat-penalty <f>] [--seed <u64>] [options]\n",
+            argv[0]);
         return 1;
     }
     if (do_verify_spec && (!draft_path || !draft_path[0])) {
@@ -1029,8 +1206,25 @@ int main(int argc, char ** argv) {
         eng.tap_enabled = true;
     }
 
+    const uint64_t effective_seed = (opt_seed != 0)
+        ? opt_seed
+        : ((uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count() ^ 0x9E3779B97F4A7C15ULL);
+    const bool fast_greedy = scfg.fast_greedy();
+    if (!fast_greedy) {
+        std::printf("[Quma] Sampling: temp=%.3f top_p=%.3f top_k=%d pres=%.3f freq=%.3f rep=%.3f seed=%llu (path=%s)\n",
+                    scfg.temperature, scfg.top_p, scfg.top_k,
+                    scfg.presence_penalty, scfg.frequency_penalty, scfg.repetition_penalty,
+                    (unsigned long long) effective_seed, scfg.use_top128() ? "gpu-top128" : "full-vocab");
+    }
+
     auto run_pure_b1 = [&](std::vector<int32_t> & out_gen, double & out_toks_s) {
         eng.reset_state();
+        QumaSplitMix64 rng(effective_seed);
+        QumaGenCounts gen_counts;
+        if (!fast_greedy) gen_counts.init((int32_t) eng.hdr.vocab_size);
+        std::vector<float> h_logits;
+        std::vector<std::pair<float, int32_t>> sample_cands;
+
         int32_t next_tok = 0;
         std::vector<float> last_logits;
         if (!dump_logits_path.empty()) last_logits.resize(eng.hdr.vocab_size);
@@ -1039,9 +1233,17 @@ int main(int argc, char ** argv) {
             int n = (int) std::min<size_t>(64, prompt.size() - off);
             bool is_last = (off + n == prompt.size());
             int32_t top1[64] = {};
-            eng.forward_batch(prompt.data() + off, n, is_last, is_last ? top1 : nullptr,
+            eng.forward_batch(prompt.data() + off, n, is_last,
+                              (is_last && scfg.is_greedy()) ? top1 : nullptr,
                               (is_last && !dump_logits_path.empty()) ? last_logits.data() : nullptr, nullptr, !is_last);
-            if (is_last) next_tok = top1[n - 1];
+            if (is_last) {
+                if (scfg.is_greedy()) {
+                    next_tok = top1[n - 1];
+                } else {
+                    const size_t loff = (n <= 8) ? (size_t)(n - 1) : 0ULL;
+                    next_tok = eng.sample_single_from_d_logits(loff, gen_counts, scfg, rng, h_logits, sample_cands);
+                }
+            }
             off += n;
         }
         double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pp0).count();
@@ -1062,11 +1264,16 @@ int main(int argc, char ** argv) {
         }
         out_gen.clear();
         out_gen.push_back(next_tok);
+        if (!fast_greedy) gen_counts.add(next_tok);
         quma_gfx11::GdnUpdates updates;
-        if (n_gen > 1) {
+        if (n_gen > 1 && next_tok != (int32_t) eng.hdr.eos_id && next_tok != (int32_t) eng.hdr.ple_eos_id) {
             int32_t cur = out_gen.back(), pred = 0;
-            eng.forward_batch(&cur, 1, true, &pred, nullptr, nullptr, true, &updates);
+            eng.forward_batch(&cur, 1, true, fast_greedy ? &pred : nullptr, nullptr, nullptr, true, &updates);
+            if (!fast_greedy) {
+                pred = eng.sample_single_from_d_logits(0, gen_counts, scfg, rng, h_logits, sample_cands);
+            }
             out_gen.push_back(pred);
+            if (!fast_greedy) gen_counts.add(pred);
         }
         double tg_io_ms = 0.0;
         auto t_tg0 = std::chrono::steady_clock::now();
@@ -1074,8 +1281,12 @@ int main(int argc, char ** argv) {
             int32_t cur = out_gen.back();
             if (cur == (int32_t) eng.hdr.eos_id || cur == (int32_t) eng.hdr.ple_eos_id) break;
             int32_t pred = 0;
-            eng.forward_batch(&cur, 1, true, &pred, nullptr, &tg_io_ms, true, &updates);
+            eng.forward_batch(&cur, 1, true, fast_greedy ? &pred : nullptr, nullptr, &tg_io_ms, true, &updates);
+            if (!fast_greedy) {
+                pred = eng.sample_single_from_d_logits(0, gen_counts, scfg, rng, h_logits, sample_cands);
+            }
             out_gen.push_back(pred);
+            if (!fast_greedy) gen_counts.add(pred);
         }
         quma_check(updates.finish(eng), "finish GDN updates");
         double tg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tg0).count();
@@ -1090,6 +1301,11 @@ int main(int argc, char ** argv) {
     auto run_speculative = [&](std::vector<int32_t> & out_gen, double & out_toks_s) {
         eng.reset_state();
         df2.reset();
+        QumaSplitMix64 rng(effective_seed);
+        QumaGenCounts gen_counts;
+        if (!fast_greedy) gen_counts.init((int32_t) eng.hdr.vocab_size);
+        std::vector<float> h_logits;
+        std::vector<std::pair<float, int32_t>> sample_cands;
         auto read_embd_cb = [&](int32_t tok, float * dst) { eng.read_tok_embd_row(tok, dst); };
 
         // 1. Prefill prompt + inject ALL prompt target features into DFlash2 KV cache!
@@ -1099,9 +1315,17 @@ int main(int argc, char ** argv) {
             int n = (int) std::min<size_t>(64, prompt.size() - off);
             bool is_last = (off + n == prompt.size());
             int32_t top1[64] = {};
-            eng.forward_batch(prompt.data() + off, n, is_last, is_last ? top1 : nullptr, nullptr, nullptr, !is_last);
+            eng.forward_batch(prompt.data() + off, n, is_last,
+                              (is_last && scfg.is_greedy()) ? top1 : nullptr, nullptr, nullptr, !is_last);
+            if (is_last) {
+                if (scfg.is_greedy()) {
+                    anchor_tok = top1[n - 1];
+                } else {
+                    const size_t loff = (n <= 8) ? (size_t)(n - 1) : 0ULL;
+                    anchor_tok = eng.sample_single_from_d_logits(loff, gen_counts, scfg, rng, h_logits, sample_cands);
+                }
+            }
             df2.inject_features(eng.stream, eng.d_tap_feats, nullptr, n);
-            if (is_last) anchor_tok = top1[n - 1];
             off += n;
         }
         double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pp0).count();
@@ -1122,6 +1346,7 @@ int main(int argc, char ** argv) {
 
         out_gen.clear();
         out_gen.push_back(anchor_tok);
+        if (!fast_greedy) gen_counts.add(anchor_tok);
 
         // Warmup 1 spec round so both Target Tree hipGraph and DFlash2 hipGraph are captured before steady-state timing!
         int warm_toks = 0;
@@ -1156,29 +1381,35 @@ int main(int argc, char ** argv) {
 
             // B. Verify ALL N tree nodes in ONE 40-layer Target hipGraph pass!
             int32_t top1[16] = {};
-            eng.verify_tree(tree, top1, timing_started ? &sum_io_ms : nullptr, timing_started ? &sum_verify_ms : nullptr);
+            eng.verify_tree(tree, fast_greedy ? top1 : nullptr,
+                            timing_started ? &sum_io_ms : nullptr,
+                            timing_started ? &sum_verify_ms : nullptr);
 
-            // C. Greedy walk to find longest exact-matching path in the tree!
+            // C. Exact tree acceptance walk (fast greedy OR exact deterministic-tree sampling with penalties!)
             int32_t path[16];
             int n_acc = 0;
-            int cur = 0;
             int32_t bonus_tok = -1;
-            for (;;) {
-                path[n_acc++] = cur;
-                int32_t pred = top1[cur];
-                int match = -1;
-                for (int v = cur + 1; v < tree.N; ++v) {
-                    if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+            if (fast_greedy) {
+                int cur = 0;
+                for (;;) {
+                    path[n_acc++] = cur;
+                    int32_t pred = top1[cur];
+                    int match = -1;
+                    for (int v = cur + 1; v < tree.N; ++v) {
+                        if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
+                    }
+                    if (match < 0) { bonus_tok = pred; break; }
+                    cur = match;
                 }
-                if (match < 0) { bonus_tok = pred; break; }
-                cur = match;
+            } else {
+                eng.sample_tree_from_d_logits(
+                    tree, gen_counts, scfg, rng, h_logits, sample_cands,
+                    path, n_acc, bonus_tok, timing_started ? &sum_verify_ms : nullptr);
             }
             if (do_debug_draft && n_rounds < 8) {
                 std::printf("  [DF2 dbg r=%d kv=%d dv=%d] anchor=%d | draft=[", n_rounds, eng.kv_len, cur_draft_vocab, anchor_tok);
                 for (int u = 1; u < tree.N; ++u) std::printf("%d(p%d)%s", tree.tokens[u], tree.parent[u], u + 1 < tree.N ? "," : "");
-                std::printf("] | tgt_top1=[");
-                for (int u = 0; u < tree.N; ++u) std::printf("%d%s", top1[u], u + 1 < tree.N ? "," : "");
-                std::printf("] | n_acc=%d\n", n_acc);
+                std::printf("] | n_acc=%d bonus=%d\n", n_acc, bonus_tok);
             }
             cur_draft_vocab = choose_vocab_for(cur_draft_vocab, bonus_tok);
             df2.record_acceptance(n_acc - 1);
@@ -1199,11 +1430,13 @@ int main(int argc, char ** argv) {
             for (int k = 1; k < n_acc && (int) out_gen.size() < n_gen; ++k) {
                 int32_t tk = tree.tokens[path[k]];
                 out_gen.push_back(tk);
+                if (!fast_greedy) gen_counts.add(tk);
                 ++emitted;
                 if (tk == (int32_t) eng.hdr.eos_id || tk == (int32_t) eng.hdr.ple_eos_id) { anchor_tok = tk; hit_eos = true; break; }
             }
             if (!hit_eos && (int) out_gen.size() < n_gen) {
                 out_gen.push_back(bonus_tok);
+                if (!fast_greedy) gen_counts.add(bonus_tok);
                 ++emitted;
                 anchor_tok = bonus_tok;
                 if (bonus_tok == (int32_t) eng.hdr.eos_id || bonus_tok == (int32_t) eng.hdr.ple_eos_id) hit_eos = true;
@@ -1240,9 +1473,14 @@ int main(int argc, char ** argv) {
                     if (anchor_tok == (int32_t) eng.hdr.eos_id || anchor_tok == (int32_t) eng.hdr.ple_eos_id) break;
                     if (eng.kv_len >= eng.max_ctx) break;
                     int32_t pred = 0;
-                    eng.forward_batch(&anchor_tok, 1, true, &pred, nullptr, timing_started ? &sum_io_ms : nullptr, true, &updates);
+                    eng.forward_batch(&anchor_tok, 1, true, fast_greedy ? &pred : nullptr, nullptr,
+                                      timing_started ? &sum_io_ms : nullptr, true, &updates);
+                    if (!fast_greedy) {
+                        pred = eng.sample_single_from_d_logits(0, gen_counts, scfg, rng, h_logits, sample_cands);
+                    }
                     df2.append_target_features(eng.stream, eng.d_tap_feats, pending_taps);
                     out_gen.push_back(pred);
+                    if (!fast_greedy) gen_counts.add(pred);
                     anchor_tok = pred;
                     cur_draft_vocab = choose_vocab_for(cur_draft_vocab, anchor_tok);
                     ++burst_steps;

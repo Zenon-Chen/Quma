@@ -6,6 +6,12 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 #include <math.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <utility>
+#include <vector>
 #include "quma_format.h"
 #include "quma_gdn_updates.cuh"
 
@@ -4079,4 +4085,523 @@ k_quma_kv_compact(
             v_cache[t] = v_cache[s];
         }
     }
+}
+
+// ============================================================================
+// 12. EXACT PENALTY + ZERO-SPILL GPU TOP-128 + DETERMINISTIC-TREE SPECULATIVE SAMPLING
+//     - Exact penalty order (4-platform aligned):
+//         rep_pen (>0 div, <0 mul) -> -presence_penalty -> -frequency_penalty * cnt
+//     - Zero-spill, 0-scratch Wave32 LDS Bitonic Top-128 extraction (16 stripes -> merge)
+//     - Shared SplitMix64 RNG & exact tree sampler used by CLI, DLL, and GPU unit tests
+// ============================================================================
+
+static __host__ __device__ __forceinline__ float quma_apply_penalty_val(
+        float v, int32_t cnt, float presence_penalty, float frequency_penalty, float repetition_penalty) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (cnt <= 0) return v;
+    if (repetition_penalty > 0.0f && repetition_penalty != 1.0f) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        v = (v > 0.0f) ? __fdiv_rn(v, repetition_penalty) : (v * repetition_penalty);
+#else
+        v = (v > 0.0f) ? (v / repetition_penalty) : (v * repetition_penalty);
+#endif
+    }
+    if (presence_penalty != 0.0f) {
+        v = v - presence_penalty;
+    }
+    if (frequency_penalty != 0.0f) {
+        const float fterm = frequency_penalty * (float) cnt;
+        v = v - fterm;
+    }
+    return v;
+}
+
+// 12a. Save unmodified raw logits of tree draft tokens (N <= 8) before in-place baseline penalty
+//      grid = 1, block = 64 (covers N * 8 <= 64 entries; < 2 us, 0 spill, 0 scratch)
+static __global__ void __launch_bounds__(64)
+k_quma_save_raw_tree_logits(
+        const float   * __restrict__ logits,    // [N, V]
+        const int32_t * __restrict__ tree_toks, // [N]
+        float         * __restrict__ raw_out,   // [N * 8]
+        int N, int V) {
+    const int idx = threadIdx.x; // 0..63
+    const int r   = idx >> 3;    // 0..7
+    const int j   = idx & 7;     // 0..7
+    if (r < N && j < N) {
+        const int32_t tk = tree_toks[j];
+        raw_out[r * 8 + j] = (tk >= 0 && tk < V) ? logits[(size_t) r * V + tk] : -__builtin_inff();
+    }
+}
+
+// 12b. In-place baseline penalty application over generated token list [0..n_pen-1] across N rows
+//      grid = dim3((n_pen + 255) / 256, N), block = 256 (0 spill, 0 scratch, < 0.02 ms)
+static __global__ void __launch_bounds__(256)
+k_quma_apply_penalties(
+        float         * __restrict__ logits,   // [N, V]
+        const int32_t * __restrict__ pen_ids,  // [n_pen]
+        const int32_t * __restrict__ pen_cnts, // [n_pen]
+        int n_pen, int V,
+        float presence_penalty, float frequency_penalty, float repetition_penalty) {
+    const int i   = blockIdx.x * 256 + threadIdx.x;
+    const int row = blockIdx.y;
+    if (i < n_pen) {
+        const int32_t tk  = pen_ids[i];
+        const int32_t cnt = pen_cnts[i];
+        if (tk >= 0 && tk < V && cnt > 0) {
+            float * p = logits + (size_t) row * V + tk;
+            *p = quma_apply_penalty_val(*p, cnt, presence_penalty, frequency_penalty, repetition_penalty);
+        }
+    }
+}
+
+static __device__ __forceinline__ bool quma_top_better(
+        float va, int32_t ia, float vb, int32_t ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+static __device__ __forceinline__ void quma_bitonic_sort_256_desc(
+        float * s_v, int32_t * s_i, int tid) {
+    for (int size = 2; size <= 256; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int p = ((tid & ~(stride - 1)) << 1) | (tid & (stride - 1));
+            const int q = p + stride;
+            const bool desc = ((p & size) == 0);
+            const float   vp = s_v[p], vq = s_v[q];
+            const int32_t ip = s_i[p], iq = s_i[q];
+            const bool q_better = quma_top_better(vq, iq, vp, ip);
+            if (desc ? q_better : !q_better) {
+                s_v[p] = vq; s_i[p] = iq;
+                s_v[q] = vp; s_i[q] = ip;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+static __device__ __forceinline__ void quma_bitonic_merge_256_desc(
+        float * s_v, int32_t * s_i, int tid) {
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        const int p = ((tid & ~(stride - 1)) << 1) | (tid & (stride - 1));
+        const int q = p + stride;
+        const float   vp = s_v[p], vq = s_v[q];
+        const int32_t ip = s_i[p], iq = s_i[q];
+        if (quma_top_better(vq, iq, vp, ip)) {
+            s_v[p] = vq; s_i[p] = iq;
+            s_v[q] = vp; s_i[q] = ip;
+        }
+        __syncthreads();
+    }
+}
+
+// 12c. Zero-Spill Striped Exact Top-128 Extraction (Pass 1)
+//      grid = dim3(N, STRIPES), block = 128 (2 KiB LDS, 0 spill, 0 scratch, exact lowest-ID tie-break)
+template<int STRIPES = 16>
+static __global__ void __launch_bounds__(128)
+k_quma_top128_pass1(
+        const float * __restrict__ logits,   // [N, V]
+        float       * __restrict__ part_val, // [N * STRIPES * 128]
+        int32_t     * __restrict__ part_id,  // [N * STRIPES * 128]
+        int V) {
+    const int tok    = blockIdx.x;
+    const int stripe = blockIdx.y;
+    const int tid    = threadIdx.x; // 0..127
+    const int wave   = tid >> 5;    // 0..3
+    const int lane   = tid & 31;    // 0..31
+    const float NEG_INF = -__builtin_inff();
+    constexpr int32_t SENTINEL_ID = 0x7fffffff;
+
+    __shared__ float   s_v[256];
+    __shared__ int32_t s_i[256];
+    __shared__ int32_t s_wcnt[4];
+
+    s_v[tid]       = NEG_INF;
+    s_i[tid]       = SENTINEL_ID;
+    s_v[128 + tid] = NEG_INF;
+    s_i[128 + tid] = SENTINEL_ID;
+    __syncthreads();
+
+    const float * row = logits + (size_t) tok * V;
+    float   thresh_v  = NEG_INF;
+    int32_t thresh_id = SENTINEL_ID;
+    int     s_cnt     = 0;
+
+    const int step  = 128 * STRIPES;
+    const int base0 = stripe * 128;
+    for (int base = base0; base < V; base += step) {
+        const int   idx   = base + tid;
+        const float v     = (idx < V) ? row[idx] : NEG_INF;
+        const bool  beats = (idx < V) && quma_top_better(v, idx, thresh_v, thresh_id);
+
+        const uint32_t mask32 = (uint32_t) __ballot(beats);
+        const uint32_t pmask  = (lane == 0) ? 0u : ((1u << lane) - 1u);
+        const int lane_off    = __popc(mask32 & pmask);
+        if (lane == 0) s_wcnt[wave] = __popc(mask32);
+        __syncthreads();
+
+        const int w0 = s_wcnt[0];
+        const int w1 = s_wcnt[1];
+        const int w2 = s_wcnt[2];
+        const int w3 = s_wcnt[3];
+        const int m  = w0 + w1 + w2 + w3;
+
+        if (m > 0) {
+            if (s_cnt + m > 128) {
+                if (tid >= s_cnt) {
+                    s_v[128 + tid] = NEG_INF;
+                    s_i[128 + tid] = SENTINEL_ID;
+                }
+                __syncthreads();
+                quma_bitonic_sort_256_desc(s_v, s_i, tid);
+                s_cnt     = 0;
+                thresh_v  = s_v[127];
+                thresh_id = s_i[127];
+            }
+
+            int w_base = 0;
+            if (wave == 1) w_base = w0;
+            else if (wave == 2) w_base = w0 + w1;
+            else if (wave == 3) w_base = w0 + w1 + w2;
+
+            if (beats) {
+                const int dst = 128 + s_cnt + w_base + lane_off;
+                s_v[dst] = v;
+                s_i[dst] = idx;
+            }
+            s_cnt += m;
+        }
+        __syncthreads();
+    }
+
+    if (s_cnt > 0) {
+        if (tid >= s_cnt) {
+            s_v[128 + tid] = NEG_INF;
+            s_i[128 + tid] = SENTINEL_ID;
+        }
+        __syncthreads();
+        quma_bitonic_sort_256_desc(s_v, s_i, tid);
+    }
+
+    const int out_base = (tok * STRIPES + stripe) * 128;
+    part_val[out_base + tid] = s_v[tid];
+    part_id [out_base + tid] = s_i[tid];
+}
+
+// 12d. Exact Top-128 Merge across STRIPES sorted partial lists (Pass 2)
+//      grid = N, block = 128 (2 KiB LDS, 0 spill, 0 scratch)
+template<int STRIPES = 16>
+static __global__ void __launch_bounds__(128)
+k_quma_top128_merge(
+        const float   * __restrict__ part_val, // [N * STRIPES * 128]
+        const int32_t * __restrict__ part_id,  // [N * STRIPES * 128]
+        float         * __restrict__ out_val,  // [N * 128]
+        int32_t       * __restrict__ out_id) { // [N * 128]
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x; // 0..127
+    __shared__ float   s_v[256];
+    __shared__ int32_t s_i[256];
+
+    const int base0 = tok * STRIPES * 128;
+    s_v[tid] = part_val[base0 + tid];
+    s_i[tid] = part_id [base0 + tid];
+    __syncthreads();
+
+    for (int s = 1; s < STRIPES; ++s) {
+        const int sb  = (tok * STRIPES + s) * 128;
+        const int rev = 127 - tid;
+        s_v[128 + tid] = part_val[sb + rev];
+        s_i[128 + tid] = part_id [sb + rev];
+        __syncthreads();
+
+        if (quma_top_better(s_v[255], s_i[255], s_v[127], s_i[127])) {
+            quma_bitonic_merge_256_desc(s_v, s_i, tid);
+        } else {
+            __syncthreads();
+        }
+    }
+
+    out_val[tok * 128 + tid] = s_v[tid];
+    out_id [tok * 128 + tid] = s_i[tid];
+}
+
+static inline void quma_launch_top128(
+        hipStream_t stream, const float * d_logits, int vocab_size, int N,
+        float * d_workspace, float * d_out_val, int32_t * d_out_id) {
+    constexpr int STRIPES = 16;
+    float   * part_val = d_workspace;
+    int32_t * part_id  = reinterpret_cast<int32_t *>(d_workspace + (size_t) N * STRIPES * 128);
+    k_quma_top128_pass1<STRIPES><<<dim3(N, STRIPES), 128, 0, stream>>>(
+        d_logits, part_val, part_id, vocab_size);
+    k_quma_top128_merge<STRIPES><<<N, 128, 0, stream>>>(
+        part_val, part_id, d_out_val, d_out_id);
+}
+
+// 12e. Shared Host Sampling Primitives (SplitMix64 RNG, GenCounts, Exact Top-128 & Full-Vocab Sampler)
+struct QumaSplitMix64 {
+    uint64_t state;
+    explicit QumaSplitMix64(uint64_t seed = 0) {
+        if (seed == 0) {
+            seed = (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count()
+                 ^ 0x9E3779B97F4A7C15ULL;
+        }
+        state = seed;
+    }
+    uint64_t next_u64() {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    float next_f32() {
+        return (float)(next_u64() >> 40) * (1.0f / 16777216.0f);
+    }
+};
+
+struct QumaSamplingConfig {
+    float   temperature        = 0.0f;
+    float   top_p              = 1.0f;
+    int32_t top_k              = 0;
+    float   presence_penalty   = 0.0f;
+    float   frequency_penalty  = 0.0f;
+    float   repetition_penalty = 1.0f;
+    bool    force_greedy       = false;
+
+    bool is_greedy() const {
+        return force_greedy || (temperature <= 0.0f);
+    }
+    bool has_penalty() const {
+        return (presence_penalty != 0.0f) ||
+               (frequency_penalty != 0.0f) ||
+               (repetition_penalty > 0.0f && repetition_penalty != 1.0f);
+    }
+    bool fast_greedy() const {
+        return is_greedy() && !has_penalty();
+    }
+    bool use_top128() const {
+        return is_greedy() || (top_k > 0 && top_k <= 120);
+    }
+};
+
+struct QumaGenCounts {
+    std::vector<int32_t> counts;
+    std::vector<int32_t> active;
+
+    void init(int32_t vocab_size) {
+        if ((int32_t) counts.size() != vocab_size) {
+            counts.assign((size_t) vocab_size, 0);
+        } else {
+            clear();
+        }
+        active.clear();
+    }
+    void clear() {
+        for (int32_t id : active) counts[id] = 0;
+        active.clear();
+    }
+    void add(int32_t tok) {
+        if (tok < 0 || tok >= (int32_t) counts.size()) return;
+        if (counts[tok] == 0) active.push_back(tok);
+        counts[tok]++;
+    }
+    int32_t get(int32_t tok) const {
+        if (tok < 0 || tok >= (int32_t) counts.size()) return 0;
+        return counts[tok];
+    }
+};
+
+static inline bool quma_cand_better(
+        const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
+    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+}
+
+static inline int32_t quma_sample_sorted_cands(
+        std::vector<std::pair<float, int32_t>> & cands,
+        const QumaSamplingConfig & cfg,
+        QumaSplitMix64 & rng) {
+    if (cands.empty()) return 0;
+    if (cfg.is_greedy()) return cands[0].second;
+
+    const float mx    = cands[0].first;
+    const float inv_t = 1.0f / cfg.temperature;
+
+    size_t valid_n = 0;
+    double sum = 0.0;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        const float sc = (cands[i].first - mx) * inv_t;
+        if (i > 0 && sc < -20.0f) break;
+        const float w = (float) std::exp((double) sc);
+        cands[i].first = w;
+        sum += (double) w;
+        valid_n = i + 1;
+    }
+    if (valid_n == 0 || sum <= 0.0) return cands[0].second;
+
+    size_t keep = valid_n;
+    if (cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
+        double cum = 0.0;
+        const double thresh = (double) cfg.top_p * sum;
+        for (size_t i = 0; i < valid_n; ++i) {
+            cum += (double) cands[i].first;
+            if (cum >= thresh) { keep = i + 1; break; }
+        }
+        sum = cum;
+    }
+
+    const double u = (double) rng.next_f32() * sum;
+    double acc = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+        acc += (double) cands[i].first;
+        if (u <= acc) return cands[i].second;
+    }
+    return cands[keep - 1].second;
+}
+
+static inline int32_t quma_sample_top128_node(
+        const float * top_val,
+        const int32_t * top_id,
+        int32_t vocab_size,
+        const float * raw_tree_row,
+        const int32_t * path_toks,
+        const int32_t * path_jidx,
+        int n_delta,
+        const QumaGenCounts & gen_counts,
+        const QumaSamplingConfig & cfg,
+        QumaSplitMix64 & rng,
+        std::vector<std::pair<float, int32_t>> & cands) {
+    int32_t u_tok[8];
+    int32_t u_dcnt[8];
+    float   u_raw[8];
+    int     n_u = 0;
+    const bool apply_delta = cfg.has_penalty() && n_delta > 0 && raw_tree_row != nullptr;
+    if (apply_delta) {
+        for (int d = 0; d < n_delta; ++d) {
+            const int32_t tk = path_toks[d];
+            int found = -1;
+            for (int u = 0; u < n_u; ++u) {
+                if (u_tok[u] == tk) { found = u; break; }
+            }
+            if (found >= 0) {
+                u_dcnt[found]++;
+            } else {
+                u_tok[n_u]  = tk;
+                u_dcnt[n_u] = 1;
+                u_raw[n_u]  = raw_tree_row[path_jidx[d]];
+                n_u++;
+            }
+        }
+    }
+
+    cands.clear();
+    if (cands.capacity() < 140) cands.reserve(140);
+    bool seen_u[8] = {};
+    for (int i = 0; i < 128; ++i) {
+        const int32_t id = top_id[i];
+        if (id < 0 || id >= vocab_size) continue;
+        float v = top_val[i];
+        if (apply_delta) {
+            for (int u = 0; u < n_u; ++u) {
+                if (id == u_tok[u]) {
+                    const int32_t total_cnt = gen_counts.get(id) + u_dcnt[u];
+                    v = quma_apply_penalty_val(
+                        u_raw[u], total_cnt,
+                        cfg.presence_penalty, cfg.frequency_penalty, cfg.repetition_penalty);
+                    seen_u[u] = true;
+                    break;
+                }
+            }
+        }
+        cands.push_back({ v, id });
+    }
+    if (apply_delta) {
+        for (int u = 0; u < n_u; ++u) {
+            if (!seen_u[u]) {
+                const int32_t id = u_tok[u];
+                const int32_t total_cnt = gen_counts.get(id) + u_dcnt[u];
+                const float v = quma_apply_penalty_val(
+                    u_raw[u], total_cnt,
+                    cfg.presence_penalty, cfg.frequency_penalty, cfg.repetition_penalty);
+                cands.push_back({ v, id });
+            }
+        }
+    }
+    if (cands.empty()) return 0;
+
+    if (apply_delta) {
+        std::sort(cands.begin(), cands.end(), quma_cand_better);
+    }
+    if (cfg.is_greedy()) return cands[0].second;
+    if (cfg.top_k > 0 && (int) cands.size() > cfg.top_k) {
+        cands.resize((size_t) cfg.top_k);
+    }
+    return quma_sample_sorted_cands(cands, cfg, rng);
+}
+
+static inline int32_t quma_sample_full_logits_node(
+        float * logits_row,
+        int32_t vocab_size,
+        const float * raw_tree_row,
+        const int32_t * path_toks,
+        const int32_t * path_jidx,
+        int n_delta,
+        const QumaGenCounts & gen_counts,
+        const QumaSamplingConfig & cfg,
+        QumaSplitMix64 & rng,
+        std::vector<std::pair<float, int32_t>> & cands) {
+    if (cfg.has_penalty() && n_delta > 0 && raw_tree_row != nullptr) {
+        int32_t u_tok[8];
+        int32_t u_dcnt[8];
+        float   u_raw[8];
+        int     n_u = 0;
+        for (int d = 0; d < n_delta; ++d) {
+            const int32_t tk = path_toks[d];
+            int found = -1;
+            for (int u = 0; u < n_u; ++u) {
+                if (u_tok[u] == tk) { found = u; break; }
+            }
+            if (found >= 0) {
+                u_dcnt[found]++;
+            } else {
+                u_tok[n_u]  = tk;
+                u_dcnt[n_u] = 1;
+                u_raw[n_u]  = raw_tree_row[path_jidx[d]];
+                n_u++;
+            }
+        }
+        for (int u = 0; u < n_u; ++u) {
+            const int32_t id = u_tok[u];
+            if (id >= 0 && id < vocab_size) {
+                const int32_t total_cnt = gen_counts.get(id) + u_dcnt[u];
+                logits_row[id] = quma_apply_penalty_val(
+                    u_raw[u], total_cnt,
+                    cfg.presence_penalty, cfg.frequency_penalty, cfg.repetition_penalty);
+            }
+        }
+    }
+
+    float mx = -std::numeric_limits<float>::infinity();
+    int32_t best_id = 0;
+    for (int32_t i = 0; i < vocab_size; ++i) {
+        const float v = logits_row[i];
+        if (v > mx) { mx = v; best_id = i; }
+    }
+    if (cfg.is_greedy()) return best_id;
+
+    const float inv_t = 1.0f / cfg.temperature;
+    cands.clear();
+    if (cands.capacity() < 512) cands.reserve(512);
+    for (int32_t i = 0; i < vocab_size; ++i) {
+        const float v = logits_row[i];
+        if ((v - mx) * inv_t >= -20.0f) {
+            cands.push_back({ v, i });
+        }
+    }
+    if (cands.empty()) return best_id;
+
+    if (cfg.top_k > 0 && (int) cands.size() > cfg.top_k) {
+        std::nth_element(cands.begin(), cands.begin() + cfg.top_k, cands.end(), quma_cand_better);
+        cands.resize((size_t) cfg.top_k);
+    }
+    std::sort(cands.begin(), cands.end(), quma_cand_better);
+    return quma_sample_sorted_cands(cands, cfg, rng);
 }

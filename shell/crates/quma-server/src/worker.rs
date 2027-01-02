@@ -34,6 +34,9 @@ pub struct GenerationJob {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: i32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
     pub seed: u64,
     pub flags: u32,
     pub stop_ids: Vec<i32>,
@@ -298,6 +301,10 @@ fn run_single_job(
     params.top_p = job.top_p;
     params.top_k = job.top_k;
     params.reserved = 0;
+    params.presence_penalty = job.presence_penalty;
+    params.frequency_penalty = job.frequency_penalty;
+    params.repetition_penalty = job.repetition_penalty;
+    params.reserved2 = 0;
 
     let mut detok = IncrementalDetokenizer::new(
         job.thinking_enabled,

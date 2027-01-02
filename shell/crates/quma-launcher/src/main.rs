@@ -146,9 +146,12 @@ enum Commands {
         /// Override context length (`64..=262144`, defaults to preset `2048`).
         #[arg(long, value_parser = clap::value_parser!(i32).range(64..=262_144))]
         ctx: Option<i32>,
-        /// Unlock stochastic sampling (`temperature > 0`) even when DFlash2 drafter is loaded (falls back to pure batch-1).
+        /// Deprecated no-op (sampling is now unlocked by default with lossless DFlash2 tree speculative sampling; retained for compatibility).
         #[arg(long)]
         allow_sampling: bool,
+        /// Lock all requests to deterministic greedy decoding (`temperature=0`, no penalties) for reproducible benchmarks.
+        #[arg(long)]
+        greedy_lock: bool,
         /// Override default reasoning effort (`off`, `low`, `high`, `xhigh`) when client omits thinking controls.
         #[arg(long)]
         default_thinking: Option<String>,
@@ -1063,6 +1066,7 @@ async fn cmd_serve(
     device_id: i32,
     ctx_opt: Option<i32>,
     allow_sampling: bool,
+    greedy_lock: bool,
     default_thinking_opt: Option<&str>,
     request_timeout_opt: Option<u64>,
     cors_allow_all: bool,
@@ -1326,6 +1330,9 @@ async fn cmd_serve(
     if allow_sampling {
         cmd.arg("--allow-sampling");
     }
+    if greedy_lock {
+        cmd.arg("--greedy-lock");
+    }
     if let Some(dt) = default_thinking_opt {
         cmd.arg("--default-thinking").arg(dt);
     }
@@ -1461,7 +1468,7 @@ async fn cmd_serve(
         .as_ref()
         .and_then(|v| v.get("greedy_locked"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(live_has_draft && !allow_sampling);
+        .unwrap_or(greedy_lock);
     let live_use_graph = ready_body
         .as_ref()
         .and_then(|v| v.get("use_graph"))
@@ -1474,12 +1481,12 @@ async fn cmd_serve(
         .unwrap_or(est_vram_gib);
     let mode_line = if live_greedy_locked {
         format!(
-            "DFlash2 {} (greedy locked: temperature=0, use_graph={}) | ctx={} (~{:.2} GiB)",
+            "DFlash2 {} (greedy locked via --greedy-lock: temperature=0, use_graph={}) | ctx={} (~{:.2} GiB)",
             live_spec_mode, live_use_graph, live_ctx, live_est_vram
         )
     } else if live_has_draft {
         format!(
-            "DFlash2 {} (sampling unlocked via --allow-sampling, use_graph={}) | ctx={} (~{:.2} GiB)",
+            "DFlash2 {} (lossless speculative sampling enabled, use_graph={}) | ctx={} (~{:.2} GiB)",
             live_spec_mode, live_use_graph, live_ctx, live_est_vram
         )
     } else {
@@ -1618,6 +1625,7 @@ async fn main() -> Result<()> {
             device_id,
             ctx,
             allow_sampling,
+            greedy_lock,
             default_thinking,
             request_timeout,
             cors_allow_all,
@@ -1641,6 +1649,7 @@ async fn main() -> Result<()> {
                 device_id,
                 ctx,
                 allow_sampling,
+                greedy_lock,
                 default_thinking.as_deref(),
                 request_timeout,
                 cors_allow_all,
@@ -1809,5 +1818,26 @@ mod tests {
             check_serve_vram_guardrail(17.81, 262_144, true, false);
         assert!(!warn_256k, "256K must fit 32G/4G UMA (est={est_256k})");
         assert_eq!(safe_32g, 262_144);
+    }
+
+    #[test]
+    fn test_serve_cli_accepts_allow_sampling_and_greedy_lock() {
+        let cli_legacy = Cli::parse_from(["quma", "serve", "--allow-sampling"]);
+        match cli_legacy.command {
+            Commands::Serve { allow_sampling, greedy_lock, .. } => {
+                assert!(allow_sampling);
+                assert!(!greedy_lock);
+            }
+            _ => panic!("expected Serve"),
+        }
+
+        let cli_locked = Cli::parse_from(["quma", "serve", "--greedy-lock"]);
+        match cli_locked.command {
+            Commands::Serve { allow_sampling, greedy_lock, .. } => {
+                assert!(!allow_sampling);
+                assert!(greedy_lock);
+            }
+            _ => panic!("expected Serve"),
+        }
     }
 }

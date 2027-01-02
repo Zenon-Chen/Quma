@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! 1:1 Rust FFI bindings for Quma Pure Engine C ABI (`engine/quma_capi.h`, v1.0 = 0x00010000).
+//! 1:1 Rust FFI bindings for Quma Pure Engine C ABI (`engine/quma_capi.h`, v1.1 = 0x00010001).
 
 use std::ffi::{c_char, c_void, CStr};
 
 pub const QUMA_CAPI_ABI_MAJOR: u32 = 1;
-pub const QUMA_CAPI_ABI_MINOR: u32 = 0;
+pub const QUMA_CAPI_ABI_MINOR: u32 = 1;
 pub const QUMA_CAPI_ABI_VERSION: u32 = ((QUMA_CAPI_ABI_MAJOR & 0xFFFF) << 16) | (QUMA_CAPI_ABI_MINOR & 0xFFFF);
+pub const QUMA_GEN_PARAMS_V1_0_SIZE: usize = 48;
 
 #[inline]
 pub const fn quma_abi_version_major(ver: u32) -> u32 {
@@ -72,6 +73,8 @@ pub const QUMA_CAP_PREFIX_REUSE: u64 = 1u64 << 3;
 pub const QUMA_CAP_UTF8_PATHS: u64 = 1u64 << 4;
 pub const QUMA_CAP_TEMP_TOP_P: u64 = 1u64 << 5;
 pub const QUMA_CAP_ASYNC_CANCEL: u64 = 1u64 << 6;
+pub const QUMA_CAP_SPEC_SAMPLING: u64 = 1u64 << 7;
+pub const QUMA_CAP_PENALTIES: u64 = 1u64 << 8;
 
 // Device selection
 pub const QUMA_DEVICE_AUTO: i32 = -1;
@@ -234,13 +237,17 @@ pub struct QumaGenParams {
     pub top_p: f32,
     pub top_k: i32,
     pub reserved: u32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    pub reserved2: u32,
 }
 
 impl Default for QumaGenParams {
     fn default() -> Self {
         Self {
             struct_size: std::mem::size_of::<Self>() as u32,
-            flags: QUMA_GEN_FLAG_GREEDY,
+            flags: QUMA_GEN_FLAG_NONE,
             max_new_tokens: 1024,
             n_stop_ids: 0,
             stop_ids: std::ptr::null(),
@@ -249,6 +256,10 @@ impl Default for QumaGenParams {
             top_p: 1.0,
             top_k: 0,
             reserved: 0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            reserved2: 0,
         }
     }
 }
@@ -320,14 +331,30 @@ pub type PfnQumaGenerate = unsafe extern "C" fn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::size_of;
+    use std::mem::{offset_of, size_of};
 
     #[test]
     fn capi_struct_sizes_match_x64_header() {
-        assert_eq!(QUMA_CAPI_ABI_VERSION, 0x0001_0000);
+        assert_eq!(QUMA_CAPI_ABI_VERSION, 0x0001_0001);
         assert_eq!(size_of::<QumaEngineConfig>(), 96);
         assert_eq!(size_of::<QumaEngineInfo>(), 240);
-        assert_eq!(size_of::<QumaGenParams>(), 48);
+        assert_eq!(size_of::<QumaGenParams>(), 64);
         assert_eq!(size_of::<QumaGenStats>(), 72);
+
+        // Strictly verify v1.0 prefix offsets remain untouched (backward compatibility)
+        assert_eq!(offset_of!(QumaGenParams, struct_size), 0);
+        assert_eq!(offset_of!(QumaGenParams, flags), 4);
+        assert_eq!(offset_of!(QumaGenParams, max_new_tokens), 8);
+        assert_eq!(offset_of!(QumaGenParams, n_stop_ids), 12);
+        assert_eq!(offset_of!(QumaGenParams, stop_ids), 16);
+        assert_eq!(offset_of!(QumaGenParams, seed), 24);
+        assert_eq!(offset_of!(QumaGenParams, temperature), 32);
+        assert_eq!(offset_of!(QumaGenParams, top_p), 36);
+        assert_eq!(offset_of!(QumaGenParams, top_k), 40);
+        assert_eq!(offset_of!(QumaGenParams, reserved), 44);
+        assert_eq!(offset_of!(QumaGenParams, presence_penalty), QUMA_GEN_PARAMS_V1_0_SIZE);
+        assert_eq!(offset_of!(QumaGenParams, frequency_penalty), 52);
+        assert_eq!(offset_of!(QumaGenParams, repetition_penalty), 56);
+        assert_eq!(offset_of!(QumaGenParams, reserved2), 60);
     }
 }
