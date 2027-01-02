@@ -40,7 +40,7 @@ cargo test --locked --release --workspace
 cargo build --locked --release
 Pop-Location
 
-cl.exe /nologo /std:c++17 /EHsc /O2 engine\tests\test_ple_win.cpp /Fe:test-ple.exe
+cl.exe /nologo /std:c++17 /EHsc /O2 engine\tests\test_ple.cpp /Fe:test-ple.exe
 .\test-ple.exe
 $sdk = $env:ROCM_PATH
 & "$sdk\lib\llvm\bin\clang++.exe" -x hip -std=c++17 -O3 --offload-arch=gfx1150 `
@@ -83,4 +83,4 @@ For exact token IDs and the prompt's complete FP32 logit vector, run the followi
 
 ## PLE precision
 
-Both Windows entry points use `quma_ple_win.h` for external Qwen4 PLE files. Pass `--ple` to the CLI or server to select a separate single-tensor GGUF with 128 columns, named `per_layer_token_embd.weight`. The reader supports IQ4_NL (72 bytes per row) and Q8_0 (136 bytes). An unsupported type, truncated file, or out-of-range hash table fails loading. Read errors during inference fail the request. The recommended bundle still uses IQ4_NL. Changing PLE quantization can change output tokens, so compare decoding modes using identical tables.
+Both GFX11 entry points use `quma_ple.h` for external Qwen4 PLE files. Pass `--ple` to the CLI or server to select a separate single-tensor GGUF with 128 columns, named `per_layer_token_embd.weight`. The reader supports IQ4_NL (72 bytes per row) and Q8_0 (136 bytes). An unsupported type, truncated file, or out-of-range hash table fails loading. Read errors during inference fail the request. The recommended bundle still uses IQ4_NL. Changing PLE quantization can change output tokens, so compare decoding modes using identical tables.

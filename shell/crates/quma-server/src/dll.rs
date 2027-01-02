@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Safe Windows dynamic loader (`AddDllDirectory` + `LoadLibraryExW` + `GetProcAddress`)
-//! for the pure bare-metal `quma_engine.dll` C ABI v1.0 (`0x00010000`).
+//! GFX11 推理引擎 C ABI v1.0（`0x00010000`）的动态加载与实例管理。
 //!
-//! Critical Windows invariants:
+//! 实例、动态库和回调的生命周期约束：
 //!   1. `QumaEngineInstance` and `QumaControlHandle` share `Arc<RwLock<Option<QumaEngineHandle>>>`.
 //!      `QumaEngineInstance::drop` acquires the write lock, `.take()`s the handle, and runs
 //!      `quma_engine_destroy()` while holding the write lock so no concurrent `/health` or
@@ -15,44 +14,187 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use quma_core::capi::*;
-use std::ffi::{c_char, c_void, CStr, CString, OsStr};
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tracing::{debug, error, info, warn};
-use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{
-    AddDllDirectory, GetProcAddress, LoadLibraryExW, RemoveDllDirectory, SetDefaultDllDirectories,
-    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-    LOAD_LIBRARY_SEARCH_SYSTEM32,
-};
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{
+        AddDllDirectory, GetProcAddress, LoadLibraryExW, RemoveDllDirectory,
+        SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
-fn to_wide_null(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Normalize canonicalized Windows paths safely for `LoadLibraryExW` / `AddDllDirectory`:
+    /// - Converts `\\?\UNC\server\share\...` to `\\server\share\...` (preserving UNC shares!)
+    /// - Strips `\\?\` only when the resulting path fits safely under `MAX_PATH` (< 248 chars);
+    ///   keeps `\\?\` intact for long paths.
+    pub(super) fn normalize_windows_load_path(path: &Path) -> PathBuf {
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let s = abs.to_string_lossy();
+        if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
+            let unc = format!(r"\\{unc_rest}");
+            if unc.len() < 248 {
+                return PathBuf::from(unc);
+            }
+            return abs;
+        }
+        if let Some(local_rest) = s.strip_prefix(r"\\?\") {
+            if local_rest.len() < 248 {
+                return PathBuf::from(local_rest);
+            }
+        }
+        abs
+    }
+
+    pub(super) struct EngineLibrary {
+        hmod: HMODULE,
+        dll_dir_cookie: *mut c_void,
+    }
+
+    impl EngineLibrary {
+        pub(super) fn open(dll_path: &Path, runtime_dir: Option<&Path>) -> Result<Self> {
+            let clean_dll = normalize_windows_load_path(dll_path);
+            if clean_dll.extension().is_none() {
+                bail!(
+                "engine DLL path '{}' has no '.dll' extension; Windows LoadLibraryExW would auto-append '.dll' and fail (error 126). Materialize to engines/<bundle>/<ver>/quma_engine.dll.",
+                clean_dll.display()
+            );
+            }
+            let dll_wide = to_wide_null(clean_dll.as_os_str());
+
+            unsafe {
+                let mut cookie: *mut c_void = std::ptr::null_mut();
+                let flags = if let Some(rt_dir) = runtime_dir {
+                    let clean_rt = normalize_windows_load_path(rt_dir);
+                    let rt_wide = to_wide_null(clean_rt.as_os_str());
+                    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                    cookie = AddDllDirectory(rt_wide.as_ptr());
+                    if cookie.is_null() {
+                        bail!(
+                            "AddDllDirectory('{}') failed (Win32 error {})",
+                            clean_rt.display(),
+                            GetLastError()
+                        );
+                    }
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+                } else {
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                };
+
+                let hmod = LoadLibraryExW(dll_wide.as_ptr(), std::ptr::null_mut(), flags);
+                if hmod.is_null() {
+                    let err = GetLastError();
+                    if !cookie.is_null() {
+                        RemoveDllDirectory(cookie);
+                    }
+                    bail!(
+                    "LoadLibraryExW('{}') failed (Win32 error {}). Ensure AMD Adrenalin HIP 7 runtime is installed in System32 or pass --runtime-dir.",
+                    clean_dll.display(),
+                    err
+                );
+                }
+
+                Ok(Self {
+                    hmod,
+                    dll_dir_cookie: cookie,
+                })
+            }
+        }
+
+        pub(super) unsafe fn symbol<T: Copy>(&self, name: &'static CStr) -> Result<T> {
+            let ptr = GetProcAddress(self.hmod, name.as_ptr().cast());
+            if ptr.is_none() {
+                bail!(
+                    "quma_engine.dll missing required C ABI export '{}' (Win32 error {})",
+                    name.to_string_lossy(),
+                    GetLastError()
+                );
+            }
+            assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&ptr));
+            Ok(std::mem::transmute_copy(&ptr))
+        }
+    }
+
+    impl Drop for EngineLibrary {
+        fn drop(&mut self) {
+            unsafe {
+                FreeLibrary(self.hmod);
+                if !self.dll_dir_cookie.is_null() {
+                    RemoveDllDirectory(self.dll_dir_cookie);
+                }
+            }
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    pub(super) struct EngineLibrary(*mut c_void);
+
+    impl EngineLibrary {
+        pub(super) fn open(path: &Path, runtime_dir: Option<&Path>) -> Result<Self> {
+            if runtime_dir.is_some() {
+                bail!("--runtime-dir is Windows-only; use the system ROCm runtime on Linux");
+            }
+            let path = path
+                .canonicalize()
+                .with_context(|| format!("resolving engine path '{}'", path.display()))?;
+            let name = CString::new(path.as_os_str().as_bytes()).context("invalid engine path")?;
+            unsafe {
+                let handle = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                if handle.is_null() {
+                    bail!("failed to load '{}': {}", path.display(), dl_error());
+                }
+                Ok(Self(handle))
+            }
+        }
+
+        pub(super) unsafe fn symbol<T: Copy>(&self, name: &'static CStr) -> Result<T> {
+            let _ = libc::dlerror();
+            let ptr = libc::dlsym(self.0, name.as_ptr());
+            if ptr.is_null() {
+                bail!(
+                    "missing required C ABI export '{}': {}",
+                    name.to_string_lossy(),
+                    dl_error()
+                );
+            }
+            assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&ptr));
+            Ok(std::mem::transmute_copy(&ptr))
+        }
+    }
+
+    unsafe fn dl_error() -> String {
+        let message = libc::dlerror();
+        if message.is_null() {
+            return "unknown dynamic loader error".into();
+        }
+        CStr::from_ptr(message).to_string_lossy().into_owned()
+    }
+
+    impl Drop for EngineLibrary {
+        fn drop(&mut self) {
+            unsafe { libc::dlclose(self.0) };
+        }
+    }
 }
 
-/// Normalize canonicalized Windows paths safely for `LoadLibraryExW` / `AddDllDirectory`:
-/// - Converts `\\?\UNC\server\share\...` to `\\server\share\...` (preserving UNC shares!)
-/// - Strips `\\?\` only when the resulting path fits safely under `MAX_PATH` (< 248 chars);
-///   keeps `\\?\` intact for long paths.
-pub fn normalize_windows_load_path(path: &Path) -> PathBuf {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_string_lossy();
-    if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
-        let unc = format!(r"\\{unc_rest}");
-        if unc.len() < 248 {
-            return PathBuf::from(unc);
-        }
-        return abs;
-    }
-    if let Some(local_rest) = s.strip_prefix(r"\\?\") {
-        if local_rest.len() < 248 {
-            return PathBuf::from(local_rest);
-        }
-    }
-    abs
-}
+use platform::EngineLibrary;
 
 unsafe extern "C" fn quma_log_bridge(level: i32, msg: *const c_char, _user_data: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -73,10 +215,9 @@ unsafe extern "C" fn quma_log_bridge(level: i32, msg: *const c_char, _user_data:
     }));
 }
 
-/// Loaded `quma_engine.dll` module + all 12 verified C ABI function pointers.
+/// 已加载的推理引擎动态库及 12 个 C ABI 函数。
 pub struct QumaDll {
-    hmod: HMODULE,
-    dll_dir_cookie: *mut c_void,
+    _library: EngineLibrary,
     pub abi_version: PfnQumaAbiVersion,
     pub abi_capabilities: PfnQumaAbiCapabilities,
     pub status_string: PfnQumaStatusString,
@@ -94,119 +235,29 @@ pub struct QumaDll {
 unsafe impl Send for QumaDll {}
 unsafe impl Sync for QumaDll {}
 
-impl Drop for QumaDll {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.hmod.is_null() {
-                FreeLibrary(self.hmod);
-                self.hmod = std::ptr::null_mut();
-            }
-            if !self.dll_dir_cookie.is_null() {
-                RemoveDllDirectory(self.dll_dir_cookie);
-                self.dll_dir_cookie = std::ptr::null_mut();
-            }
-        }
-    }
-}
-
-unsafe fn load_symbol<T>(hmod: HMODULE, name: &'static [u8]) -> Result<T> {
-    let ptr = GetProcAddress(hmod, name.as_ptr());
-    if ptr.is_none() {
-        let sym = CStr::from_bytes_with_nul(name)
-            .map(|c| c.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "<invalid>".to_string());
-        bail!(
-            "quma_engine.dll missing required C ABI export '{}' (Win32 error {})",
-            sym,
-            GetLastError()
-        );
-    }
-    Ok(std::mem::transmute_copy(&ptr))
-}
-
 impl QumaDll {
-    /// Dynamically load `quma_engine.dll` without modifying the process global `PATH`.
-    ///
-    /// - When `runtime_dir` is `Some(dir)`, registers `dir` via `AddDllDirectory` and uses
-    ///   `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
-    /// - When `runtime_dir` is `None` (System32 WHQL fast path), loads with
-    ///   `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`.
-    pub fn load(dll_path: &Path, runtime_dir: Option<&Path>) -> Result<Arc<Self>> {
-        let clean_dll = normalize_windows_load_path(dll_path);
-        if clean_dll.extension().is_none() {
-            bail!(
-                "engine DLL path '{}' has no '.dll' extension; Windows LoadLibraryExW would auto-append '.dll' and fail (error 126). Materialize to engines/<bundle>/<ver>/quma_engine.dll.",
-                clean_dll.display()
-            );
-        }
-        let dll_wide = to_wide_null(clean_dll.as_os_str());
-
+    pub fn load(engine_path: &Path, runtime_dir: Option<&Path>) -> Result<Arc<Self>> {
+        let library = EngineLibrary::open(engine_path, runtime_dir)?;
         unsafe {
-            let mut cookie: *mut c_void = std::ptr::null_mut();
-            let flags = if let Some(rt_dir) = runtime_dir {
-                let clean_rt = normalize_windows_load_path(rt_dir);
-                let rt_wide = to_wide_null(clean_rt.as_os_str());
-                SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-                cookie = AddDllDirectory(rt_wide.as_ptr());
-                if cookie.is_null() {
-                    bail!(
-                        "AddDllDirectory('{}') failed (Win32 error {})",
-                        clean_rt.display(),
-                        GetLastError()
-                    );
-                }
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
-            } else {
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+            let dll = Self {
+                abi_version: library.symbol(c"quma_abi_version")?,
+                abi_capabilities: library.symbol(c"quma_abi_capabilities")?,
+                status_string: library.symbol(c"quma_status_string")?,
+                last_error: library.symbol(c"quma_last_error")?,
+                engine_config_default: library.symbol(c"quma_engine_config_default")?,
+                gen_params_default: library.symbol(c"quma_gen_params_default")?,
+                engine_create: library.symbol(c"quma_engine_create")?,
+                engine_destroy: library.symbol(c"quma_engine_destroy")?,
+                engine_get_info: library.symbol(c"quma_engine_get_info")?,
+                session_reset: library.symbol(c"quma_session_reset")?,
+                engine_cancel: library.symbol(c"quma_engine_cancel")?,
+                generate: library.symbol(c"quma_generate")?,
+                _library: library,
             };
-
-            let hmod = LoadLibraryExW(dll_wide.as_ptr(), std::ptr::null_mut(), flags);
-            if hmod.is_null() {
-                let err = GetLastError();
-                if !cookie.is_null() {
-                    RemoveDllDirectory(cookie);
-                }
-                bail!(
-                    "LoadLibraryExW('{}') failed (Win32 error {}). Ensure AMD Adrenalin HIP 7 runtime is installed in System32 or pass --runtime-dir.",
-                    clean_dll.display(),
-                    err
-                );
-            }
-
-            let load_all = || -> Result<Self> {
-                Ok(Self {
-                    hmod,
-                    dll_dir_cookie: cookie,
-                    abi_version: load_symbol(hmod, b"quma_abi_version\0")?,
-                    abi_capabilities: load_symbol(hmod, b"quma_abi_capabilities\0")?,
-                    status_string: load_symbol(hmod, b"quma_status_string\0")?,
-                    last_error: load_symbol(hmod, b"quma_last_error\0")?,
-                    engine_config_default: load_symbol(hmod, b"quma_engine_config_default\0")?,
-                    gen_params_default: load_symbol(hmod, b"quma_gen_params_default\0")?,
-                    engine_create: load_symbol(hmod, b"quma_engine_create\0")?,
-                    engine_destroy: load_symbol(hmod, b"quma_engine_destroy\0")?,
-                    engine_get_info: load_symbol(hmod, b"quma_engine_get_info\0")?,
-                    session_reset: load_symbol(hmod, b"quma_session_reset\0")?,
-                    engine_cancel: load_symbol(hmod, b"quma_engine_cancel\0")?,
-                    generate: load_symbol(hmod, b"quma_generate\0")?,
-                })
-            };
-
-            let dll = match load_all() {
-                Ok(d) => d,
-                Err(e) => {
-                    FreeLibrary(hmod);
-                    if !cookie.is_null() {
-                        RemoveDllDirectory(cookie);
-                    }
-                    return Err(e);
-                }
-            };
-
             let ver = (dll.abi_version)();
             if quma_abi_version_major(ver) != QUMA_CAPI_ABI_MAJOR {
                 bail!(
-                    "ERR_ABI_MISMATCH: quma_engine.dll ABI version is 0x{:08X} ({}.{}), expected major {}",
+                    "ERR_ABI_MISMATCH: engine ABI version is 0x{:08X} ({}.{}), expected major {}",
                     ver,
                     quma_abi_version_major(ver),
                     quma_abi_version_minor(ver),
@@ -217,7 +268,7 @@ impl QumaDll {
             let caps = (dll.abi_capabilities)();
             info!(
                 "Loaded '{}' (ABI v{}.{} = 0x{:08X}, caps = 0x{:X})",
-                clean_dll.display(),
+                engine_path.display(),
                 quma_abi_version_major(ver),
                 quma_abi_version_minor(ver),
                 ver,
@@ -455,7 +506,7 @@ impl Drop for QumaEngineInstance {
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(h) = guard.0.take() {
-            info!("Destroying Quma engine instance before FreeLibrary...");
+            info!("Destroying Quma engine instance...");
             unsafe { (self.dll.engine_destroy)(h) };
         }
         self.handle = std::ptr::null_mut();
@@ -469,7 +520,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn normalize_windows_load_path_preserves_unc_and_long() {
+        use super::platform::normalize_windows_load_path;
         // Standard short local path strips \\?\
         let p = Path::new(r"\\?\C:\Quma\quma_engine.dll");
         let n = normalize_windows_load_path(p);

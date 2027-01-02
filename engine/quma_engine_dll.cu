@@ -12,15 +12,13 @@
 //       * Data-race-free TLS + mutex-guarded last_error (zero pre-lock engine writes)
 //       * Automatic session invalidation on mid-flight GPU error (zero corrupt prefix reuse)
 //       * Exact prefix reuse & pre-commit stop/cancel evaluation in speculative rounds
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 
 #define QUMA_BUILD_DLL 1
+#include "quma_host.h"
 #include "quma_capi.h"
 #include "quma_kernels.cuh"
 #include "quma_forward.cuh"
-#include "quma_ple_win.h"
+#include "quma_ple.h"
 #include "quma_dflash2_lib.cuh"
 
 #include <cstdio>
@@ -113,9 +111,7 @@ struct QumaLayerWeights {
 struct QumaEngineCore {
     QumaHeader hdr{};
     FILE * fp_model = nullptr;
-    HANDLE h_embd_file = INVALID_HANDLE_VALUE;
-    HANDLE h_embd_map  = nullptr;
-    const void     * embd_map_view = nullptr;
+    QumaReadMapping embd_mapping;
     const uint16_t * tok_embd_mmap = nullptr;
     uint64_t tok_embd_file_off = 0;
     QumaPleReader ple_reader;
@@ -265,27 +261,27 @@ struct QumaEngineCore {
         if ((e = hipSetDevice(device_id)) != hipSuccess) return quma_hip_err(e, "hipSetDevice", err_out);
         if ((e = hipStreamCreate(&stream)) != hipSuccess) return quma_hip_err(e, "hipStreamCreate", err_out);
 
-        std::wstring wmodel;
-        if (!quma_utf8_to_wide(quma_path, wmodel)) {
+        QumaFilePath model_path;
+        if (!model_path.assign(quma_path)) {
             err_out = "Invalid UTF-8 model_path";
             return QUMA_ERR_INVALID_ARG;
         }
-        fp_model = _wfopen(wmodel.c_str(), L"rb");
+        fp_model = model_path.open_stream();
         if (!fp_model) {
             err_out = std::string("Cannot open .quma model file: ") + quma_path;
             return QUMA_ERR_IO;
         }
-        if (_fseeki64(fp_model, 0, SEEK_END) != 0) {
+        if (quma_file_seek(fp_model, 0, SEEK_END) != 0) {
             err_out = "Failed to seek .quma file";
             return QUMA_ERR_IO;
         }
-        int64_t fsz64 = _ftelli64(fp_model);
+        int64_t fsz64 = quma_file_tell(fp_model);
         if (fsz64 < (int64_t) sizeof(QumaHeader)) {
             err_out = "Truncated .quma file (smaller than 512-byte header)";
             return QUMA_ERR_INVALID_FORMAT;
         }
         const uint64_t model_file_size = (uint64_t) fsz64;
-        _fseeki64(fp_model, 0, SEEK_SET);
+        quma_file_seek(fp_model, 0, SEEK_SET);
 
         if (std::fread(&hdr, sizeof(QumaHeader), 1, fp_model) != 1 || hdr.magic != QUMA_MAGIC) {
             err_out = "Invalid .quma magic or unreadable header";
@@ -327,7 +323,7 @@ struct QumaEngineCore {
         }
 
         std::vector<QumaTensorDesc> descs(hdr.n_tensors);
-        if (_fseeki64(fp_model, (int64_t) hdr.dir_off, SEEK_SET) != 0 ||
+        if (quma_file_seek(fp_model, (int64_t) hdr.dir_off, SEEK_SET) != 0 ||
             std::fread(descs.data(), sizeof(QumaTensorDesc), hdr.n_tensors, fp_model) != hdr.n_tensors) {
             err_out = "Failed to read .quma tensor directory";
             return QUMA_ERR_IO;
@@ -356,7 +352,7 @@ struct QumaEngineCore {
         if ((e = hipMalloc(&d_weights, hdr.gpu_arena_bytes)) != hipSuccess) {
             return quma_hip_err(e, "hipMalloc d_weights", err_out);
         }
-        if (_fseeki64(fp_model, (int64_t) hdr.gpu_arena_off, SEEK_SET) != 0) {
+        if (quma_file_seek(fp_model, (int64_t) hdr.gpu_arena_off, SEEK_SET) != 0) {
             err_out = "Seek to .quma GPU arena failed";
             return QUMA_ERR_IO;
         }
@@ -452,27 +448,13 @@ struct QumaEngineCore {
             return QUMA_ERR_INVALID_FORMAT;
         }
 
-        {
-            const uint64_t gran = 65536ULL;
-            const uint64_t map_off = tok_embd_file_off & ~(gran - 1ULL);
-            const uint64_t map_delta = tok_embd_file_off - map_off;
-            const size_t   map_bytes = (size_t) map_delta + (size_t) tok_embd_bytes;
-            h_embd_file = CreateFileW(wmodel.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h_embd_file != INVALID_HANDLE_VALUE) {
-                h_embd_map = CreateFileMappingW(h_embd_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-                if (h_embd_map) {
-                    embd_map_view = MapViewOfFile(h_embd_map, FILE_MAP_READ,
-                                                  (DWORD)(map_off >> 32), (DWORD)(map_off & 0xFFFFFFFFu), map_bytes);
-                    if (embd_map_view) {
-                        tok_embd_mmap = (const uint16_t *)((const uint8_t *) embd_map_view + map_delta);
-                        std::fclose(fp_model);
-                        fp_model = nullptr;
-                        logger.logf(QUMA_LOG_INFO, "[Quma] Mapped CPU tok_embd view (%.3f GiB read-only, 0 commit)",
-                                    tok_embd_bytes / 1073741824.0);
-                    }
-                }
-            }
+        tok_embd_mmap = reinterpret_cast<const uint16_t *>(
+            embd_mapping.map(fp_model, tok_embd_file_off, tok_embd_bytes));
+        if (tok_embd_mmap) {
+            std::fclose(fp_model);
+            fp_model = nullptr;
+            logger.logf(QUMA_LOG_INFO, "[Quma] Mapped CPU tok_embd view (%.3f GiB read-only, 0 commit)",
+                        tok_embd_bytes / 1073741824.0);
         }
 
         const void * tmp_p = nullptr;
@@ -725,7 +707,7 @@ struct QumaEngineCore {
             for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
         } else if (fp_model) {
             uint16_t row_f16[2048];
-            _fseeki64(fp_model, (int64_t)(tok_embd_file_off + (uint64_t) tok * 2048ULL * 2ULL), SEEK_SET);
+            quma_file_seek(fp_model, (int64_t)(tok_embd_file_off + (uint64_t) tok * 2048ULL * 2ULL), SEEK_SET);
             if (std::fread(row_f16, 2, 2048, fp_model) != 2048) {
                 std::memset(dst_2048, 0, 2048 * sizeof(float));
                 return;
@@ -902,9 +884,8 @@ struct QumaEngineCore {
         if (h_dfs_pin)   { (void) hipHostFree(h_dfs_pin);   h_dfs_pin = nullptr; }
         if (h_path_pin)  { (void) hipHostFree(h_path_pin);  h_path_pin = nullptr; }
         ple_reader.close();
-        if (embd_map_view) { UnmapViewOfFile(embd_map_view); embd_map_view = nullptr; tok_embd_mmap = nullptr; }
-        if (h_embd_map)    { CloseHandle(h_embd_map); h_embd_map = nullptr; }
-        if (h_embd_file != INVALID_HANDLE_VALUE) { CloseHandle(h_embd_file); h_embd_file = INVALID_HANDLE_VALUE; }
+        embd_mapping.reset();
+        tok_embd_mmap = nullptr;
         if (fp_model)  { std::fclose(fp_model); fp_model = nullptr; }
         if (d_weights) { (void) hipFree(d_weights); d_weights = nullptr; }
         if (d_state)   { (void) hipFree(d_state);   d_state = nullptr; }

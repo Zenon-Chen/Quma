@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Quma Service Shell (`quma-server.exe`):
+//! Quma Service Shell:
 //!   - Owns ALL high-level serving concerns: canonical Qwen4 `tiktoken.model` BPE tokenizer,
 //!     anti-injection segment chat template, rolling UTF-8 + `<think>` + stop-string streaming
 //!     detokenizer, single-flight GPU queue, and OpenAI-compatible HTTP/SSE server.
-//!   - Dynamically loads the pure bare-metal `quma_engine.dll` via `LoadLibraryExW` + `GetProcAddress`.
+//!   - 通过 C ABI 加载 GFX11 推理引擎动态库。
 
 mod dll;
 mod server;
@@ -32,7 +32,7 @@ use worker::WorkerHandle;
 #[command(
     name = "quma-server",
     version,
-    about = "Quma Service Shell — OpenAI-compatible HTTP/SSE server over pure bare-metal quma_engine.dll"
+    about = "Quma Service Shell — OpenAI-compatible HTTP/SSE server"
 )]
 struct Cli {
     /// Path to logical bundle manifest JSON (e.g. bundles/manifests/qwen4-35b-a3b-gfx11.json)
@@ -51,11 +51,11 @@ struct Cli {
     #[arg(long)]
     data_root: Option<PathBuf>,
 
-    /// Explicit path to quma_engine.dll (overrides manifest)
+    /// Explicit path to the engine library (.dll or .so; overrides manifest)
     #[arg(long)]
     engine: Option<PathBuf>,
 
-    /// Optional isolated HIP runtime DLL directory (passed to Win32 AddDllDirectory; omit for System32 WHQL fast path)
+    /// Windows only: isolated HIP runtime DLL directory
     #[arg(long)]
     runtime_dir: Option<PathBuf>,
 
@@ -114,6 +114,11 @@ struct Cli {
     /// Disable startup hipGraph pre-warming (`QUMA_ENGINE_FLAG_PREWARM_GRAPHS`)
     #[arg(long)]
     no_prewarm: bool,
+
+    /// Use a single hardware queue and disable hipGraph, prewarming, SDMA, and pageable-memory USERPTR paths
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    hip_conservative: bool,
 
     /// Explicitly allow wildcard `*` CORS (default restricts to localhost origins from preset.json)
     #[arg(long)]
@@ -178,6 +183,24 @@ fn resolve_manifest_preset_path(manifest_path: &Path, preset_rel: &str) -> Resul
     Ok(man_dir.join(clean))
 }
 
+#[cfg(target_os = "linux")]
+fn default_linux_engine(executable: &Path) -> PathBuf {
+    let sibling = executable.with_file_name("libquma_engine.so");
+    if sibling.is_file() {
+        return sibling;
+    }
+
+    // Cargo 默认在 shell/target 下构建服务，引擎则由仓库根目录的 build.sh 生成。
+    let relative = Path::new("engine/build-linux/libquma_engine.so");
+    executable
+        .ancestors()
+        .find(|dir| dir.ends_with("shell/target"))
+        .and_then(|target| target.ancestors().nth(2))
+        .map(|root| root.join(relative))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| relative.to_path_buf())
+}
+
 fn resolve_inputs(cli: &Cli) -> Result<ResolvedPaths> {
     let manifest_opt = match &cli.manifest {
         Some(p) => Some((p.clone(), BundleManifest::load(p)?)),
@@ -210,8 +233,23 @@ fn resolve_inputs(cli: &Cli) -> Result<ResolvedPaths> {
         default_builtin_preset()
     };
 
-    // 2. Engine DLL (NEVER resolve extensionless blobs/sha256/<hex> because Win32 LoadLibraryExW
-    //    auto-appends '.dll' and fails with error 126; prefer materialized engines/<bundle>/<ver>/<dll>!)
+    #[cfg(target_os = "linux")]
+    let mut preset = preset;
+    #[cfg(target_os = "linux")]
+    if cli.hip_conservative {
+        let config = &mut preset.engine_config;
+        config.use_graph = false;
+        config.prewarm_graphs = false;
+        config.engine_flags &= !QUMA_ENGINE_FLAG_PREWARM_GRAPHS;
+    }
+
+    #[cfg(target_os = "linux")]
+    let engine_dll = match &cli.engine {
+        Some(path) => path.clone(),
+        None => default_linux_engine(&std::env::current_exe()?),
+    };
+    // Windows 发行清单指向已落盘的 DLL，供 LoadLibraryExW 加载。
+    #[cfg(windows)]
     let engine_dll = if let Some(p) = &cli.engine {
         p.clone()
     } else if let Some((man_path, man)) = &manifest_opt {
@@ -415,8 +453,20 @@ fn resolve_inputs(cli: &Cli) -> Result<ResolvedPaths> {
     })
 }
 
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if cli.hip_conservative {
+        // 在 Tokio 创建工作线程和引擎加载 ROCm 之前设置本进程的环境变量。
+        std::env::set_var("HSA_USERPTR_FOR_PAGED_MEM", "0");
+        std::env::set_var("HSA_ENABLE_SDMA", "0");
+        std::env::set_var("GPU_MAX_HW_QUEUES", "1");
+    }
+    run(cli)
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -424,7 +474,6 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
     let mut resolved = resolve_inputs(&cli)?;
 
     if let Some(ref dt) = cli.default_thinking {
@@ -465,7 +514,7 @@ async fn main() -> Result<()> {
     );
 
     info!(
-        "Loading pure engine DLL '{}' (runtime_dir={:?})...",
+        "Loading engine library '{}' (runtime_dir={:?})...",
         resolved.engine_dll.display(),
         cli.runtime_dir
     );
@@ -670,10 +719,58 @@ mod tests {
             default_thinking: None,
             request_timeout: None,
             no_prewarm: false,
+            #[cfg(target_os = "linux")]
+            hip_conservative: false,
             cors_allow_all: false,
             host: None,
             port: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn conservative_hip_disables_graphs_and_preserves_draft() {
+        let mut cli = Cli::parse_from([
+            "quma-server",
+            "--model",
+            "model.quma",
+            "--ple",
+            "ple.gguf",
+            "--tokenizer",
+            "tiktoken.model",
+            "--draft",
+            "draft.gguf",
+            "--hip-conservative",
+        ]);
+        let resolved = resolve_inputs(&cli).unwrap();
+        let config = &resolved.preset.engine_config;
+        assert!(!config.use_graph);
+        assert!(!config.prewarm_graphs);
+        assert_eq!(config.engine_flags & QUMA_ENGINE_FLAG_PREWARM_GRAPHS, 0);
+        assert_eq!(resolved.draft_path, cli.draft);
+        assert_eq!(resolved.preset.spec_mode_i32(), QUMA_SPEC_TREE);
+
+        cli.hip_conservative = false;
+        let defaults = resolve_inputs(&cli).unwrap().preset.engine_config;
+        assert!(defaults.use_graph);
+        assert!(defaults.prewarm_graphs);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_engine_prefers_sibling_over_repo_build() {
+        let root = std::env::temp_dir().join(format!("quma-engine-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let executable = root.join("shell/target/release/quma-server");
+        let sibling = executable.with_file_name("libquma_engine.so");
+        let built = root.join("engine/build-linux/libquma_engine.so");
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::write(&built, []).unwrap();
+        assert_eq!(default_linux_engine(&executable), built);
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::write(&sibling, []).unwrap();
+        assert_eq!(default_linux_engine(&executable), sibling);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -691,24 +788,31 @@ mod tests {
         if !tok.is_file() || !has_quma {
             return;
         }
+        let bundle = BundleManifest::load(&manifest).unwrap();
+        let draft = bundle.shared_asset_by_role("draft_model").unwrap();
+        let expected_draft = BlobStore::new(&weights).resolve_asset(
+            &draft.sha256,
+            draft.repo_relpath.as_deref(),
+            &draft.filename,
+            Some(&weights),
+        );
         let mut cli = empty_cli();
         cli.manifest = Some(manifest);
         cli.weights_root = Some(weights);
         cli.tokenizer = Some(tok);
 
         let r = resolve_inputs(&cli).expect("resolve_inputs should locate repo engine + weights");
-        let repo_dll = repo.join("engine/quma_engine.dll");
-        if repo_dll.is_file() {
-            assert!(r.engine_dll.is_file(), "engine_dll={:?}", r.engine_dll);
-        }
+        #[cfg(windows)]
+        let engine_filename = "quma_engine.dll";
+        #[cfg(target_os = "linux")]
+        let engine_filename = "libquma_engine.so";
         assert_eq!(
             r.engine_dll.file_name().and_then(|s| s.to_str()),
-            Some("quma_engine.dll")
+            Some(engine_filename)
         );
-        assert_eq!(r.engine_dll.extension().and_then(|s| s.to_str()), Some("dll"));
         assert!(r.model_path.is_file());
         assert!(r.ple_path.as_ref().unwrap().is_file());
-        assert!(r.draft_path.as_ref().unwrap().is_file());
+        assert_eq!(r.draft_path, expected_draft);
         assert_eq!(r.preset.engine_config.ctx_len, 2048);
         assert_eq!(r.preset.engine_config.device_id, QUMA_DEVICE_AUTO);
         assert!(r.preset.engine_config.prewarm_graphs);
