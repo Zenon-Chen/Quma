@@ -115,6 +115,11 @@ struct Cli {
     #[arg(long)]
     no_prewarm: bool,
 
+    /// 使用单硬件队列，关闭 HIP Graph、预热、SDMA 和分页内存的 USERPTR 路径
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    hip_conservative: bool,
+
     /// Explicitly allow wildcard `*` CORS (default restricts to localhost origins from preset.json)
     #[arg(long)]
     cors_allow_all: bool,
@@ -227,6 +232,16 @@ fn resolve_inputs(cli: &Cli) -> Result<ResolvedPaths> {
     } else {
         default_builtin_preset()
     };
+
+    #[cfg(target_os = "linux")]
+    let mut preset = preset;
+    #[cfg(target_os = "linux")]
+    if cli.hip_conservative {
+        let config = &mut preset.engine_config;
+        config.use_graph = false;
+        config.prewarm_graphs = false;
+        config.engine_flags &= !QUMA_ENGINE_FLAG_PREWARM_GRAPHS;
+    }
 
     #[cfg(target_os = "linux")]
     let engine_dll = match &cli.engine {
@@ -438,8 +453,20 @@ fn resolve_inputs(cli: &Cli) -> Result<ResolvedPaths> {
     })
 }
 
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if cli.hip_conservative {
+        // 在 Tokio 创建工作线程和引擎加载 ROCm 之前设置本进程的环境变量。
+        std::env::set_var("HSA_USERPTR_FOR_PAGED_MEM", "0");
+        std::env::set_var("HSA_ENABLE_SDMA", "0");
+        std::env::set_var("GPU_MAX_HW_QUEUES", "1");
+    }
+    run(cli)
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -447,7 +474,6 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
     let mut resolved = resolve_inputs(&cli)?;
 
     if let Some(ref dt) = cli.default_thinking {
@@ -693,10 +719,41 @@ mod tests {
             default_thinking: None,
             request_timeout: None,
             no_prewarm: false,
+            #[cfg(target_os = "linux")]
+            hip_conservative: false,
             cors_allow_all: false,
             host: None,
             port: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn conservative_hip_disables_graphs_and_preserves_draft() {
+        let mut cli = Cli::parse_from([
+            "quma-server",
+            "--model",
+            "model.quma",
+            "--ple",
+            "ple.gguf",
+            "--tokenizer",
+            "tiktoken.model",
+            "--draft",
+            "draft.gguf",
+            "--hip-conservative",
+        ]);
+        let resolved = resolve_inputs(&cli).unwrap();
+        let config = &resolved.preset.engine_config;
+        assert!(!config.use_graph);
+        assert!(!config.prewarm_graphs);
+        assert_eq!(config.engine_flags & QUMA_ENGINE_FLAG_PREWARM_GRAPHS, 0);
+        assert_eq!(resolved.draft_path, cli.draft);
+        assert_eq!(resolved.preset.spec_mode_i32(), QUMA_SPEC_TREE);
+
+        cli.hip_conservative = false;
+        let defaults = resolve_inputs(&cli).unwrap().preset.engine_config;
+        assert!(defaults.use_graph);
+        assert!(defaults.prewarm_graphs);
     }
 
     #[cfg(target_os = "linux")]
