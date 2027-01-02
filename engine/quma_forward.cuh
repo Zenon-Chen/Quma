@@ -82,8 +82,7 @@ inline void run_ffn(Core & e, const Layer & lw, int N, bool fused) {
     e.plan.gate(e.stream, lw.router, e.d_mixed, e.d_router_l, 256, N);
     e.plan.route(e.stream, N, e.d_router_l, e.d_ue, e.d_uo, e.d_uc, e.d_pt, e.d_pw, e.d_tpid, e.d_n_uniq);
     k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, e.stream>>>(e.d_mixed, e.d_signs_in, e.d_xq8, e.d_xsc, e.moe_gu_scale);
-    const int max_grid_u = (N * 8 < 256) ? (N * 8) : 256;
-    k_quma_moe_gu_4a_soa_dedup<<<dim3(8, max_grid_u), 64, 0, e.stream>>>(
+    e.plan.moe_up(e.stream, N,
         lw.moe_gu, e.d_n_uniq, e.d_ue, e.d_uo, e.d_uc, e.d_pt, (const int4 *) e.d_xq8, e.d_xsc, e.d_hmid);
     if (e.moe_dn_is_vq4d_s10) {
         k_quma_moe_mid_fwht_quant_flat<<<dim3(2, N * 8), 256, 0, e.stream>>>(e.d_hmid, e.d_signs_mid, e.d_hq8p, e.d_hsc, e.moe_dn_scale);

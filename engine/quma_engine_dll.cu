@@ -211,6 +211,7 @@ struct QumaEngineCore {
     bool use_graph = true;
     bool tap_enabled = false;
     hipGraphExec_t graph_exec[17] = {};
+    hipGraphExec_t prefill64_graph_exec = nullptr;
     hipGraphExec_t tree_graph_exec[17] = {};
 
     float    * h_embd_pin  = nullptr;
@@ -336,7 +337,7 @@ struct QumaEngineCore {
         (void) hipDeviceGetAttribute(&wgp, hipDeviceAttributeMultiprocessorCount, device_id);
         hipDeviceProp_t prop{};
         (void) hipGetDeviceProperties(&prop, device_id);
-        plan = QumaGfx11Plan::for_device(prop.gcnArchName);
+        plan = QumaGfx11Plan::for_device(prop.gcnArchName, wgp);
         std::snprintf(gpu_name, sizeof(gpu_name), "%s", prop.name);
         std::snprintf(gpu_arch, sizeof(gpu_arch), "%s", prop.gcnArchName);
         gpu_cu_count = wgp * 2;
@@ -837,24 +838,26 @@ struct QumaEngineCore {
         if ((e = hipMemcpyAsync(d_pos,     h_pos_pin,  (size_t) N * 4,        hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd pos", err_out);
         if ((e = hipMemcpyAsync(d_kv_len, h_kv_pin, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd kvlen", err_out);
 
-        bool can_use_graph = use_graph && allow_graph && N <= 16 && plan.cache_forward(N, compute_logits);
-        if (can_use_graph && !compute_logits && graph_exec[N] == nullptr) {
+        hipGraphExec_t * g_slot = (N <= 16) ? &graph_exec[N]
+                                : (N == 64 && !compute_logits) ? &prefill64_graph_exec : nullptr;
+        bool can_use_graph = use_graph && allow_graph && (g_slot != nullptr) && plan.cache_forward(N, compute_logits);
+        if (can_use_graph && !compute_logits && *g_slot == nullptr) {
             size_t fb = 0, tb = 0;
             if (hipMemGetInfo(&fb, &tb) != hipSuccess || fb < 256ULL * 1024 * 1024) {
                 can_use_graph = false;
             }
         }
         if (can_use_graph) {
-            if (graph_exec[N] == nullptr) {
+            if (*g_slot == nullptr) {
                 hipGraph_t g = nullptr;
                 if ((e = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal)) != hipSuccess) return quma_hip_err(e, "begin cap", err_out);
                 quma_gfx11::enqueue_40L_body(*this, N, compute_logits, false);
                 if ((e = hipStreamEndCapture(stream, &g)) != hipSuccess) return quma_hip_err(e, "end cap", err_out);
-                e = hipGraphInstantiate(&graph_exec[N], g, nullptr, nullptr, 0);
+                e = hipGraphInstantiate(g_slot, g, nullptr, nullptr, 0);
                 (void) hipGraphDestroy(g);
                 if (e != hipSuccess) return quma_hip_err(e, "inst graph", err_out);
             }
-            if ((e = hipGraphLaunch(graph_exec[N], stream)) != hipSuccess) return quma_hip_err(e, "graph launch", err_out);
+            if ((e = hipGraphLaunch(*g_slot, stream)) != hipSuccess) return quma_hip_err(e, "graph launch", err_out);
         } else {
             quma_gfx11::enqueue_40L_body(*this, N, compute_logits, false);
         }
@@ -888,6 +891,7 @@ struct QumaEngineCore {
             if (graph_exec[i])      { (void) hipGraphExecDestroy(graph_exec[i]);      graph_exec[i] = nullptr; }
             if (tree_graph_exec[i]) { (void) hipGraphExecDestroy(tree_graph_exec[i]); tree_graph_exec[i] = nullptr; }
         }
+        if (prefill64_graph_exec) { (void) hipGraphExecDestroy(prefill64_graph_exec); prefill64_graph_exec = nullptr; }
         if (h_embd_pin)  { (void) hipHostFree(h_embd_pin);  h_embd_pin = nullptr; }
         if (h_ple_pin)   { (void) hipHostFree(h_ple_pin);   h_ple_pin = nullptr; }
         if (h_pos_pin)   { (void) hipHostFree(h_pos_pin);   h_pos_pin = nullptr; }
@@ -1770,12 +1774,14 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
             auto read_embd_cb = [&](int32_t tok, float * dst) { engine->eng.read_tok_embd_row(tok, dst); };
 
             if (use_draft) {
-                // Alg-6 Zero-KV-Hole Adaptive N=1 Bypass (eliminates negative speculative speedup on low-accept prose!)
+                // Alg-6 Zero-KV-Hole Adaptive N=1 Bypass (device-calibrated breakeven threshold!)
                 float bypass_ema      = 0.0f;
+                float bypass_thresh   = (engine->eng.gpu_cu_count >= 32) ? 2.55f : 1.95f;
+                float ema_spec_ms     = 0.0f;
+                float ema_b1_ms       = 0.0f;
                 int   bypass_spec_cnt = 0;
                 int   bypass_reprobe  = 0;
                 constexpr int   BYPASS_WARMUP  = 4;
-                constexpr float BYPASS_THRESH  = 1.95f;
                 constexpr int   BYPASS_STEPS   = 16;
                 constexpr int   BYPASS_REPROBE = 2;
 
@@ -1793,10 +1799,11 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                         break;
                     }
                     const int eff_draft_n = std::min(engine->draft_n, rem_ctx);
+                    auto t_spec_r0 = std::chrono::steady_clock::now();
 
                     QumaDraftTree tree;
                     auto overlap_ple_cb = [&]() {
-                        engine->eng.ple_reader.prefetch_one(
+                        engine->eng.ple_reader.prefetch_one_async(
                             engine->eng.hdr, anchor_tok, engine->eng.last_tok[0], engine->eng.last_tok[1]);
                     };
                     status = engine->df2.draft_tree(
@@ -1942,6 +1949,14 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     }
                     if (!truncated) {
                         engine->df2.record_acceptance(n_acc - 1);
+                        if (bypass_spec_cnt >= 1) {
+                            const float r_ms = (float) std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_spec_r0).count();
+                            ema_spec_ms = (ema_spec_ms == 0.0f) ? r_ms : (ema_spec_ms * 0.75f + r_ms * 0.25f);
+                            if (ema_b1_ms > 0.0f) {
+                                bypass_thresh = std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
+                            }
+                        }
                         bypass_spec_cnt++;
                         bypass_ema = (bypass_spec_cnt == 1)
                             ? (float) n_acc
@@ -1952,8 +1967,10 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                         engine->cur_draft_vocab = engine->choose_vocab_for(engine->cur_draft_vocab, anchor_tok);
                         if (engine->df2.adapt_enabled && !truncated &&
                             bypass_spec_cnt >= BYPASS_WARMUP && bypass_reprobe == 0 &&
-                            bypass_ema < BYPASS_THRESH && st_out.n_generated < gp.max_new_tokens) {
+                            bypass_ema < bypass_thresh && st_out.n_generated < gp.max_new_tokens) {
                             int pending_taps = 0;
+                            int burst_steps = 0;
+                            auto t_b1_0 = std::chrono::steady_clock::now();
                             quma_gfx11::GdnUpdates updates;
                             bool burst_stopped = false;
                             for (int bs = 0; bs < BYPASS_STEPS && st_out.n_generated < gp.max_new_tokens; ++bs) {
@@ -1972,6 +1989,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                                 if (status != QUMA_OK) return fail_midflight(status, err);
                                 status = engine->df2.append_target_features(engine->eng.stream, engine->eng.d_tap_feats, pending_taps, err);
                                 if (status != QUMA_OK) return fail_midflight(status, err);
+                                ++burst_steps;
                                 engine->committed_tokens.push_back(anchor_tok);
                                 engine->cached_committed_len.store((int32_t) engine->committed_tokens.size(), std::memory_order_release);
                                 engine->cur_draft_vocab = engine->choose_vocab_for(engine->cur_draft_vocab, anchor_tok);
@@ -2010,6 +2028,14 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                             if (flush_e != hipSuccess) return fail_midflight(quma_hip_err(flush_e, "bypass finish GDN", err), err);
                             status = engine->df2.flush_target_features(engine->eng.stream, pending_taps, err);
                             if (status != QUMA_OK) return fail_midflight(status, err);
+                            if (burst_steps > 0) {
+                                const float step_ms = (float)(std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t_b1_0).count() / burst_steps);
+                                ema_b1_ms = (ema_b1_ms == 0.0f) ? step_ms : (ema_b1_ms * 0.5f + step_ms * 0.5f);
+                                if (ema_spec_ms > 0.0f) {
+                                    bypass_thresh = std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
+                                }
+                            }
                             if (burst_stopped) break;
                             bypass_reprobe = BYPASS_REPROBE;
                         }

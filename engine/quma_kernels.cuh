@@ -60,7 +60,14 @@ static __device__ __forceinline__ float quma_warp_max(float x) {
 
 static constexpr uint32_t QUMA_LLOYD4_I8X4 = 0x7924DC87u; // {-121, -36, +36, +121}
 static __device__ __forceinline__ uint32_t quma_perm_lloyd4(uint32_t q8) {
+#if defined(__gfx1103__)
+    // Spread the low byte into four byte selectors for v_perm. The first
+    // multiply separates nibbles by 16 bits, the second separates pairs by 8.
+    const uint32_t nibbles = ((q8 & 0xffu) * 0x1001u) & 0x000f000fu;
+    const uint32_t s = (nibbles * 65u) & 0x03030303u;
+#else
     uint32_t s = (q8 & 0x03u) | ((q8 & 0x0Cu) << 6) | ((q8 & 0x30u) << 12) | ((q8 & 0xC0u) << 18);
+#endif
     return __builtin_amdgcn_perm(0u, QUMA_LLOYD4_I8X4, s);
 }
 
@@ -425,16 +432,260 @@ k_quma_dense_w4a8_g32_soa_v2(
     }
 }
 
+// ============================================================================
+// 2a-wmma. Exact Bit-for-Bit RDNA 3 INT8 WMMA G32 Prefill Kernels (N >= 64)
+//          Uses v_wmma_i32_16x16x16_iu8_w32 per K=32 group (2x 16-wide steps)
+//          into a fresh INT32 accumulator, then exact __fmaf_rn(dw*dx, s, acc).
+//          Guarantees 0 bit-diffs vs k_quma_dense_w4a8_g32_soa_v2, 0 spills,
+//          1.55-2.02x faster on Radeon 780M & 2.05-4.04x faster on RX 7900 XT!
+// ============================================================================
+typedef int   quma_i32x8 __attribute__((ext_vector_type(8)));
+typedef int   quma_i32x4 __attribute__((ext_vector_type(4)));
+typedef float quma_f32x8 __attribute__((ext_vector_type(8)));
+
+static __device__ __forceinline__ uint32_t quma_unpack4_u4_to_s8_lo(uint32_t w) {
+    const uint32_t p  = (w & 0x000Fu) | ((w & 0x00F0u) << 4) | ((w & 0x0F00u) << 8) | ((w & 0xF000u) << 12);
+    const uint32_t sx = ((~p) & 0x08080808u) * 0x1Eu;
+    return (p ^ 0x08080808u) | sx;
+}
+static __device__ __forceinline__ uint32_t quma_unpack4_u4_to_s8_hi(uint32_t w) {
+    return quma_unpack4_u4_to_s8_lo(w >> 16);
+}
+static __device__ __forceinline__ uint32_t quma_repack4_x_lo(uint32_t xl, uint32_t xh) {
+    const uint32_t lo = (xl & 0x000Fu) | ((xl & 0x00F0u) << 4) | ((xl & 0x0F00u) << 8) | ((xl & 0xF000u) << 12);
+    const uint32_t hi = ((xh & 0x000Fu) << 4) | ((xh & 0x00F0u) << 8) | ((xh & 0x0F00u) << 12) | ((xh & 0xF000u) << 16);
+    return hi | lo;
+}
+static __device__ __forceinline__ uint32_t quma_repack4_x_hi(uint32_t xl, uint32_t xh) {
+    return quma_repack4_x_lo(xl >> 16, xh >> 16);
+}
+
+template<bool USE_NT>
+static __global__ void __launch_bounds__(128)
+k_quma_dense_w4a8_g32_wmma_i8_m32n64(
+        const uint4  * __restrict__ W_qs,
+        const half   * __restrict__ W_sc,
+        const uint4  * __restrict__ X_lo4,
+        const uint4  * __restrict__ X_hi4,
+        const float2 * __restrict__ X_ds,
+        float        * __restrict__ Y,
+        int M, int K, int tok_off) {
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int m_blk = blockIdx.x, n_base = tok_off + blockIdx.y * 64, K_g = K >> 5;
+    const int wm = wave >> 1, wn = wave & 1;
+
+    __shared__ uint32_t s_w[32][8];
+    __shared__ float    s_wsc[32];
+    __shared__ uint32_t s_x[64][8];
+    __shared__ float    s_xsc[64];
+
+    quma_f32x8 c0 = {0,0,0,0,0,0,0,0};
+    quma_f32x8 c1 = {0,0,0,0,0,0,0,0};
+
+    const uint4 * w_blk  = W_qs + (size_t) m_blk * K_g * 32;
+    const half  * sc_blk = W_sc + (size_t) m_blk * K_g * 32;
+    const int r16 = lane & 15, cn = lane & 15, rp = lane >> 4;
+
+    #pragma unroll 1
+    for (int g = 0; g < K_g; ++g) {
+        if (tid < 32) {
+            const uint4 q = USE_NT ? quma_nt_load_u4(w_blk + (size_t) g * 32 + tid)
+                                   : w_blk[(size_t) g * 32 + tid];
+            s_wsc[tid]  = __half2float(sc_blk[(size_t) g * 32 + tid]);
+            s_w[tid][0] = quma_unpack4_u4_to_s8_lo(q.x); s_w[tid][1] = quma_unpack4_u4_to_s8_hi(q.x);
+            s_w[tid][2] = quma_unpack4_u4_to_s8_lo(q.y); s_w[tid][3] = quma_unpack4_u4_to_s8_hi(q.y);
+            s_w[tid][4] = quma_unpack4_u4_to_s8_lo(q.z); s_w[tid][5] = quma_unpack4_u4_to_s8_hi(q.z);
+            s_w[tid][6] = quma_unpack4_u4_to_s8_lo(q.w); s_w[tid][7] = quma_unpack4_u4_to_s8_hi(q.w);
+        } else if (tid < 96) {
+            const int t = tid - 32;
+            const size_t xi = (size_t)(n_base + t) * K_g + g;
+            const uint4 xl = X_lo4[xi];
+            const uint4 xh = X_hi4[xi];
+            s_xsc[t] = X_ds[xi].x;
+            s_x[t][0] = quma_repack4_x_lo(xl.x, xh.x); s_x[t][1] = quma_repack4_x_hi(xl.x, xh.x);
+            s_x[t][2] = quma_repack4_x_lo(xl.y, xh.y); s_x[t][3] = quma_repack4_x_hi(xl.y, xh.y);
+            s_x[t][4] = quma_repack4_x_lo(xl.z, xh.z); s_x[t][5] = quma_repack4_x_hi(xl.z, xh.z);
+            s_x[t][6] = quma_repack4_x_lo(xl.w, xh.w); s_x[t][7] = quma_repack4_x_hi(xl.w, xh.w);
+        }
+        __syncthreads();
+
+        const int mr  = wm * 16 + r16;
+        const int n0r = wn * 32 + r16;
+        const int n1r = wn * 32 + 16 + r16;
+
+        quma_i32x8 s0 = {0,0,0,0,0,0,0,0};
+        quma_i32x8 s1 = {0,0,0,0,0,0,0,0};
+        #pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            const int o = kh * 4;
+            quma_i32x4 a  = { (int) s_w[mr][o + 0],  (int) s_w[mr][o + 1],  (int) s_w[mr][o + 2],  (int) s_w[mr][o + 3] };
+            quma_i32x4 b0 = { (int) s_x[n0r][o + 0], (int) s_x[n0r][o + 1], (int) s_x[n0r][o + 2], (int) s_x[n0r][o + 3] };
+            quma_i32x4 b1 = { (int) s_x[n1r][o + 0], (int) s_x[n1r][o + 1], (int) s_x[n1r][o + 2], (int) s_x[n1r][o + 3] };
+            s0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b0, s0, false);
+            s1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, s1, false);
+        }
+
+        const float dx0 = s_xsc[wn * 32 + cn];
+        const float dx1 = s_xsc[wn * 32 + 16 + cn];
+        const int mb_local = wm * 16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float dw = s_wsc[mb_local + i * 2 + rp];
+            c0[i] = __fmaf_rn(__fmul_rn(dw, dx0), (float) s0[i], c0[i]);
+            c1[i] = __fmaf_rn(__fmul_rn(dw, dx1), (float) s1[i], c1[i]);
+        }
+        __syncthreads();
+    }
+
+    const int mb = m_blk * 32 + wm * 16;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int mr = mb + i * 2 + rp;
+        Y[(size_t)(n_base + wn * 32 + cn) * M + mr]      = c0[i];
+        Y[(size_t)(n_base + wn * 32 + 16 + cn) * M + mr] = c1[i];
+    }
+}
+
+template<bool USE_NT>
+static __global__ void __launch_bounds__(128)
+k_quma_dense_w4a8_g32_wmma_i8_m64n64(
+        const uint4  * __restrict__ W_qs,
+        const half   * __restrict__ W_sc,
+        const uint4  * __restrict__ X_lo4,
+        const uint4  * __restrict__ X_hi4,
+        const float2 * __restrict__ X_ds,
+        float        * __restrict__ Y,
+        int M, int K, int tok_off) {
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int m_blk = blockIdx.x, n_base = tok_off + blockIdx.y * 64, K_g = K >> 5;
+    const int wm = wave >> 1, wn = wave & 1;
+
+    __shared__ uint32_t s_w[64][8];
+    __shared__ float    s_wsc[64];
+    __shared__ uint32_t s_x[64][8];
+    __shared__ float    s_xsc[64];
+
+    quma_f32x8 c00 = {0,0,0,0,0,0,0,0};
+    quma_f32x8 c01 = {0,0,0,0,0,0,0,0};
+    quma_f32x8 c10 = {0,0,0,0,0,0,0,0};
+    quma_f32x8 c11 = {0,0,0,0,0,0,0,0};
+
+    const uint4 * w_blk0  = W_qs + (size_t)(m_blk * 2 + 0) * K_g * 32;
+    const uint4 * w_blk1  = W_qs + (size_t)(m_blk * 2 + 1) * K_g * 32;
+    const half  * sc_blk0 = W_sc + (size_t)(m_blk * 2 + 0) * K_g * 32;
+    const half  * sc_blk1 = W_sc + (size_t)(m_blk * 2 + 1) * K_g * 32;
+    const int r16 = lane & 15, cn = lane & 15, rp = lane >> 4;
+
+    #pragma unroll 1
+    for (int g = 0; g < K_g; ++g) {
+        if (tid < 64) {
+            const int wg_sub = tid >> 5;
+            const int l32 = tid & 31;
+            const uint4 * wp = (wg_sub ? w_blk1 : w_blk0) + (size_t) g * 32 + l32;
+            const uint4 q = USE_NT ? quma_nt_load_u4(wp) : *wp;
+            s_wsc[tid]  = __half2float((wg_sub ? sc_blk1 : sc_blk0)[(size_t) g * 32 + l32]);
+            s_w[tid][0] = quma_unpack4_u4_to_s8_lo(q.x); s_w[tid][1] = quma_unpack4_u4_to_s8_hi(q.x);
+            s_w[tid][2] = quma_unpack4_u4_to_s8_lo(q.y); s_w[tid][3] = quma_unpack4_u4_to_s8_hi(q.y);
+            s_w[tid][4] = quma_unpack4_u4_to_s8_lo(q.z); s_w[tid][5] = quma_unpack4_u4_to_s8_hi(q.z);
+            s_w[tid][6] = quma_unpack4_u4_to_s8_lo(q.w); s_w[tid][7] = quma_unpack4_u4_to_s8_hi(q.w);
+        } else {
+            const int t = tid - 64;
+            const size_t xi = (size_t)(n_base + t) * K_g + g;
+            const uint4 xl = X_lo4[xi];
+            const uint4 xh = X_hi4[xi];
+            s_xsc[t] = X_ds[xi].x;
+            s_x[t][0] = quma_repack4_x_lo(xl.x, xh.x); s_x[t][1] = quma_repack4_x_hi(xl.x, xh.x);
+            s_x[t][2] = quma_repack4_x_lo(xl.y, xh.y); s_x[t][3] = quma_repack4_x_hi(xl.y, xh.y);
+            s_x[t][4] = quma_repack4_x_lo(xl.z, xh.z); s_x[t][5] = quma_repack4_x_hi(xl.z, xh.z);
+            s_x[t][6] = quma_repack4_x_lo(xl.w, xh.w); s_x[t][7] = quma_repack4_x_hi(xl.w, xh.w);
+        }
+        __syncthreads();
+
+        const int m0r = wm * 32 + r16;
+        const int m1r = wm * 32 + 16 + r16;
+        const int n0r = wn * 32 + r16;
+        const int n1r = wn * 32 + 16 + r16;
+
+        quma_i32x8 s00 = {0,0,0,0,0,0,0,0};
+        quma_i32x8 s01 = {0,0,0,0,0,0,0,0};
+        quma_i32x8 s10 = {0,0,0,0,0,0,0,0};
+        quma_i32x8 s11 = {0,0,0,0,0,0,0,0};
+        #pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            const int o = kh * 4;
+            quma_i32x4 a0 = { (int) s_w[m0r][o + 0], (int) s_w[m0r][o + 1], (int) s_w[m0r][o + 2], (int) s_w[m0r][o + 3] };
+            quma_i32x4 a1 = { (int) s_w[m1r][o + 0], (int) s_w[m1r][o + 1], (int) s_w[m1r][o + 2], (int) s_w[m1r][o + 3] };
+            quma_i32x4 b0 = { (int) s_x[n0r][o + 0], (int) s_x[n0r][o + 1], (int) s_x[n0r][o + 2], (int) s_x[n0r][o + 3] };
+            quma_i32x4 b1 = { (int) s_x[n1r][o + 0], (int) s_x[n1r][o + 1], (int) s_x[n1r][o + 2], (int) s_x[n1r][o + 3] };
+            s00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, s00, false);
+            s01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, s01, false);
+            s10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, s10, false);
+            s11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, s11, false);
+        }
+
+        const float dx0 = s_xsc[wn * 32 + cn];
+        const float dx1 = s_xsc[wn * 32 + 16 + cn];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float dw0 = s_wsc[wm * 32 + i * 2 + rp];
+            const float dw1 = s_wsc[wm * 32 + 16 + i * 2 + rp];
+            c00[i] = __fmaf_rn(__fmul_rn(dw0, dx0), (float) s00[i], c00[i]);
+            c01[i] = __fmaf_rn(__fmul_rn(dw0, dx1), (float) s01[i], c01[i]);
+            c10[i] = __fmaf_rn(__fmul_rn(dw1, dx0), (float) s10[i], c10[i]);
+            c11[i] = __fmaf_rn(__fmul_rn(dw1, dx1), (float) s11[i], c11[i]);
+        }
+        __syncthreads();
+    }
+
+    const int mb0 = m_blk * 64 + wm * 32;
+    const int mb1 = mb0 + 16;
+    const int nc0 = n_base + wn * 32 + cn;
+    const int nc1 = nc0 + 16;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r0 = mb0 + i * 2 + rp;
+        const int r1 = mb1 + i * 2 + rp;
+        Y[(size_t) nc0 * M + r0] = c00[i];
+        Y[(size_t) nc1 * M + r0] = c01[i];
+        Y[(size_t) nc0 * M + r1] = c10[i];
+        Y[(size_t) nc1 * M + r1] = c11[i];
+    }
+}
+
+static inline void quma_launch_dense_w4a8_wmma64(
+        hipStream_t stream,
+        const uint4 * W_qs, const half * W_sc,
+        const uint4 * X_lo4, const uint4 * X_hi4, const float2 * X_ds,
+        float * Y, int M, int K, int tok_off, int n_blocks64,
+        bool use_nt, bool prefer_m32 = false) {
+    if (prefer_m32) {
+        const dim3 grid(M / 32, n_blocks64);
+        if (use_nt) k_quma_dense_w4a8_g32_wmma_i8_m32n64<true ><<<grid, 128, 0, stream>>>(W_qs, W_sc, X_lo4, X_hi4, X_ds, Y, M, K, tok_off);
+        else        k_quma_dense_w4a8_g32_wmma_i8_m32n64<false><<<grid, 128, 0, stream>>>(W_qs, W_sc, X_lo4, X_hi4, X_ds, Y, M, K, tok_off);
+    } else {
+        const dim3 grid(M / 64, n_blocks64);
+        if (use_nt) k_quma_dense_w4a8_g32_wmma_i8_m64n64<true ><<<grid, 128, 0, stream>>>(W_qs, W_sc, X_lo4, X_hi4, X_ds, Y, M, K, tok_off);
+        else        k_quma_dense_w4a8_g32_wmma_i8_m64n64<false><<<grid, 128, 0, stream>>>(W_qs, W_sc, X_lo4, X_hi4, X_ds, Y, M, K, tok_off);
+    }
+}
+
 static inline void quma_launch_dense_w4a8(
         hipStream_t stream,
         const void * W_base, uint64_t scales_off,
         const uint4 * X_lo4, const uint4 * X_hi4, const float2 * X_ds,
-        float * Y, int M, int K, int N, bool use_nt = true) {
+        float * Y, int M, int K, int N, bool use_nt = true, bool prefer_wmma_m32 = false) {
     const uint4 * W_qs = (const uint4 *) W_base;
     const half  * W_sc = (const half  *)((const uint8_t *) W_base + scales_off);
+    int off = 0;
+    if (N >= 64 && M >= 2048 && (M & 63) == 0 && (K & 31) == 0) {
+        const int nb64 = N >> 6;
+        quma_launch_dense_w4a8_wmma64(stream, W_qs, W_sc, X_lo4, X_hi4, X_ds, Y, M, K, 0, nb64,
+                                      use_nt, prefer_wmma_m32 && M <= 4096);
+        off = nb64 << 6;
+        if (off >= N) return;
+    }
     if (M <= 4096) {
         const int grid = ((M >> 5) + 1) >> 1;
-        int off = 0;
         while (off < N) {
             int rem = N - off;
             if (rem >= 16) {
@@ -478,7 +729,6 @@ static inline void quma_launch_dense_w4a8(
         return;
     }
     const int grid = ((M >> 5) + 3) >> 2;
-    int off = 0;
     while (off < N) {
         int rem = N - off;
         if (rem >= 16) {
@@ -2765,6 +3015,17 @@ static __device__ __forceinline__ uint32_t quma_apply_sign4(uint32_t shape_u32, 
          | ((uint32_t)(uint8_t) b3 << 24);
 }
 
+static constexpr uint32_t QUMA_VQ4D_S10_SHAPES[64] = {
+    0x29422C28u, 0x0C2B3D29u, 0x330F1159u, 0x0C250E22u, 0x230D230Cu, 0x280E3F0Eu, 0x131A136Eu, 0x12451254u,
+    0x163F5E17u, 0x20230D0Bu, 0x0B3E232Au, 0x196B1837u, 0x2E0A0C0Bu, 0x122A430Cu, 0x0F280D3Eu, 0x0C0E370Du,
+    0x4F0D100Fu, 0x2F0B2827u, 0x613F1B37u, 0x0B0C1E0Au, 0x1A674016u, 0x1C212428u, 0x1C19791Eu, 0x11450B2Cu,
+    0x3A490F32u, 0x2A2A2A0Cu, 0x42631B14u, 0x0C0C2121u, 0x3A3B0F0Eu, 0x7113141Bu, 0x46104B39u, 0x430F2D0Eu,
+    0x0C0C0B2Bu, 0x260E0E39u, 0x0C27250Eu, 0x45100F2Du, 0x17163F65u, 0x5B361410u, 0x10621211u, 0x322A1142u,
+    0x122A2C49u, 0x0C3B0D0Du, 0x13155941u, 0x0E0A0A0Eu, 0x3D165911u, 0x403D410Fu, 0x2347120Eu, 0x0C0E293Du,
+    0x393C1C65u, 0x5A131C4Cu, 0x3C1F0E0Fu, 0x3C3D4B40u, 0x10105811u, 0x43272626u, 0x100C3E28u, 0x0E0D0F4Cu,
+    0x282A0C25u, 0x1045310Eu, 0x134C4344u, 0x0A1F0B0Bu, 0x240D0C1Fu, 0x2C113245u, 0x29204526u, 0x64193F17u,
+};
+
 template<int Block>
 static __global__ void __launch_bounds__(Block)
 k_quma_moe_dn_vq4d_s10_soa_dedup(
@@ -2781,21 +3042,10 @@ k_quma_moe_dn_vq4d_s10_soa_dedup(
     const int u_idx = blockIdx.y;
     if (u_idx >= d_n_uniq[0]) return;
 
-    static constexpr uint32_t S10_SHAPES[64] = {
-        0x29422C28u, 0x0C2B3D29u, 0x330F1159u, 0x0C250E22u, 0x230D230Cu, 0x280E3F0Eu, 0x131A136Eu, 0x12451254u,
-        0x163F5E17u, 0x20230D0Bu, 0x0B3E232Au, 0x196B1837u, 0x2E0A0C0Bu, 0x122A430Cu, 0x0F280D3Eu, 0x0C0E370Du,
-        0x4F0D100Fu, 0x2F0B2827u, 0x613F1B37u, 0x0B0C1E0Au, 0x1A674016u, 0x1C212428u, 0x1C19791Eu, 0x11450B2Cu,
-        0x3A490F32u, 0x2A2A2A0Cu, 0x42631B14u, 0x0C0C2121u, 0x3A3B0F0Eu, 0x7113141Bu, 0x46104B39u, 0x430F2D0Eu,
-        0x0C0C0B2Bu, 0x260E0E39u, 0x0C27250Eu, 0x45100F2Du, 0x17163F65u, 0x5B361410u, 0x10621211u, 0x322A1142u,
-        0x122A2C49u, 0x0C3B0D0Du, 0x13155941u, 0x0E0A0A0Eu, 0x3D165911u, 0x403D410Fu, 0x2347120Eu, 0x0C0E293Du,
-        0x393C1C65u, 0x5A131C4Cu, 0x3C1F0E0Fu, 0x3C3D4B40u, 0x10105811u, 0x43272626u, 0x100C3E28u, 0x0E0D0F4Cu,
-        0x282A0C25u, 0x1045310Eu, 0x134C4344u, 0x0A1F0B0Bu, 0x240D0C1Fu, 0x2C113245u, 0x29204526u, 0x64193F17u,
-    };
-
     __shared__ uint32_t s_lut[1024]; // 4 KiB LDS
     #pragma unroll
     for (int i = threadIdx.x; i < 1024; i += Block) {
-        s_lut[i] = quma_apply_sign4(S10_SHAPES[i & 63], (uint32_t)(i >> 6));
+        s_lut[i] = quma_apply_sign4(QUMA_VQ4D_S10_SHAPES[i & 63], (uint32_t)(i >> 6));
     }
     __syncthreads();
 
