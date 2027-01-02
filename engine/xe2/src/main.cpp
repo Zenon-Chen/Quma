@@ -23,7 +23,8 @@ static void print_usage(const char * prog) {
         "                         SWA-2048 wrap, 19.2 MHz L0 X-Ray)\n"
         "  --synthetic-p2         With --synthetic-gate, exercise P2-Deep14 (LM4 + VQ4D-S8 + VQ4D-S10)\n"
         "  --debug-det            Run repeat determinism + BATCH vs SEQ (N=2..8) check on -m model\n"
-        "  --verify-spec          Compare Speculative Tree vs pure N=1 golden output (first_diff=-1)\n\n"
+        "  --verify-spec          Compare Speculative Tree vs pure N=1 golden output (first_diff=-1,\n"
+        "                         honors --temp/--top-p/--top-k/*-penalty/--seed with identical RNG!)\n\n"
         "Model & Paths:\n"
         "  -m, --model <path>     Path to Qwen4-35B-A3B .qz4 model file\n"
         "  --ple <path>           Path to Qwen4 PLE GGUF file (optional; NVMe QD=16 overlapped)\n"
@@ -31,6 +32,18 @@ static void print_usage(const char * prog) {
         "  --tokenizer <path>     Explicit tiktoken.model / GGUF tokenizer path (auto-detected if omitted)\n"
         "  --kernels-dir <dir>    Directory containing xe2_k_*.cl (auto-discovered if omitted)\n"
         "  --cache-dir <dir>      ZEBin native cache directory (default: .\\xe2_cache)\n\n"
+        "Sampling & Penalties (Exact Lossless Deterministic-Tree Speculative Sampling):\n"
+        "  --temp <float>         Sampling temperature (0 = greedy deterministic benchmark, default: 0.0)\n"
+        "  --top-p <float>        Nucleus sampling threshold in (0, 1] (default: 1.0, disabled)\n"
+        "  --top-k <int>          Top-K candidate cutoff (<= 0 disables, default: 0)\n"
+        "  --presence-penalty <f> Subtracted once for tokens generated in this request (default: 0.0)\n"
+        "  --frequency-penalty <f> Subtracted * count for tokens generated in this request (default: 0.0)\n"
+        "  --repeat-penalty <f>   Multiplicative penalty (> 0, 1.0 disables; default: 1.0)\n"
+        "  --seed <u64>           Deterministic SplitMix64 PRNG seed (default: 42; 0 = time-based auto)\n"
+        "  Presets (Qwen4 official):\n"
+        "    Greedy benchmark : --temp 0\n"
+        "    Thinking         : --temp 1.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0\n"
+        "    Non-thinking     : --temp 0.7 --top-p 0.80 --top-k 20 --presence-penalty 1.5\n\n"
         "Generation & Tuning:\n"
         "  -p, --prompt <text>    Input prompt text\n"
         "  --system <text>        Optional system prompt (enables Qwen4 chat template)\n"
@@ -213,6 +226,20 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "[Quma-Xe2] --prefill-chunk must be 16, 64, or 128 (got %d)\n", cfg.prefill_chunk);
                 return 1;
             }
+        } else if (arg == "--temp" || arg == "--temperature") {
+            cfg.sampling.temperature = (float) std::atof(need_val(arg.c_str()));
+        } else if (arg == "--top-p") {
+            cfg.sampling.top_p = (float) std::atof(need_val(arg.c_str()));
+        } else if (arg == "--top-k") {
+            cfg.sampling.top_k = std::atoi(need_val(arg.c_str()));
+        } else if (arg == "--presence-penalty") {
+            cfg.sampling.presence_penalty = (float) std::atof(need_val(arg.c_str()));
+        } else if (arg == "--frequency-penalty") {
+            cfg.sampling.frequency_penalty = (float) std::atof(need_val(arg.c_str()));
+        } else if (arg == "--repeat-penalty" || arg == "--repetition-penalty") {
+            cfg.sampling.repetition_penalty = (float) std::atof(need_val(arg.c_str()));
+        } else if (arg == "--seed") {
+            cfg.sampling.seed = (uint64_t) std::strtoull(need_val(arg.c_str()), nullptr, 10);
         } else if (arg == "--no-spec") {
             cfg.use_spec = false;
         } else if (arg == "--no-tree") {
@@ -268,6 +295,14 @@ int main(int argc, char ** argv) {
         } else {
             std::fprintf(stderr, "[Quma-Xe2] Unknown option: %s\n", arg.c_str());
             print_usage(prog_name);
+            return 1;
+        }
+    }
+
+    {
+        std::string samp_err;
+        if (!cfg.sampling.validate(&samp_err)) {
+            std::fprintf(stderr, "[Quma-Xe2] Invalid sampling config: %s\n", samp_err.c_str());
             return 1;
         }
     }
@@ -333,15 +368,28 @@ int main(int argc, char ** argv) {
     // ------------------------------------------------------------------------
     // Standard Generation Loop (Prefill -> Speculative Tree or Pure N=1 Decode)
     // ------------------------------------------------------------------------
+    const uint64_t eff_seed = Xe2Rng::resolve_seed(cfg.sampling.seed);
+    Xe2Rng          rng(eff_seed);
+    Xe2PenaltyState pen;
+
     eng.reset_state();
     double prefill_ms = 0.0;
-    const int32_t first_tok = eng.prefill(prompt_ids.data(), (int32_t) prompt_ids.size(), &prefill_ms);
+    const int32_t first_tok = eng.prefill_sample(prompt_ids.data(), (int32_t) prompt_ids.size(),
+                                                 cfg.sampling, rng, pen, &prefill_ms);
     if (eng.has_df2) {
         eng.spec.init_after_prefill(prompt_ids.data(), prompt_ids.size(), first_tok);
     }
     const double prefill_tps = (prefill_ms > 0.0) ? ((double) prompt_ids.size() * 1000.0 / prefill_ms) : 0.0;
-    std::printf("[Quma-Xe2] Prefill %zu tok in %.1f ms (%.1f tok/s)\n---\n",
-                prompt_ids.size(), prefill_ms, prefill_tps);
+    if (cfg.sampling.is_pure_greedy()) {
+        std::printf("[Quma-Xe2] Prefill %zu tok in %.1f ms (%.1f tok/s | mode=greedy)\n---\n",
+                    prompt_ids.size(), prefill_ms, prefill_tps);
+    } else {
+        std::printf("[Quma-Xe2] Prefill %zu tok in %.1f ms (%.1f tok/s | temp=%.2f top_p=%.2f top_k=%d pres=%.2f freq=%.2f rep=%.2f seed=%llu)\n---\n",
+                    prompt_ids.size(), prefill_ms, prefill_tps,
+                    cfg.sampling.temperature, cfg.sampling.top_p, cfg.sampling.top_k,
+                    cfg.sampling.presence_penalty, cfg.sampling.frequency_penalty,
+                    cfg.sampling.repetition_penalty, (unsigned long long) eff_seed);
+    }
 
     Xe2Utf8StreamDecoder utf8_dec;
     auto emit_tok_stdout = [&](int32_t id) {
@@ -373,7 +421,7 @@ int main(int argc, char ** argv) {
             int32_t cur = first_tok;
             while ((int32_t) generated.size() < n_predict && eng.spec.kv_len < cfg.max_ctx - 1) {
                 Xe2XRaySummary * xr = (cfg.enable_xray && !got_xray && n_rounds == 1) ? &xray_sample : nullptr;
-                cur = eng.decode_one(cur, nullptr, xr);
+                cur = eng.decode_one_sample(cur, cfg.sampling, rng, pen, xr);
                 if (xr) got_xray = true;
                 generated.push_back(cur);
                 emit_tok_stdout(cur);
@@ -389,7 +437,7 @@ int main(int argc, char ** argv) {
 
             while ((int32_t) generated.size() < n_predict && eng.spec.kv_len < cfg.max_ctx - 1) {
                 if (eng.spec.should_bypass_spec()) {
-                    anchor_tok = eng.decode_one_with_df2_inject(anchor_tok);
+                    anchor_tok = eng.decode_one_with_df2_inject_sample(anchor_tok, cfg.sampling, rng, pen);
                     eng.spec.on_bypass_step();
                     generated.push_back(anchor_tok);
                     emit_tok_stdout(anchor_tok);
@@ -410,14 +458,14 @@ int main(int argc, char ** argv) {
                 }
                 if (eng.spec.kv_len + cur_tree.N > cfg.max_ctx) break;
 
-                int32_t top1[16] = {};
+                Xe2AcceptResult acc{};
+                const int32_t rem = std::min<int32_t>(
+                    n_predict - (int32_t) generated.size(),
+                    cfg.max_ctx - eng.spec.kv_len - 1);
                 Xe2XRaySummary * xr = (cfg.enable_xray && !got_xray && n_rounds == 1) ? &xray_sample : nullptr;
-                eng.verify_tree(cur_tree, top1, nullptr, xr);
+                eng.verify_and_accept_tree(cur_tree, cfg.sampling, rng, pen, rem, acc, xr);
                 if (xr) got_xray = true;
 
-                Xe2AcceptResult acc{};
-                const int32_t rem = n_predict - (int32_t) generated.size();
-                xe2_extract_accept_path(cur_tree, top1, rem, eng.spec.cfg.eos_id, eng.spec.cfg.pad_id, acc);
                 for (int i = 0; i < acc.n_emitted; ++i) {
                     generated.push_back(acc.emitted_tokens[i]);
                     emit_tok_stdout(acc.emitted_tokens[i]);
