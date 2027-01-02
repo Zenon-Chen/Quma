@@ -37,7 +37,7 @@
 | 架构平台 | 代表处理器 / 核显 | 状态 |
 | :--- | :--- | :---: |
 | **AMD RDNA 3 / 3.5（`GFX11xx`）** | Ryzen 7040 / 8040 / 200 / AI 300 / AI Max（Phoenix Point、Hawk Point、Strix Point、Strix Halo、Krackan Point） | ✅ 已支持 |
-| **Intel Xe-LP** | 11 / 12 / 13 代酷睿 H45 平台（如 i7-12700H 等） | 🚧 即将支持 |
+| **Intel Xe-LP（Gen12.2）** | 12 / 13 / 14 代酷睿 UHD 770 / Iris Xe 平台（如 i7-12700 等，Windows 原生 Level Zero CLI） | ✅ 已支持 |
 | **AMD GCN 5.1（Vega，`GFX90C`）** | 锐龙 4000 / 5000 H45 平台（如 R7-5800H 等，Linux `/dev/kfd`） | ✅ 已支持 |
 
 > 分不清自己电脑是什么核显架构？直接下载运行 `quma.exe probe`，3 秒帮你体检硬件与驱动环境，并自动匹配对应平台的最优版本。我们将持续适配更多核显架构、模型与尺寸的封装权重，欢迎提交 Issue 与 PR。
@@ -92,7 +92,31 @@ PLE 表原样转载自 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unslo
 
 </details>
 
-<!-- 后续新增 Xe-LP 等架构平台时，直接在此并列追加折叠块 -->
+<details>
+<summary><b>Intel Xe-LP</b>（Gen12.2 核显平台，如 i7-12700 / UHD Graphics 770，Windows 原生 Level Zero CLI）</summary>
+
+<blockquote>
+
+<details>
+<summary><b>Qwen4-35B-A3B</b></summary>
+
+| 目录 | 文件 | 大小 | 说明 |
+| :--- | :--- | ---: | :--- |
+| `Qwen4-35B-A3B-xelp/` | `qwen4-35b-a3b-uhd770-w4s.quma` | 17.44 GiB | 主模型推荐冠军版（`.quma` v3：全 0-SLM `W4_SYM_G256` MoE + `W4_SYM_G32` Dense/`lm_head`，运行峰值 `17.19 GiB`） |
+| `Qwen4-35B-A3B-xelp/` | `qwen4-35b-a3b-uhd770-int3.quma` | 13.69 GiB | 主模型紧凑版（`.quma` v3：全 0-SLM `INT3_2P1_G256` MoE + `W4_SYM_G32` Dense/`lm_head`，运行峰值 `13.44 GiB`） |
+| `Qwen4-35B-A3B-DFlash2/` | `dflash-Qwen4-35B-A3B-Q8_0.gguf` | 411 MiB | DFlash2 草稿模型，`Q8_0` GGUF（复用同仓文件，亦支持原生 BF16 `model.safetensors`） |
+| `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE（n-gram embedding）表（复用同仓文件，零 `MapViewOfFile` `QD=16 OVERLAPPED` 异步读取） |
+| *(分词器)* | `tiktoken.model` | 4.83 MiB | Qwen4 官方 BPE 词表（内置解析器直接加载） |
+
+详见 `bundles/manifests/qwen4-35b-a3b-xelp.json`、`bundles/manifests/qwen4-35b-a3b-xelp-int3.json` 与 [`engine/xelp/README.md`](engine/xelp/README.md)。
+
+</details>
+
+</blockquote>
+
+</details>
+
+<!-- 后续新增其他架构平台时，直接在此并列追加折叠块 -->
 
 权重仓库（任选其一，内容相同）：
 
@@ -205,6 +229,12 @@ cmake --build engine/gfx90c/build -j
 # 产物：engine/gfx90c/build/quma-cli（内嵌 107 个零溢出 gfx90c HSACO 内核）
 ```
 
+```cmd
+REM Windows Intel Gen12.2 Xe-LP（UHD Graphics 770）零 SDK Level Zero 引擎（仅需 MSVC 或 MinGW-w64，无需 oneAPI）
+engine\xelp\build.bat
+REM 产物：engine\xelp\build\quma_xelp.exe（静态仅链接 KERNEL32.dll，93/93 核零溢出）
+```
+
 </details>
 
 <details>
@@ -236,8 +266,9 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 
 - **AMD `GFX11xx`（RDNA 3 / 3.5，`gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`）**：核显可用总显存（BIOS 专用 UMA + Windows 共享显存）不少于 **11 GiB**（例如 24 GB / 32 GB 及以上内存机型即使保持 Auto / 512M / 4G UMA 亦可直接运行；16 GB 内存机型仍需在 BIOS 中设置 8 GiB UMA 以达到 ~11.74 GiB 可用显存）；现代 AMD Adrenalin 驱动已内置 WHQL HIP 7 运行时（0 MiB 额外下载），旧版驱动可直接使用 GitHub Release 附带的 Fallback HIP Runtime ZIP（~48 MiB）。
 - **AMD `GFX90C`（GCN 5.1 / Vega 8，Linux `/dev/kfd`）**：Linux 6.12+（当前用户需具备 `/dev/kfd` 与 `/dev/dri/renderD*` 读写权限），推荐 32 GiB 物理内存与 16 GiB BIOS UMA；运行时零 ROCm / HIP / Vulkan 依赖。
+- **Intel `Xe-LP`（Gen12.2 / UHD Graphics 770，Windows 原生 Level Zero CLI）**：Windows 11 x64 与官方 Intel 核显驱动（自动动态加载 `System32\ze_loader.dll` 与隔离进程懒加载 `OpenCL.dll`，零 oneAPI SDK 依赖）；推荐 32 GB 及以上物理内存（`uhd-w4s` 峰值 `17.19 GiB`，`uhd-int3` 紧凑档峰值 `13.44 GiB`）。
 
-<!-- 后续新增 Intel Xe-LP 等平台说明在此追加 -->
+<!-- 后续新增其他平台说明在此追加 -->
 
 <details>
 <summary><b>从源码构建（开发者）</b></summary>
@@ -247,6 +278,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 - Rust stable 工具链（`cargo` / `rustc`，仅编译 `shell/` 时需要）
 - **AMD `GFX11xx` 引擎后端**：带 HIP 与 `clang++` 的 Windows 版 ROCm（实测 ROCm 10.2.0 / AMD clang 24.0.0）
 - **AMD `GFX90C` 引擎后端（Linux）**：GCC 14+ / Clang（C++20）与 CMake 3.20+（已内嵌 107 核 HSACO；仅重编 `.hip` 内核时需要 ROCm Clang）
+- **Intel `Xe-LP` 引擎后端（Windows）**：仅需 MSVC Build Tools 或 MinGW-w64 GCC（C++17，零 Intel oneAPI / OpenCL SDK 依赖）
 
 </details>
 
@@ -272,7 +304,19 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 | **算法题生成 (128t)** | 14.60 tok/s | 16.2 tok/s | 22.5–22.8 tok/s | 33.48 tok/s (`K=4`, `acc=2.82`) | 30.08 tok/s (`K=4`, `acc=2.57`) | **39.14 tok/s** (`K=4`, `acc=3.41`) | **`2.06×–2.68×`** |
 | **中文技术问答 (128t)** | 14.60 tok/s | 16.3 tok/s | 22.5–22.8 tok/s | **25.91 tok/s** (`Chain K=2`, `acc=1.76`) | 25.28 tok/s (`K=4`, `acc=2.12`) | 24.55 tok/s (`K=4`, `acc=2.10`) | **`1.68×–1.77×`** |
 
-<!-- 后续新增 Intel Xe-LP 基准测试小节直接在此并列追加 -->
+### Intel Xe-LP · UHD Graphics 770（Qwen4-35B-A3B，Windows 原生 Level Zero）
+
+测试平台：Intel Core i7-12700 / UHD Graphics 770（`PCI 0x8086:0x4680`，Gen12.2 Xe-LP，32 EU，固定 `128-GRF`，无 XMX/DPAS）/ 64 GB DDR4-3200（冷池物理带宽墙 `42.27 GB/s`）/ Windows 11 x64。以下对比全部源自同一份官方 BF16 主干、同一份 IMatrix、同一份 Unsloth `IQ4_NL` PLE 与同一份 DFlash2 草稿权重，严格单进程串行交替实测（`ctx=4096`，贪心关闭思考，`--verify-spec` 全量逐位一致，同机独显全程 `0 %, 0 MiB`）。
+
+| 任务 / 指标 | `llama.cpp b13852` Vulkan0 核显 (`N=1` / `DF2 n=3`) | `llama.cpp b13852` CPU 12T (`N=1` / `DF2 n=3`) | `Quma-XeLP` `uhd-w4s` 纯 `N=1` | **`Quma-XeLP` `uhd-w4s` + DF2 树 (`N=8`)** | 相对同卡 Vulkan0 / 12 核 CPU 的加速 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **英文代码 `LRUCache`** | PF `18.8/19.6` · DEC `6.50 / 9.94` | PF `95.4/79.4` · DEC `15.26 / 23.59` | PF **`101.2`** · DEC **`17.29`** | PF **`100.4`** · DEC **`43.70`** (`38.10` @768t, `acc=6.10`) | **`4.40×` 核显** / **`1.85×` CPU 12T** |
+| **算法题 `LIS`** | PF `13.6/13.5` · DEC `6.54 / 8.57` | PF `90.6/75.4` · DEC `15.39 / 20.44` | PF `99.3` · DEC `16.75` | PF **`102.2`** · DEC **`27.55`** (`acc=3.56`) | **`3.21×` 核显** / **`1.35×` CPU 12T** |
+| **中文散文（低熵抗负加速）** | PF `8.2/8.6` · DEC `6.29 / 4.17`（`-33.7%`!） | PF `80.9/65.9` · DEC `15.82 / 10.73`（`-32.2%`!） | PF `93.1` · DEC `16.62` | PF **`94.0`** · DEC **`16.63`**（动态 Bypass 零损耗） | **`3.99×` 核显** / **`1.55×` CPU 12T** |
+| **长上下文 `2110t` (`c=128`, 3/3 针)** | PF `43.5/41.9` · DEC `5.49 / 9.28` | PF `80.4/69.6` · DEC `14.28 / 23.55` | PF `99.7` · DEC `16.37` | PF **`110.3`** · DEC **`40.09`** (`acc=6.80`; 8K 下 `41.91`) | **`4.32×` 核显** / **`1.70×` CPU 12T** |
+| **进程峰值内存 (`PeakWS`)** | `30.29 / 30.97 GiB` | `35.96 / 36.42 GiB` | **`16.87 GiB`** | **`17.19 GiB`**（`uhd-int3`: **`13.44 GiB`**） | **内存省 `44.5%` / `52.8%`** |
+
+<!-- 后续新增其他架构基准测试小节直接在此并列追加 -->
 
 ## CLI 参数
 
@@ -321,6 +365,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 
 - **`GFX11xx`（RDNA 3 / 3.5）**：核显可用总显存（BIOS 专用 UMA + Windows 共享显存）须不少于 **11 GiB**（物理内存建议 16 GB 及以上；32 GB / 24 GB 内存机型在 4 GiB 或 Auto/512M UMA 下即可直接运行，16 GB 内存机型需在 BIOS 中设置至少 8 GiB UMA 以达到 ~11.74 GiB 合并显存）；推理时默认单并发队列执行，同一时间请勿运行其他重显存占用程序。
 - **`GFX90C`（GCN 5.1 / Vega 8）**：`0.2.1` 仅提供 Linux `/dev/kfd` 源码 CLI 引擎与转换器（`engine/gfx90c/`）；Windows 启动器、OpenAI 服务壳层与预编译推理包目前仍仅面向 `GFX11xx`。
+- **`Intel Xe-LP`（Gen12.2 / UHD Graphics 770）**：目前提供零 SDK Windows 原生 Level Zero CLI 引擎与离线转换器（`engine/xelp/`）及两档权重清单（`bundles/manifests/qwen4-35b-a3b-xelp.json` 与 `qwen4-35b-a3b-xelp-int3.json`）；Windows 启动器与 OpenAI 服务壳层（`quma_engine.dll`）集成在规划中。
 - **投机解码**：DFlash2 树投机解码仅在贪心解码（`temperature = 0`）时启用；传入 `temperature > 0` 会自动回退到纯 Batch=1 采样。
 
 ## 目录结构
@@ -344,7 +389,8 @@ Quma/
 │   ├── quma_kernels.cuh                  目标模型与投机验证的 HIP kernel
 │   ├── quma_dflash2.cuh                  CLI 版 DFlash2 草稿模型与自适应树调度
 │   ├── quma_engine.cu                    CLI 入口、PLE 读取器与 hipGraph 编排
-│   └── gfx90c/                           AMD GCN 5.1 (Vega 8) 零依赖 Linux /dev/kfd 引擎、107 核 HSACO、转换器与单测
+│   ├── gfx90c/                           AMD GCN 5.1 (Vega 8) 零依赖 Linux /dev/kfd 引擎、107 核 HSACO、转换器与单测
+│   └── xelp/                             Intel Gen12.2 Xe-LP (UHD 770) 零 SDK Windows Level Zero 引擎、93 核零溢出 OpenCL 3.0 与转换器
 ├── shell/                                Rust 零依赖启动器与服务壳层（+crt-static）
 │   ├── Cargo.toml                        Cargo 工作区定义
 │   ├── .cargo/config.toml                Windows MSVC 静态 CRT 配置
@@ -355,6 +401,8 @@ Quma/
 └── bundles/                              逻辑推理包目录、清单与硬件锁定预设
     ├── catalog.json                      硬件 PCI/UMA 匹配规则与中英双语 BIOS 诊断指南
     ├── manifests/qwen4-35b-a3b-gfx11.json内容寻址推理包清单（引擎/运行时/权重/共享资产分离）
+    ├── manifests/qwen4-35b-a3b-xelp.json Intel Gen12.2 Xe-LP 推荐 4-bit（`uhd-w4s`）推理包与权重清单
+    ├── manifests/qwen4-35b-a3b-xelp-int3.json Intel Gen12.2 Xe-LP 紧凑 3-bit（`uhd-int3`）推理包与权重清单
     └── presets/qwen4-35b-a3b-gfx11.json  RDNA 3 / 3.5 8G UMA 锁定最优参数预设
 ```
 

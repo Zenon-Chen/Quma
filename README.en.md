@@ -37,7 +37,7 @@
 | Architecture | Representative CPUs / iGPUs | Status |
 | :--- | :--- | :---: |
 | **AMD RDNA 3 / 3.5 (`GFX11xx`)** | Ryzen 7040 / 8040 / 200 / AI 300 / AI Max (Phoenix Point, Hawk Point, Strix Point, Strix Halo, Krackan Point) | ✅ Supported |
-| **Intel Xe-LP** | 11th / 12th / 13th-gen Core H45 platforms (e.g., i7-12700H) | 🚧 Coming soon |
+| **Intel Xe-LP (Gen12.2)** | 12th / 13th / 14th-gen Core UHD 770 / Iris Xe (e.g., i7-12700, Windows native Level Zero CLI) | ✅ Supported |
 | **AMD GCN 5.1 (Vega, `GFX90C`)** | Ryzen 4000 / 5000 H45 platforms (e.g., R7-5800H, Linux `/dev/kfd`) | ✅ Supported |
 
 > Not sure which iGPU architecture your machine has? Download and run `quma.exe probe` for a 3-second hardware and driver check that automatically matches the optimal build for your platform. We are continuously expanding architecture and model coverage — issues and PRs are welcome.
@@ -92,7 +92,31 @@ The PLE table is reproduced from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingfac
 
 </details>
 
-<!-- Add upcoming architectures (Xe-LP, etc.) as sibling collapsible sections below -->
+<details>
+<summary><b>Intel Xe-LP</b> (Gen12.2 iGPU platforms, e.g., i7-12700 / UHD Graphics 770, Windows native Level Zero CLI)</summary>
+
+<blockquote>
+
+<details>
+<summary><b>Qwen4-35B-A3B</b></summary>
+
+| Folder | File | Size | What it is |
+| :--- | :--- | ---: | :--- |
+| `Qwen4-35B-A3B-xelp/` | `qwen4-35b-a3b-uhd770-w4s.quma` | 17.44 GiB | Champion target model (`.quma` v3: 0-SLM `W4_SYM_G256` MoE + `W4_SYM_G32` Dense/`lm_head`, `17.19 GiB` PeakWS) |
+| `Qwen4-35B-A3B-xelp/` | `qwen4-35b-a3b-uhd770-int3.quma` | 13.69 GiB | Compact target model (`.quma` v3: 0-SLM `INT3_2P1_G256` MoE + `W4_SYM_G32` Dense/`lm_head`, `13.44 GiB` PeakWS) |
+| `Qwen4-35B-A3B-DFlash2/` | `dflash-Qwen4-35B-A3B-Q8_0.gguf` | 411 MiB | DFlash2 drafter, `Q8_0` GGUF (reused; native BF16 `model.safetensors` also supported) |
+| `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE (n-gram embedding) table (reused, zero-`MapViewOfFile` `QD=16 OVERLAPPED` async reads) |
+| *(tokenizer)* | `tiktoken.model` | 4.83 MiB | Canonical Qwen4 BPE vocab (loaded directly by built-in tokenizer) |
+
+See `bundles/manifests/qwen4-35b-a3b-xelp.json`, `bundles/manifests/qwen4-35b-a3b-xelp-int3.json`, and [`engine/xelp/README.md`](engine/xelp/README.md).
+
+</details>
+
+</blockquote>
+
+</details>
+
+<!-- Add upcoming architectures as sibling collapsible sections below -->
 
 Weight repository (either one, same content):
 
@@ -204,6 +228,12 @@ cmake --build engine/gfx90c/build -j
 # Output: engine/gfx90c/build/quma-cli (embeds 107 zero-spill gfx90c HSACO kernels)
 ```
 
+```cmd
+REM Windows Intel Gen12.2 Xe-LP (UHD Graphics 770) zero-SDK Level Zero engine (MSVC or MinGW-w64 only, no oneAPI)
+engine\xelp\build.bat
+REM Output: engine\xelp\build\quma_xelp.exe (static KERNEL32.dll only, 93/93 zero-spill kernels)
+```
+
 </details>
 
 <details>
@@ -235,8 +265,9 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 
 - **AMD `GFX11xx` (RDNA 3 / 3.5 — `gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`)**: Combined GPU-accessible memory (BIOS dedicated UMA + WDDM shared memory) of **11 GiB or more** (24 GB / 32 GB+ RAM laptops work out of the box even with Auto / 512M / 4G UMA; 16 GB RAM machines still require 8 GiB BIOS UMA to reach ~11.74 GiB combined); modern AMD Adrenalin drivers already include WHQL HIP 7 in `System32` (0 MiB extra runtime download), and older drivers work out of the box with the ~48 MiB Fallback HIP Runtime ZIP attached to GitHub Releases.
 - **AMD `GFX90C` (GCN 5.1 / Vega 8, Linux `/dev/kfd`)**: Linux 6.12+ with read/write access to `/dev/kfd` and `/dev/dri/renderD*`, 32 GiB RAM and 16 GiB BIOS UMA recommended; zero ROCm / HIP / Vulkan runtime dependency.
+- **Intel `Xe-LP` (Gen12.2 / UHD Graphics 770, Windows native Level Zero CLI)**: Windows 11 x64 with Intel Graphics Driver (dynamically loads `System32\ze_loader.dll` and isolated-child lazy `OpenCL.dll`, zero oneAPI SDK dependency); `>= 32 GB` RAM recommended (`17.19 GiB` PeakWS for `uhd-w4s`, `13.44 GiB` for compact `uhd-int3`).
 
-<!-- Add platform-specific notes for upcoming Intel Xe-LP backends here -->
+<!-- Add platform-specific notes for upcoming backends here -->
 
 <details>
 <summary><b>Build From Source (Developers)</b></summary>
@@ -246,6 +277,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 - Rust stable toolchain (`cargo` / `rustc`, required only when building `shell/`)
 - **AMD `GFX11xx` engine backend**: ROCm for Windows with HIP and `clang++` (tested with ROCm 10.2.0 and AMD clang 24.0.0)
 - **AMD `GFX90C` engine backend (Linux)**: GCC 14+ / Clang (C++20) and CMake 3.20+ (107-kernel HSACO is pre-embedded; ROCm Clang is only needed to rebuild `.hip` kernels)
+- **Intel `Xe-LP` engine backend (Windows)**: MSVC Build Tools or MinGW-w64 GCC (C++17) only — zero Intel oneAPI / OpenCL SDK required
 
 </details>
 
@@ -271,7 +303,19 @@ Test platform: Ryzen 7 5800H / Radeon Vega 8 (`gfx90c`, 8 CU) / 32 GB DDR4-3200 
 | **Algorithm (128t)** | 14.60 tok/s | 16.2 tok/s | 22.5–22.8 tok/s | 33.48 tok/s (`K=4`, `acc=2.82`) | 30.08 tok/s (`K=4`, `acc=2.57`) | **39.14 tok/s** (`K=4`, `acc=3.41`) | **`2.06×–2.68×`** |
 | **Chinese Q&A (128t)** | 14.60 tok/s | 16.3 tok/s | 22.5–22.8 tok/s | **25.91 tok/s** (`Chain K=2`, `acc=1.76`) | 25.28 tok/s (`K=4`, `acc=2.12`) | 24.55 tok/s (`K=4`, `acc=2.10`) | **`1.68×–1.77×`** |
 
-<!-- Add upcoming Intel Xe-LP benchmark subsections below -->
+### Intel Xe-LP · UHD Graphics 770 (Qwen4-35B-A3B, Windows Native Level Zero)
+
+Test platform: Intel Core i7-12700 / UHD Graphics 770 (`PCI 0x8086:0x4680`, Gen12.2 Xe-LP, 32 EU, fixed `128-GRF`, zero XMX/DPAS) / 64 GB DDR4-3200 (`42.27 GB/s` cold-pool ceiling) / Windows 11 x64. All compared models were quantized from the exact same official BF16 checkpoint, IMatrix, `IQ4_NL` PLE, and DFlash2 drafter; strictly serial single-process alternating runs (`ctx=4096`, greedy, `--no-think`, bit-exact under `--verify-spec`, co-installed dGPU `0 %, 0 MiB`).
+
+| Workload | `llama.cpp b13852` Vulkan0 iGPU (`N=1` / `DF2 n=3`) | `llama.cpp b13852` CPU 12T (`N=1` / `DF2 n=3`) | `Quma-XeLP` `uhd-w4s` Pure `N=1` | **`Quma-XeLP` `uhd-w4s` + DF2 Tree (`N=8`)** | Speedup vs Vulkan0 / CPU 12T |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **EN Code `LRUCache`** | PF `18.8/19.6` · DEC `6.50 / 9.94` | PF `95.4/79.4` · DEC `15.26 / 23.59` | PF **`101.2`** · DEC **`17.29`** | PF **`100.4`** · DEC **`43.70`** (`38.10` @768t, `acc=6.10`) | **`4.40×` iGPU** / **`1.85×` CPU 12T** |
+| **Algorithm `LIS`** | PF `13.6/13.5` · DEC `6.54 / 8.57` | PF `90.6/75.4` · DEC `15.39 / 20.44` | PF `99.3` · DEC `16.75` | PF **`102.2`** · DEC **`27.55`** (`acc=3.56`) | **`3.21×` iGPU** / **`1.35×` CPU 12T** |
+| **ZH Prose (Low-Entropy)** | PF `8.2/8.6` · DEC `6.29 / 4.17` (`-33.7%`!) | PF `80.9/65.9` · DEC `15.82 / 10.73` (`-32.2%`!) | PF `93.1` · DEC `16.62` | PF **`94.0`** · DEC **`16.63`** (dynamic bypass, `0%` loss) | **`3.99×` iGPU** / **`1.55×` CPU 12T** |
+| **Long Context `2110t` (`c=128`, 3/3)** | PF `43.5/41.9` · DEC `5.49 / 9.28` | PF `80.4/69.6` · DEC `14.28 / 23.55` | PF `99.7` · DEC `16.37` | PF **`110.3`** · DEC **`40.09`** (`acc=6.80`; `41.91` @8K) | **`4.32×` iGPU** / **`1.70×` CPU 12T** |
+| **Peak Working Set (`PeakWS`)** | `30.29 / 30.97 GiB` | `35.96 / 36.42 GiB` | **`16.87 GiB`** | **`17.19 GiB`** (`uhd-int3`: **`13.44 GiB`**) | **`-44.5%` / `-52.8%` RAM** |
+
+<!-- Add upcoming benchmark subsections below -->
 
 ## CLI Reference
 
@@ -320,6 +364,7 @@ Test platform: Ryzen 7 5800H / Radeon Vega 8 (`gfx90c`, 8 CU) / 32 GB DDR4-3200 
 
 - **`GFX11xx` (RDNA 3 / 3.5)**: The APU must expose at least **11 GiB** of combined GPU-accessible memory (`DedicatedVideoMemory + SharedSystemMemory`, with `>= 16 GB` physical RAM recommended; 24 GB / 32 GB+ RAM machines work even with 4 GiB or Auto/512M UMA, whereas 16 GB RAM machines still require 8 GiB BIOS UMA to reach ~11.74 GiB combined). Inference runs strictly single-flight — avoid running other heavy GPU workloads concurrently.
 - **`GFX90C` (GCN 5.1 / Vega 8)**: `0.2.1` provides the Linux `/dev/kfd` source-built CLI engine and converters (`engine/gfx90c/`); the Windows launcher, OpenAI service shell, and pre-built bundles remain `GFX11xx`-only.
+- **`Intel Xe-LP` (Gen12.2 / UHD Graphics 770)**: Currently provides the zero-SDK native Windows Level Zero CLI engine and offline converter (`engine/xelp/`) plus weight manifests (`bundles/manifests/qwen4-35b-a3b-xelp.json` and `qwen4-35b-a3b-xelp-int3.json`); Windows launcher and OpenAI service shell (`quma_engine.dll`) integration is planned.
 - **Speculative decoding**: DFlash2 tree speculative decoding applies to greedy decoding (`temperature = 0`); `temperature > 0` falls back to pure batch-1 sampling.
 
 ## Directory Layout
@@ -343,7 +388,8 @@ Quma/
 │   ├── quma_kernels.cuh                  HIP kernels for the target model and speculative verify path
 │   ├── quma_dflash2.cuh                  CLI DFlash2 drafter and adaptive tree scheduler
 │   ├── quma_engine.cu                    CLI entry point, PLE reader, and hipGraph orchestration
-│   └── gfx90c/                           AMD GCN 5.1 (Vega 8) zero-dep Linux /dev/kfd engine, 107-kernel HSACO, converters & tests
+│   ├── gfx90c/                           AMD GCN 5.1 (Vega 8) zero-dep Linux /dev/kfd engine, 107-kernel HSACO, converters & tests
+│   └── xelp/                             Intel Gen12.2 Xe-LP (UHD 770) zero-SDK Windows Level Zero engine, 93 zero-spill OpenCL 3.0 kernels & converter
 ├── shell/                                Zero-dependency Rust Launcher & Service Shell (+crt-static)
 │   ├── Cargo.toml                        Cargo workspace manifest
 │   ├── .cargo/config.toml                Windows MSVC static CRT config
@@ -354,6 +400,8 @@ Quma/
 └── bundles/                              Logical inference bundle catalog, manifests, and locked presets
     ├── catalog.json                      Hardware PCI/UMA match rules and bilingual BIOS UMA diagnostics
     ├── manifests/qwen4-35b-a3b-gfx11.jsonContent-addressed bundle manifest (engine/runtime/weights/shared)
+    ├── manifests/qwen4-35b-a3b-xelp.json Intel Gen12.2 Xe-LP champion 4-bit (`uhd-w4s`) bundle manifest
+    ├── manifests/qwen4-35b-a3b-xelp-int3.json Intel Gen12.2 Xe-LP compact 3-bit (`uhd-int3`) bundle manifest
     └── presets/qwen4-35b-a3b-gfx11.json  Hardware-locked optimal parameters for RDNA 3 / 3.5 8G UMA
 ```
 

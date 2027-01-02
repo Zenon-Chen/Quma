@@ -2,6 +2,26 @@
 
 本文件记录 Quma 的版本发布与变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+### 中文
+
+- **新增 Intel Gen12.2 Xe-LP（UHD Graphics 770）零 SDK Windows 原生 Level Zero 推理引擎（`engine/xelp/`）**：
+  - 单文件纯 C++17 可执行程序（`engine\xelp\build.bat`，支持 MSVC `/W4 /WX` 与 MinGW-w64），`dumpbin /dependents` 严格仅静态依赖 `KERNEL32.dll`；动态加载 `System32\ze_loader.dll`，并在 ZEBin 缓存未命中时通过隔离编译子进程懒加载 `OpenCL.dll`，零 oneAPI SDK 依赖、零 IGC 常驻内存。
+  - 针对 Gen12.2 固定 `128-GRF × 32 B`、无 XMX/DPAS 的微架构硬限，打造 93 个零溢出 OpenCL 3.0 内核（`.ze_info v1.58` 强门禁 `0 B spill / 0 B priv / GRF <= 128 / SLM <= 16 KiB / DPAS = 0`）及原生零 SLM 纯位运算 SIMD8 DP4A `.quma` v3 格式：`uhd-w4s`（`W4_SYM_G256` MoE + `W4_SYM_G32` Dense/`lm_head`，`17.44 GiB`）与紧凑版 `uhd-int3`（`INT3_2P1_G256`，`13.69 GiB`），附带纯 NumPy 流式转换器 `convert_bf16_to_quma_uhd770.py`。
+  - 集成 18 条静态不可变 `IN_ORDER` Level Zero 命令列、PR #5 4 步延迟 GDN 秩一写回（`+0 B` 显存）、融合 `gate+up` / `2xM` 128 行 MoE 内核、8-tok 瓦片在线 Softmax GQA Split-KV（`--ctx` 最高 `32768`）、零 `MapViewOfFile` `QD=16 OVERLAPPED` PLE 异步直读、PR #12 动态比值自校准 `N=1` Bypass，以及 Issue #14 防复读惩罚与无损 SpecInfer 残差拒绝采样（`--verify-spec` 全量逐位一致）。
+  - 实测（i7-12700 / UHD Graphics 770 32 EU / 64 GB DDR4-3200，Qwen4-35B-A3B，同源对比 `llama.cpp b13852`）：英文代码 **`43.70 tok/s`**（`4.40×` 同卡 Vulkan0 / `1.85×` CPU 12T）、`2110 tok` 长上下文 Prefill **`110.3 tok/s`** / Spec **`40.09 tok/s`**（`--ctx 8192` 下 `41.91 tok/s`）、纯 `N=1` **`17.29 tok/s`**，进程峰值内存仅 **`17.19 GiB`**（`uhd-int3` 仅 **`13.44 GiB`**），较 `llama.cpp` 节省 `44.5%–52.8%`。
+  - 同步新增权重清单 `bundles/manifests/qwen4-35b-a3b-xelp.json` 与 `qwen4-35b-a3b-xelp-int3.json`，并更新 `bundles/catalog.json`、`README.md` 与 `README.en.md`；既有 AMD `GFX11xx` / `GFX90C` 引擎与 Rust 壳层零改动。
+
+### English
+
+- **Added Zero-SDK Windows Native Level Zero Engine for Intel Gen12.2 Xe-LP / UHD Graphics 770 (`engine/xelp/`)**:
+  - Single-binary C++17 CLI (`engine\xelp\build.bat`, MSVC `/W4 /WX` & MinGW-w64) linking strictly `KERNEL32.dll`; dynamically loads `System32\ze_loader.dll` and isolates lazy `OpenCL.dll` IGC compilation in a child process on ZEBin cache miss (zero oneAPI SDK, zero steady-state IGC RSS).
+  - Purpose-built for Gen12.2's fixed `128-GRF x 32 B` and zero-XMX/DPAS constraints: 93/93 OpenCL 3.0 kernels fail-closed audited via `.ze_info v1.58` (`0 B spill / 0 B priv / GRF <= 128 / SLM <= 16 KiB / DPAS = 0`) and native zero-SLM bitwise SIMD8 DP4A `.quma` v3 formats (`uhd-w4s` `17.44 GiB` and compact `uhd-int3` `13.69 GiB`) with a NumPy-only streaming converter (`convert_bf16_to_quma_uhd770.py`).
+  - Features static immutable `IN_ORDER` Level Zero command lists, PR #5 4-step deferred GDN writeback (`+0 B` VRAM), fused `gate+up` & `2xM` MoE kernels, 8-tok online-softmax GQA Split-KV (up to `--ctx 32768`), zero-`MapViewOfFile` `QD=16 OVERLAPPED` PLE reads, PR #12 dynamic ratio-calibrated `N=1` bypass, and Issue #14 anti-repeat penalty + lossless SpecInfer rejection sampling (100% bit-exact under `--verify-spec`).
+  - Verified on i7-12700 / UHD Graphics 770 (32 EU, 64 GB DDR4-3200, Qwen4-35B-A3B vs same-source `llama.cpp b13852`): **`43.70 tok/s`** EN code (`4.40x` Vulkan0 iGPU / `1.85x` CPU 12T), **`110.3 tok/s`** prefill & **`40.09 tok/s`** spec at `2110t` (`41.91 tok/s` at 8K), **`17.29 tok/s`** pure `N=1`, and **`17.19 GiB`** PeakWS (`13.44 GiB` for `uhd-int3`, `-44.5%` to `-52.8%` RAM vs `llama.cpp`).
+  - Added `bundles/manifests/qwen4-35b-a3b-xelp.json`, `qwen4-35b-a3b-xelp-int3.json`, and `bundles/catalog.json` entries; all existing AMD `GFX11xx` / `GFX90C` engine and Rust shell files remain untouched.
+
 ## [0.2.3] - 2026-12-29
 
 合入 `gfx1150`（Radeon 890M）批量内存优化与共享校验版 PLE 读取器（PR #5），原生支持最高 **256K（`262144`）** 长上下文（修复 #4），并全面收口服务壳层用户参数（默认锁定 `temperature = 0` 保障 DFlash2 满血加速）。

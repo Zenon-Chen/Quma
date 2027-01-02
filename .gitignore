@@ -1,6 +1,8 @@
 # Build output
 engine/quma-cli.exe
 engine/gfx90c/build/
+engine/xelp/build/
+xelp_cache/
 shell/target/
 *.exe
 *.dll
