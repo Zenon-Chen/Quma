@@ -14,7 +14,7 @@ Zero-dependency, driver-level C++17 / Level Zero / OpenCL 3.0 inference engine f
   - MoE GU `L0..25` (`dtype=24`): `VQ4D-S8` 16-lane Xe2 SoA (`9.99 dB` vs `9.37 dB` 4A).
   - MoE GU `L26..39` & MoE DN `L0..39` (`dtype=25`): `VQ4D-S10` 16-lane Xe2 SoA Option A `4+1` zero-cross-word packing (`12.80-12.81 dB`, `+3.45 dB` deep GU / `+1.76 dB` DN, and **`1.42x` faster MoE DN** than Base-5).
 - **Static Immutable Level Zero Graph Replay**: Pre-recorded closed `IN_ORDER` (`0x8`) command lists (`cl_decode1`, `cl_decode1_df2`, `cl_verify[1..8]`, `cl_commit`, `cl_draft[1..7]`, plus immutable `cl_prefill_full` for `N=64/128` prefill with double-buffered overlapped CPU `tok_embd` + NVMe QD=16 PLE prefetch) + `512 B` pinned USM Host `Xe2StepMeta` + `19.2 MHz` hardware X-Ray timestamps.
-- **Lossless Tree Speculative Decoding + Low-Acceptance `N=1` Bypass**: Heavy-Light DFS zero-snapshot GDN tree recurrence, circular `SWA=2048` clobber-free DFlash2 KV ring, overlapped Win32 `OVERLAPPED` NVMe QD=16 PLE prefetch, and unbiased low-acceptance `N=1` bypass (`cl_decode1_df2`).
+- **Lossless Tree Speculative Decoding + Exact Sampling & Penalties**: Heavy-Light DFS zero-snapshot GDN tree recurrence, circular `SWA=2048` clobber-free DFlash2 KV ring, overlapped Win32 `OVERLAPPED` NVMe QD=16 PLE prefetch, unbiased low-acceptance `N=1` bypass (`cl_decode1_df2`), and exact deterministic-tree speculative sampling (`--temp`, `--top-p`, `--top-k`, `--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`, `--seed`) with on-demand single-node `d_logits[cur]` host reads (zero OpenCL kernel changes, `159/159` `0 B` spill preserved, zero overhead on `--temp 0` greedy fast path).
 - **Pure 7-Bit ASCII + Native UTF-8 Windows CLI**: Custom `KERNEL32.dll`-only `GetCommandLineW()` -> UTF-8 argument parser (no `SHELL32.dll`) handles multilingual prompts cleanly on non-UTF-8 Windows locales.
 
 ## Build (Zero External GPU SDKs)
@@ -81,11 +81,14 @@ REM 1. Built-in synthetic self-gates (P1 & P2, < 1.5 GiB VRAM, no real weights n
 engine\xe2\build\quma_xe2.exe --synthetic-gate
 engine\xe2\build\quma_xe2.exe --synthetic-gate --synthetic-p2
 
-REM 2. Real-model bit-exact determinism & speculative greedy parity gates
+REM 2. Real-model bit-exact determinism & speculative parity gates (greedy & sampling)
 engine\xe2\build\quma_xe2.exe -m qwen4-35b-a3b-xe2-p2-deep14.quma --ple Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft dflash-Qwen4-35B-A3B-Q8_0.gguf --tokenizer tiktoken.model --debug-det --verify-spec -n 64
+engine\xe2\build\quma_xe2.exe -m qwen4-35b-a3b-xe2-p2-deep14.quma --ple Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft dflash-Qwen4-35B-A3B-Q8_0.gguf --tokenizer tiktoken.model --verify-spec --temp 0.7 --top-p 0.80 --top-k 20 --presence-penalty 1.5 --seed 42 -n 64
 
 REM 3. Single-prompt chat generation (ctx=4096, N=128 XMX prefill, adaptive DFlash2 tree)
-engine\xe2\build\quma_xe2.exe -m qwen4-35b-a3b-xe2-p2-deep14.quma --ple Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft dflash-Qwen4-35B-A3B-Q8_0.gguf --tokenizer tiktoken.model --ctx 4096 --prefill-chunk 128 --chat -p "Write an O(1) LRUCache in Python." -n 512
+REM    Qwen4 Thinking preset     : --temp 1.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0
+REM    Qwen4 Non-Thinking preset : --no-think --temp 0.7 --top-p 0.80 --top-k 20 --presence-penalty 1.5
+engine\xe2\build\quma_xe2.exe -m qwen4-35b-a3b-xe2-p2-deep14.quma --ple Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft dflash-Qwen4-35B-A3B-Q8_0.gguf --tokenizer tiktoken.model --ctx 4096 --prefill-chunk 128 --chat --temp 1.0 --top-p 0.95 --top-k 20 -p "Write an O(1) LRUCache in Python." -n 512
 
 REM 4. Pure N=1 decode (no drafter) or 19.2 MHz hardware X-Ray profiling
 engine\xe2\build\quma_xe2.exe -m qwen4-35b-a3b-xe2-p2-deep14.quma --ple Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --tokenizer tiktoken.model --no-spec --xray -n 128
@@ -123,9 +126,11 @@ All measurements are strictly serial on Intel Core Ultra 7 258V / Arc 140V (`32 
 - `src/quma_xe2_types.h` -- Shared `Xe2StepMeta` (`512 B`), `.qz4` v1/v2 header (`QZEN4V1\0`), quantized weight/state/scratch descriptors.
 - `src/quma_xe2_loader.h` -- `.qz4` v1/v2 loader, load-time transposes, overlapped NVMe QD=16 PLE reader, DFlash2 GGUF/BF16 loader.
 - `src/quma_xe2_tree.h` -- Heavy-Light DFS bytecode emitter, CPU `MapViewOfFile` selector, calibrated tree builder, adaptive budget + low-acc `N=1` bypass.
+- `src/quma_xe2_sampling.h` -- Deterministic SplitMix64 PRNG, per-request penalty state (`rep_pen` -> `-presence` -> `-frequency * cnt`), host logits sampler, and on-demand exact deterministic-tree speculative sampling walk.
 - `src/quma_xe2_tokenizer.h` -- Standalone Tiktoken + GGUF tokenizer & Qwen4 chat template.
 - `src/quma_xe2_engine.h` -- Full 40L + 5L DFlash2 static command-list orchestrator, `N=64/128` prefill pipeline, & `--synthetic-gate`/`--synthetic-p2`/`--debug-det`/`--verify-spec` suites.
 - `src/main.cpp` -- Pure-`KERNEL32.dll` UTF-8 Windows CLI entry point.
+- `tests/test_xe2_sampling.cpp` -- Standalone C++17 host unit tests for penalty math, path-incremental tree penalties, multi-branch tree + bypass vs `N=1` parity (`first_diff = -1`), and Monte Carlo distribution unbiasedness.
 - `kernels/xe2_k_{dense,moe,gdn,gqa,misc,dflash2}.cl` -- Hand-tuned OpenCL 3.0 Xe2 kernels (`106` `128-GRF` + `53` `256-GRF` = `159/159` `0 B` spill).
 - `tools/convert_bf16_to_qz4_p2.py` & `tools/gaussian_codebooks.json` -- Standalone BF16 -> `.qz4` v2 (`P2-Deep14-Strict11`) quantizer & Gaussian VQ4D codebooks.
 - `tools/convert_bf16_to_qz4.py` -- Legacy BF16 -> `.qz4` v1 (`P1`) quantizer.

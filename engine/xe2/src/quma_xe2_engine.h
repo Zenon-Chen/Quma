@@ -23,6 +23,7 @@
 #include "quma_xe2_loader.h"
 #include "quma_xe2_tokenizer.h"
 #include "quma_xe2_tree.h"
+#include "quma_xe2_sampling.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -67,6 +68,7 @@ struct Xe2EngineConfig {
     bool    moe_dn_m8        = true;  // R2-3 mod_128grf single-pass M=8 Base-5 MoE DN for N=5..8
     bool    flash_gqa        = true;  // PF-3 mod_256grf XMX FP16 DPAS FlashAttention-2 Prefill (N>=16)
     bool    synthetic_p2     = false; // P2-1 test P2-Deep14 (LM4 + VQ4D-S8 + VQ4D-S10) in --synthetic-gate
+    Xe2SamplingParams sampling{};     // Sampling & per-request penalty config (default: temp=0 pure greedy)
 };
 
 struct Xe2XRaySummary {
@@ -333,6 +335,9 @@ struct QumaXe2Engine {
     float   * h_embd_pin        = nullptr; // Alias to h_embd_pin_buf[0]
     float   * h_ple_pin         = nullptr; // Alias to h_ple_pin_buf[0]
     int32_t * h_top1_pin        = nullptr; // [max_n]
+    float   * h_logits_pin      = nullptr; // [vocab_size] single-row pinned USM Host staging (0 GPU VRAM!)
+    size_t    h_logits_pin_cap  = 0;
+    std::vector<std::pair<float, int32_t>> sample_cands;
     float   * h_df2_embd  = nullptr; // [8, 2048]
     int32_t * h_df2_ids   = nullptr; // [7, 16]
     float   * h_df2_vals  = nullptr; // [7, 16]
@@ -651,12 +656,14 @@ struct QumaXe2Engine {
         h_embd_pin        = h_embd_pin_buf[0];
         h_ple_pin         = h_ple_pin_buf[0];
         h_top1_pin        = (int32_t *) rt.alloc.alloc_host_pinned((size_t) cfg.max_n * 4,        "h_top1_pin");
+        h_logits_pin_cap  = 248320ULL;
+        h_logits_pin      = (float   *) rt.alloc.alloc_host_pinned(h_logits_pin_cap * 4,          "h_logits_pin");
         h_df2_embd        = (float   *) rt.alloc.alloc_host_pinned(8ULL * 2048 * 4,               "h_df2_embd");
         h_df2_ids         = (int32_t *) rt.alloc.alloc_host_pinned(7ULL * 16 * 4,                 "h_df2_ids");
         h_df2_vals        = (float   *) rt.alloc.alloc_host_pinned(7ULL * 16 * 4,                 "h_df2_vals");
         h_df2_gate        = (float   *) rt.alloc.alloc_host_pinned(7ULL * 256 * 4,                "h_df2_gate");
         return h_embd_pin_buf[0] && h_embd_pin_buf[1] && h_ple_pin_buf[0] && h_ple_pin_buf[1] &&
-               h_top1_pin && h_df2_embd && h_df2_ids && h_df2_vals && h_df2_gate;
+               h_top1_pin && h_logits_pin && h_df2_embd && h_df2_ids && h_df2_vals && h_df2_gate;
     }
 
     // ------------------------------------------------------------------------
@@ -1811,8 +1818,8 @@ struct QumaXe2Engine {
 
     // R2-Final low-acceptance N=1 bypass step: mutating 40L N=1 + N=1 DFlash2 SWA tap inject
     // Keeps df2_kv_ctx == kv_len (0 KV/RoPE holes on re-probe!) & 100% lossless first_diff = -1!
-    int32_t decode_one_with_df2_inject(int32_t tok_id) {
-        if (!has_df2) return decode_one(tok_id);
+    int32_t decode_one_with_df2_inject(int32_t tok_id, float * out_logits_opt = nullptr) {
+        if (!has_df2) return decode_one(tok_id, out_logits_opt);
         const bool want_skv = (spec.kv_len >= 2048);
         ensure_decode1_df2_cmdlist(want_skv);
         read_embd_row(tok_id, h_embd_pin);
@@ -1832,13 +1839,109 @@ struct QumaXe2Engine {
         rt.wait_and_reset_fence();
 
         rt.copy_sync(h_top1_pin, target.scratch.d_top1, 4);
+        if (out_logits_opt) {
+            rt.copy_sync(out_logits_opt, target.scratch.d_logits, (size_t) target.weights.hdr.vocab_size * 4);
+        }
 
         last_tok[0] = last_tok[1];
         last_tok[1] = tok_id;
         spec.kv_len     += 1;
         spec.df2_kv_ctx += 1;
-        spec.update_draft_vocab(h_top1_pin[0]);
+        if (!out_logits_opt) {
+            spec.update_draft_vocab(h_top1_pin[0]);
+        }
         return h_top1_pin[0];
+    }
+
+    // Ensure pinned host staging holds a single vocab row (0 GPU VRAM)
+    float * ensure_logits_pin(size_t vocab_size) {
+        if (vocab_size > h_logits_pin_cap) {
+            if (h_logits_pin) rt.alloc.free_ptr(h_logits_pin);
+            h_logits_pin     = (float *) rt.alloc.alloc_host_pinned(vocab_size * 4, "h_logits_pin");
+            h_logits_pin_cap = h_logits_pin ? vocab_size : 0;
+        }
+        return h_logits_pin;
+    }
+
+    // Copy a single node's logits row d_logits[row_idx] on demand via cl_copy
+    float * copy_logits_row_pinned(int32_t row_idx, size_t vocab_size) {
+        if (row_idx < 0 || row_idx >= XE2_MAX_VERIFY_N || vocab_size == 0) return nullptr;
+        float * dst = ensure_logits_pin(vocab_size);
+        if (!dst) return nullptr;
+        const float * src = target.scratch.d_logits + (size_t) row_idx * vocab_size;
+        return rt.copy_sync(dst, src, vocab_size * sizeof(float)) ? dst : nullptr;
+    }
+
+    // Prefill + first generated token selection (penalties NEVER apply to prompt tokens;
+    // temperature <= 0 skips d_logits D2H completely!)
+    int32_t prefill_sample(const int32_t * prompt, int32_t n_prompt,
+                           const Xe2SamplingParams & sp, Xe2Rng & rng, Xe2PenaltyState & pen,
+                           double * out_ms = nullptr) {
+        const int32_t vocab = (int32_t) target.weights.hdr.vocab_size;
+        pen.init(vocab);
+        int32_t first_tok = 0;
+        if (sp.temperature <= 0.0f) {
+            // Penalty state is empty before the first generated token, so GPU argmax is exact!
+            first_tok = prefill(prompt, n_prompt, out_ms, nullptr);
+        } else {
+            float * h_log = ensure_logits_pin((size_t) vocab);
+            (void) prefill(prompt, n_prompt, out_ms, h_log);
+            first_tok = xe2_sample_logits_inplace(h_log, vocab, sp, nullptr, rng, sample_cands);
+        }
+        pen.add(first_tok);
+        return first_tok;
+    }
+
+    // Pure N=1 decode + penalty/sampling (pure greedy walks original 0-overhead d_top1 fast path!)
+    int32_t decode_one_sample(int32_t tok_id, const Xe2SamplingParams & sp,
+                              Xe2Rng & rng, Xe2PenaltyState & pen,
+                              Xe2XRaySummary * xray_out = nullptr) {
+        if (sp.is_pure_greedy()) {
+            return decode_one(tok_id, nullptr, xray_out);
+        }
+        const int32_t vocab = (int32_t) target.weights.hdr.vocab_size;
+        float * h_log = ensure_logits_pin((size_t) vocab);
+        (void) decode_one(tok_id, h_log, xray_out);
+        const int32_t next_tok = xe2_sample_logits_inplace(h_log, vocab, sp, &pen, rng, sample_cands);
+        pen.add(next_tok);
+        return next_tok;
+    }
+
+    // Low-acceptance N=1 bypass step sharing the exact same rng, pen, and sampler as N=1 / Tree!
+    int32_t decode_one_with_df2_inject_sample(int32_t tok_id, const Xe2SamplingParams & sp,
+                                              Xe2Rng & rng, Xe2PenaltyState & pen) {
+        if (sp.is_pure_greedy()) {
+            return decode_one_with_df2_inject(tok_id, nullptr);
+        }
+        const int32_t vocab = (int32_t) target.weights.hdr.vocab_size;
+        float * h_log = ensure_logits_pin((size_t) vocab);
+        (void) decode_one_with_df2_inject(tok_id, h_log);
+        const int32_t next_tok = xe2_sample_logits_inplace(h_log, vocab, sp, &pen, rng, sample_cands);
+        pen.add(next_tok);
+        spec.update_draft_vocab(next_tok);
+        return next_tok;
+    }
+
+    // Verify speculative tree + exact acceptance walk:
+    //   - Pure greedy (temp<=0 && no penalties): 0-overhead d_top1 fast path (0 d_logits D2H!)
+    //   - Sampling or penalties active: on-demand single-node d_logits[cur] D2H + exact
+    //     path-incremental penalty & SplitMix64 deterministic tree sampling (159/159 0-spill intact!)
+    bool verify_and_accept_tree(const Xe2DraftTree & tree, const Xe2SamplingParams & sp,
+                                Xe2Rng & rng, Xe2PenaltyState & pen,
+                                int32_t max_emit_tokens, Xe2AcceptResult & out_acc,
+                                Xe2XRaySummary * xray_out = nullptr) {
+        int32_t top1[16] = {};
+        verify_tree(tree, top1, nullptr, xray_out);
+        if (sp.is_pure_greedy()) {
+            return xe2_extract_accept_path(tree, top1, max_emit_tokens,
+                                           spec.cfg.eos_id, spec.cfg.pad_id, out_acc);
+        }
+        const int32_t vocab = (int32_t) target.weights.hdr.vocab_size;
+        return xe2_sample_accept_path(
+            tree, vocab,
+            [&](int32_t node_idx) -> float * { return copy_logits_row_pinned(node_idx, (size_t) vocab); },
+            sp, pen, rng, sample_cands, max_emit_tokens,
+            spec.cfg.eos_id, spec.cfg.pad_id, out_acc);
     }
 
     // Speculative Tree Verify (non-mutating cl_verify[N])
@@ -2696,26 +2799,37 @@ struct QumaXe2Engine {
             std::fprintf(stderr, "[Quma-Xe2] --verify-spec requires a prompt and DFlash2 draft model (--draft)\n");
             return false;
         }
-        std::printf("\n[Quma-Xe2] === --verify-spec (100%% Lossless Greedy Parity: Spec vs Pure N=1, n=%d) ===\n", n_gen);
+        const uint64_t eff_seed = Xe2Rng::resolve_seed(cfg.sampling.seed);
+        const Xe2SamplingParams & sp = cfg.sampling;
+        std::printf("\n[Quma-Xe2] === --verify-spec (100%% Lossless %s Parity: Spec vs Pure N=1, n=%d | "
+                    "temp=%.2f top_p=%.2f top_k=%d pres=%.2f freq=%.2f rep=%.2f seed=%llu) ===\n",
+                    sp.is_pure_greedy() ? "Greedy" : "Sampling/Penalty",
+                    n_gen, sp.temperature, sp.top_p, sp.top_k,
+                    sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty,
+                    (unsigned long long) eff_seed);
 
         // 1. Pure N=1 golden reference
         std::vector<int32_t> gold_toks;
         gold_toks.reserve((size_t) n_gen);
+        Xe2Rng          rng_gold(eff_seed);
+        Xe2PenaltyState pen_gold;
         reset_state();
-        int32_t cur = prefill(prompt.data(), (int32_t) prompt.size());
+        int32_t cur = prefill_sample(prompt.data(), (int32_t) prompt.size(), sp, rng_gold, pen_gold);
         gold_toks.push_back(cur);
         auto t0_g = std::chrono::steady_clock::now();
-        while ((int32_t) gold_toks.size() < n_gen && !tok.is_eog(cur)) {
-            cur = decode_one(cur);
+        while ((int32_t) gold_toks.size() < n_gen && !tok.is_eog(cur) && spec.kv_len < cfg.max_ctx - 1) {
+            cur = decode_one_sample(cur, sp, rng_gold, pen_gold);
             gold_toks.push_back(cur);
         }
         const double gold_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_g).count();
 
-        // 2. Full DFlash2 Speculative Tree run
+        // 2. Full DFlash2 Speculative Tree run (sharing identical eff_seed & penalty math!)
         std::vector<int32_t> spec_toks;
         spec_toks.reserve((size_t) n_gen);
+        Xe2Rng          rng_spec(eff_seed);
+        Xe2PenaltyState pen_spec;
         reset_state();
-        int32_t first_tok = prefill(prompt.data(), (int32_t) prompt.size());
+        int32_t first_tok = prefill_sample(prompt.data(), (int32_t) prompt.size(), sp, rng_spec, pen_spec);
         spec.init_after_prefill(prompt.data(), prompt.size(), first_tok);
         spec_toks.push_back(first_tok);
 
@@ -2728,7 +2842,7 @@ struct QumaXe2Engine {
             bool has_tree = false;
             while ((int32_t) spec_toks.size() < n_gen && spec.kv_len < cfg.max_ctx - 1) {
                 if (spec.should_bypass_spec()) {
-                    anchor_tok = decode_one_with_df2_inject(anchor_tok);
+                    anchor_tok = decode_one_with_df2_inject_sample(anchor_tok, sp, rng_spec, pen_spec);
                     spec.on_bypass_step();
                     spec_toks.push_back(anchor_tok);
                     ++n_rounds;
@@ -2744,11 +2858,10 @@ struct QumaXe2Engine {
                     has_tree = true;
                 }
                 if (spec.kv_len + cur_tree.N > cfg.max_ctx) break;
-                int32_t top1[16] = {};
-                verify_tree(cur_tree, top1);
                 Xe2AcceptResult acc{};
-                const int32_t rem = n_gen - (int32_t) spec_toks.size();
-                xe2_extract_accept_path(cur_tree, top1, rem, spec.cfg.eos_id, spec.cfg.pad_id, acc);
+                const int32_t rem = std::min<int32_t>(n_gen - (int32_t) spec_toks.size(),
+                                                      cfg.max_ctx - spec.kv_len - 1);
+                verify_and_accept_tree(cur_tree, sp, rng_spec, pen_spec, rem, acc);
                 for (int i = 0; i < acc.n_emitted; ++i) spec_toks.push_back(acc.emitted_tokens[i]);
                 ++n_rounds;
                 tot_acc += acc.valid_acc;
