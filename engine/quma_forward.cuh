@@ -42,29 +42,30 @@ inline void run_gdn(Core & e, const Layer & lw, int N, int gi, bool tree_verify,
                      e.d_xlo4, e.d_xhi4, e.d_xds, e.d_qkvz, 12288, 2048, N);
     }
     if (tree_verify) {
-        e.plan.gate(e.stream, lw.gdn_ba, e.d_mixed, e.d_gdn_ba_save[gi], 64, N);
-        k_quma_gdn_conv_silu_tree<<<32, 256, 0, e.stream>>>(
-            e.d_qkvz, lw.gdn_conv1d, e.d_gdn_conv[gi], e.d_gdn_conv_save[gi], e.d_gdn_qkv_save[gi], e.d_parent, N);
+        e.plan.gate_ba(e.stream, lw.gdn_ba, e.d_mixed, lw.gdn_a, lw.gdn_dt_bias, e.d_gdn_ba_save[gi], N);
+        k_quma_gdn_conv_silu_tree_norm_alg4<<<64, 128, 0, e.stream>>>(
+            e.d_qkvz, lw.gdn_conv1d, e.d_gdn_conv[gi], e.d_gdn_conv_save[gi], e.d_gdn_qkv_save[gi],
+            e.d_parent, N, e.hdr.rms_eps);
         if (N <= 6) {
-            k_quma_gdn_recurrence_tree<1><<<dim3(32, 16), 64, 0, e.stream>>>(
-                e.d_gdn_conv_save[gi], e.d_gdn_ba_save[gi], lw.gdn_a, lw.gdn_dt_bias, e.d_gdn_ssm[gi], e.d_attn_tmp,
-                e.d_dfs_ops, e.d_dfs_n_ops, e.hdr.rms_eps);
+            k_quma_gdn_recurrence_tree_alg4<1><<<dim3(32, 16), 64, 0, e.stream>>>(
+                e.d_gdn_conv_save[gi], e.d_gdn_ba_save[gi], e.d_gdn_ssm[gi], e.d_attn_tmp,
+                e.d_dfs_ops, e.d_dfs_n_ops);
         } else {
-            k_quma_gdn_recurrence_tree<2><<<dim3(32, 16), 64, 0, e.stream>>>(
-                e.d_gdn_conv_save[gi], e.d_gdn_ba_save[gi], lw.gdn_a, lw.gdn_dt_bias, e.d_gdn_ssm[gi], e.d_attn_tmp,
-                e.d_dfs_ops, e.d_dfs_n_ops, e.hdr.rms_eps);
+            k_quma_gdn_recurrence_tree_alg4<2><<<dim3(32, 16), 64, 0, e.stream>>>(
+                e.d_gdn_conv_save[gi], e.d_gdn_ba_save[gi], e.d_gdn_ssm[gi], e.d_attn_tmp,
+                e.d_dfs_ops, e.d_dfs_n_ops);
         }
-    } else {
+    } else if (fused) {
         e.plan.gate(e.stream, lw.gdn_ba, e.d_mixed, e.d_ba, 64, N);
-        if (fused) {
-            k_quma_gdn_recurrence<true><<<dim3(32, 16), 64, 0, e.stream>>>(
-                e.d_conv_out, e.d_ba, lw.gdn_a, lw.gdn_dt_bias, e.d_gdn_ssm[gi], e.d_attn_tmp, 1, 1, e.hdr.rms_eps,
-                e.d_gdn_qkv_save[gi], e.d_kv_len + 1);
-        } else {
-            k_quma_gdn_conv_silu<<<32, 256, 0, e.stream>>>(e.d_qkvz, lw.gdn_conv1d, e.d_gdn_conv[gi], e.d_conv_out, N, 1);
-            k_quma_gdn_recurrence<<<dim3(32, 16), 64, 0, e.stream>>>(
-                e.d_conv_out, e.d_ba, lw.gdn_a, lw.gdn_dt_bias, e.d_gdn_ssm[gi], e.d_attn_tmp, N, 1, e.hdr.rms_eps);
-        }
+        k_quma_gdn_recurrence<true><<<dim3(32, 16), 64, 0, e.stream>>>(
+            e.d_conv_out, e.d_ba, lw.gdn_a, lw.gdn_dt_bias, e.d_gdn_ssm[gi], e.d_attn_tmp, 1, 1, e.hdr.rms_eps,
+            e.d_gdn_qkv_save[gi], e.d_kv_len + 1);
+    } else {
+        e.plan.gate_ba(e.stream, lw.gdn_ba, e.d_mixed, lw.gdn_a, lw.gdn_dt_bias, e.d_ba, N);
+        k_quma_gdn_conv_silu_norm_alg4<<<64, 128, 0, e.stream>>>(
+            e.d_qkvz, lw.gdn_conv1d, e.d_gdn_conv[gi], e.d_conv_out, N, 1, e.hdr.rms_eps);
+        k_quma_gdn_recurrence_alg4<<<dim3(32, 16), 64, 0, e.stream>>>(
+            e.d_conv_out, e.d_ba, e.d_gdn_ssm[gi], e.d_attn_tmp, N, 1);
     }
     if (fused) {
         k_quma_gdn_norm_gated<<<32, 128, 0, e.stream>>>(
@@ -83,9 +84,15 @@ inline void run_ffn(Core & e, const Layer & lw, int N, bool fused) {
     k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, e.stream>>>(e.d_mixed, e.d_signs_in, e.d_xq8, e.d_xsc, e.moe_gu_scale);
     e.plan.moe_up(e.stream, N,
         lw.moe_gu, e.d_n_uniq, e.d_ue, e.d_uo, e.d_uc, e.d_pt, (const int4 *) e.d_xq8, e.d_xsc, e.d_hmid);
-    k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, e.stream>>>(e.d_hmid, e.d_signs_mid, e.d_hq8p, e.d_hsc, e.moe_dn_scale);
-    e.plan.moe_down(e.stream, N, e.d_lut125, lw.moe_dn, e.d_n_uniq, e.d_ue, e.d_uo, e.d_uc, e.d_pt, e.d_pw,
-                  e.d_hq8p, e.d_hsc, e.d_moe_pairs);
+    if (e.moe_dn_is_vq4d_s10) {
+        k_quma_moe_mid_fwht_quant_flat<<<dim3(2, N * 8), 256, 0, e.stream>>>(e.d_hmid, e.d_signs_mid, e.d_hq8p, e.d_hsc, e.moe_dn_scale);
+        e.plan.moe_down_vq4d_s10(e.stream, N, lw.moe_dn, e.d_n_uniq, e.d_ue, e.d_uo, e.d_uc, e.d_pw,
+                      e.d_hq8p, e.d_hsc, e.d_moe_pairs);
+    } else {
+        k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, e.stream>>>(e.d_hmid, e.d_signs_mid, e.d_hq8p, e.d_hsc, e.moe_dn_scale);
+        e.plan.moe_down(e.stream, N, e.d_lut125, lw.moe_dn, e.d_n_uniq, e.d_ue, e.d_uo, e.d_uc, e.d_pt, e.d_pw,
+                      e.d_hq8p, e.d_hsc, e.d_moe_pairs);
+    }
     k_quma_moe_reduce_det<<<dim3(8, N), 256, 0, e.stream>>>(e.d_moe_pairs, e.d_tpid, e.d_block_out);
 
     if (!fused) k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, e.stream>>>(e.d_mixed, e.d_xlo4, e.d_xhi4, e.d_xds, 2048);
@@ -160,12 +167,22 @@ inline void enqueue_40L_body(Core & e, int N, bool compute_logits, bool tree_ver
     if (compute_logits) {
         run_hc_mix(e, e.head_hc_norm, e.head_hc_down, e.head_hc_up, nullptr, N, fused);
         if (N <= 8) {
-            if (!fused) k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, e.stream>>>(e.d_mixed, e.d_xlo4, e.d_xhi4, e.d_xds, 2048);
-            quma_launch_dense_w4a8(e.stream, e.lm_head.ptr, e.lm_head.sc_off, e.d_xlo4, e.d_xhi4, e.d_xds, e.d_logits, (int) e.hdr.vocab_size, 2048, N, true);
+            if (e.lm_head_is_lm4) {
+                k_quma_quant_i8_g32<<<dim3(8, N), 256, 0, e.stream>>>(e.d_mixed, e.d_xlo4, (float *) e.d_xds, 2048);
+                quma_launch_lm4_g32(e.stream, e.lm_head.ptr, e.lm_head.sc_off, (const int32_t *) e.d_xlo4, (const float *) e.d_xds, e.d_logits, (int) e.hdr.vocab_size, 2048, N, true);
+            } else {
+                if (!fused) k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, e.stream>>>(e.d_mixed, e.d_xlo4, e.d_xhi4, e.d_xds, 2048);
+                quma_launch_dense_w4a8(e.stream, e.lm_head.ptr, e.lm_head.sc_off, e.d_xlo4, e.d_xhi4, e.d_xds, e.d_logits, (int) e.hdr.vocab_size, 2048, N, true);
+            }
             e.plan.argmax(e.stream, e.d_logits, e.hdr.vocab_size, N, e.d_top1, e.d_top1_v, e.d_splitk_buf);
         } else {
-            k_quma_quant_split4_g32<<<dim3(8, 1), 256, 0, e.stream>>>(e.d_mixed + (size_t)(N - 1) * 2048, e.d_xlo4, e.d_xhi4, e.d_xds, 2048);
-            quma_launch_dense_w4a8(e.stream, e.lm_head.ptr, e.lm_head.sc_off, e.d_xlo4, e.d_xhi4, e.d_xds, e.d_logits, (int) e.hdr.vocab_size, 2048, 1, true);
+            if (e.lm_head_is_lm4) {
+                k_quma_quant_i8_g32<<<dim3(8, 1), 256, 0, e.stream>>>(e.d_mixed + (size_t)(N - 1) * 2048, e.d_xlo4, (float *) e.d_xds, 2048);
+                quma_launch_lm4_g32(e.stream, e.lm_head.ptr, e.lm_head.sc_off, (const int32_t *) e.d_xlo4, (const float *) e.d_xds, e.d_logits, (int) e.hdr.vocab_size, 2048, 1, true);
+            } else {
+                k_quma_quant_split4_g32<<<dim3(8, 1), 256, 0, e.stream>>>(e.d_mixed + (size_t)(N - 1) * 2048, e.d_xlo4, e.d_xhi4, e.d_xds, 2048);
+                quma_launch_dense_w4a8(e.stream, e.lm_head.ptr, e.lm_head.sc_off, e.d_xlo4, e.d_xhi4, e.d_xds, e.d_logits, (int) e.hdr.vocab_size, 2048, 1, true);
+            }
             e.plan.argmax(e.stream, e.d_logits, e.hdr.vocab_size, 1, e.d_top1 + N - 1, e.d_top1_v + N - 1, e.d_splitk_buf);
         }
     }

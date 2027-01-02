@@ -135,7 +135,7 @@ impl Default for QumaEngineConfig {
             log_level: QUMA_LOG_WARN,
             tree_temp: 2.0,
             moe_gu_scale: 1.063,
-            moe_dn_scale: 1.042,
+            moe_dn_scale: 0.0,
             flags: QUMA_ENGINE_FLAG_NONE,
             log_callback: None,
             log_user_data: std::ptr::null_mut(),

@@ -4,7 +4,7 @@
   "bundle_id": "qwen4-35b-a3b-gfx11-q8df2",
   "model_id": "qwen4-35b-a3b",
   "locked": true,
-  "description": "Hardware-locked optimal configuration for Qwen4-35B-A3B (.quma mixed 4A/Base5) + IQ4_NL PLE + Q8_0 DFlash2 on AMD RDNA 3 / 3.5 APUs with >= 11 GiB combined GPU-accessible memory (e.g. 16 GB RAM + 8 GiB BIOS UMA, or 24/32 GB+ RAM with any UMA setting).",
+  "description": "Hardware-locked optimal configuration for Qwen4-35B-A3B (.quma mixed 4A/VQ4D-S10 + LM4_i8, backward-compatible with Base-5/W4A8) + IQ4_NL PLE + Q8_0 DFlash2 on AMD RDNA 3 / 3.5 APUs with >= 11 GiB combined GPU-accessible memory (e.g. 16 GB RAM + 8 GiB BIOS UMA, or 24/32 GB+ RAM with any UMA setting).",
   "engine_config": {
     "capi_struct": "QumaEngineConfig",
     "capi_abi_version": "0x00010000",
@@ -21,7 +21,7 @@
     "log_level_enum": 2,
     "tree_temp": 2.0,
     "moe_gu_scale": 1.063,
-    "moe_dn_scale": 1.042,
+    "moe_dn_scale": 1.0,
     "engine_flags": 0
   },
   "tokenizer_config": {

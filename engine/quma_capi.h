@@ -172,7 +172,7 @@ typedef struct QumaEngineConfig {
     int32_t           log_level;     /* QumaLogLevel (0=NONE .. 4=DEBUG) */
     float             tree_temp;     /* Tree softmax temperature (<=0 -> default 2.0f) */
     float             moe_gu_scale;  /* MoE gate_up quant scale (<=0 -> default 1.063f) */
-    float             moe_dn_scale;  /* MoE down quant scale (<=0 -> default 1.042f) */
+    float             moe_dn_scale;  /* MoE down quant scale (<=0 -> auto: 1.0f for VQ4D-S10, 1.042f for Base-5) */
     uint32_t          flags;         /* QUMA_ENGINE_FLAG_* bitmask */
     quma_log_callback log_callback;  /* Optional log callback (NULL = silent unless LOG_STDERR flag) */
     void            * log_user_data; /* Opaque pointer forwarded to log_callback */
@@ -193,7 +193,7 @@ typedef struct QumaEngineInfo {
     int32_t  has_draft;        /* 1 if DFlash2 draft model is loaded & enabled, else 0 */
     int32_t  draft_mode;       /* QumaDraftMode (NONE / Q4_0 / Q8_0 / BF16) */
     int32_t  spec_mode;        /* Active QumaSpecMode */
-    int32_t  moe_mode;         /* .quma header moe_mode (0=MIXED_4A_BASE5, 1=ALL_4A) */
+    int32_t  moe_mode;         /* .quma header moe_mode (0=MIXED_4A_BASE5, 1=ALL_4A, 2=MIXED_4A_VQ4DS10) */
     int32_t  committed_len;    /* Current committed prefix length in GPU state */
     int32_t  gpu_cu_count;     /* Active GPU Compute Units */
     char     gpu_name[128];    /* Null-terminated UTF-8 active GPU device name */

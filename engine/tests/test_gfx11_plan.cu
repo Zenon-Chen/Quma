@@ -203,24 +203,92 @@ static void check_codes() {
     }
 }
 
+static void check_wmma_n64(QumaGfx11Plan phoenix, QumaGfx11Plan high_cu, int m, int k) {
+    const int groups = k / 32;
+    const size_t packed = size_t(m) * groups * sizeof(uint4);
+    const size_t bytes = packed + size_t(m) * groups * sizeof(half);
+    const size_t input = 64 * groups * sizeof(uint4);
+    const size_t output = 64 * m * sizeof(float);
+    uint8_t * weights;
+    uint4 * lo, * hi;
+    float2 * scales;
+    float * y;
+    check(hipMalloc(&weights, bytes));
+    check(hipMalloc(&lo, input));
+    check(hipMalloc(&hi, input));
+    check(hipMalloc(&scales, input / 2));
+    check(hipMalloc(&y, output));
+    std::vector<uint8_t> w(bytes, 0x31);
+    std::vector<uint4> x(groups * 64);
+    std::vector<float2> ds(groups * 64);
+    for (size_t i = 0; i < packed; ++i) w[i] = uint8_t((i * 37) ^ (i >> 9));
+    for (size_t i = 0; i < x.size(); ++i) {
+        const unsigned v = unsigned(i) * 2654435761u;
+        x[i] = make_uint4(v, ~v, v >> 4, v << 2);
+        ds[i] = make_float2(float((i % 251) + 1) / 137.0f, 0.0f);
+    }
+    check(hipMemcpy(weights, w.data(), bytes, hipMemcpyHostToDevice));
+    check(hipMemcpy(lo, x.data(), input, hipMemcpyHostToDevice));
+    check(hipMemset(hi, 0x82, input));
+    check(hipMemcpy(scales, ds.data(), input / 2, hipMemcpyHostToDevice));
+
+    std::vector<float> expected(64 * m), actual_ph(64 * m), actual_hc(64 * m);
+    // Scalar NT=16 reference (four 16-token slices)
+    check(hipMemset(y, 0xff, output));
+    const auto * wq = reinterpret_cast<const uint4 *>(weights);
+    const auto * ws = reinterpret_cast<const half *>(weights + packed);
+    for (int off = 0; off < 64; off += 16) {
+        if (m <= 4096) k_quma_dense_w4a8_g32_soa_v2<16, true, 64> <<<m / 64,  64>>>(wq, ws, lo, hi, scales, y, m, k, off);
+        else           k_quma_dense_w4a8_g32_soa_v2<16, true, 128><<<m / 128, 128>>>(wq, ws, lo, hi, scales, y, m, k, off);
+    }
+    check(hipMemcpy(expected.data(), y, output, hipMemcpyDeviceToHost));
+
+    // Phoenix WMMA (m64n64)
+    check(hipMemset(y, 0xff, output));
+    phoenix.project(nullptr, weights, packed, lo, hi, scales, y, m, k, 64);
+    check(hipMemcpy(actual_ph.data(), y, output, hipMemcpyDeviceToHost));
+    assert(std::memcmp(expected.data(), actual_ph.data(), output) == 0);
+
+    // High-CU WMMA (m32n64 for M<=4096, m64n64 for M>4096)
+    check(hipMemset(y, 0xff, output));
+    high_cu.project(nullptr, weights, packed, lo, hi, scales, y, m, k, 64);
+    check(hipMemcpy(actual_hc.data(), y, output, hipMemcpyDeviceToHost));
+    assert(std::memcmp(expected.data(), actual_hc.data(), output) == 0);
+
+    check(hipFree(y));
+    check(hipFree(scales));
+    check(hipFree(hi));
+    check(hipFree(lo));
+    check(hipFree(weights));
+}
+
 int main() {
     check_codes();
-    const auto base = QumaGfx11Plan::for_device("gfx1151");
+    const auto base = QumaGfx11Plan::for_device("gfx1199");
     const auto phoenix = QumaGfx11Plan::for_device("gfx1103:xnack-");
-    assert(phoenix.phoenix && !phoenix.strix_point && !base.phoenix);
+    const auto halo = QumaGfx11Plan::for_device("gfx1151:xnack-");
+    const auto krackan = QumaGfx11Plan::for_device("gfx1152");
+    const auto navi31 = QumaGfx11Plan::for_device("gfx1100");
+    const auto wgp_high = QumaGfx11Plan::for_device("gfx1199", 20);
+    assert(phoenix.phoenix && !phoenix.strix_point && !phoenix.high_cu && !base.phoenix && !base.high_cu);
+    assert(halo.high_cu && !halo.strix_point && halo.fuse_decode(1, false));
+    assert(navi31.high_cu && navi31.fuse_decode(1, false) && navi31.cache_forward(64, false));
+    assert(krackan.krackan && krackan.tuned_gfx11() && !krackan.high_cu && krackan.cache_forward(64, false));
+    assert(wgp_high.high_cu && wgp_high.fuse_decode(1, false));
     assert(QumaGfx11Plan::for_device("gfx1103").phoenix);
     assert(!QumaGfx11Plan::for_device("gfx11030").phoenix);
-    assert(phoenix.cache_forward(16, false) && !phoenix.cache_forward(16, true));
+    assert(phoenix.cache_forward(16, false) && phoenix.cache_forward(64, false) && !phoenix.cache_forward(16, true) && !phoenix.cache_forward(64, true));
     assert(!phoenix.cache_forward(15, false) && !phoenix.fuse_decode(1, false));
     check_projection(base, phoenix, 12288, 2048);
     check_projection(base, phoenix, 9216, 2048);
     check_projection(base, phoenix, 2048, 4096);
+    check_wmma_n64(phoenix, navi31, 2048, 4096);
+    check_wmma_n64(phoenix, navi31, 9216, 2048);
     check_moe_down(base, phoenix);
     const auto tuned = QumaGfx11Plan::for_device("gfx1150:xnack-");
-    assert(tuned.strix_point && !base.strix_point);
+    assert(tuned.strix_point && tuned.high_cu && !base.strix_point);
     assert(!QumaGfx11Plan::for_device("gfx11500").strix_point);
-    assert(!QumaGfx11Plan::for_device("gfx1151").strix_point);
-    assert(!base.cache_forward(16, false) && tuned.cache_forward(16, false));
+    assert(!base.cache_forward(16, false) && tuned.cache_forward(16, false) && tuned.cache_forward(64, false));
     assert(!tuned.cache_forward(16, true) && !tuned.cache_forward(8, false));
     assert(tuned.cache_forward(8, true));
     check_projection(base, tuned, 12288, 2048);
@@ -228,7 +296,9 @@ int main() {
     check_projection(base, tuned, 2048, 4096);
     check_projection(base, tuned, 8192, 256);
     check_gates(base, tuned);
+    check_gates(base, navi31);
     check_moe_down(base, tuned);
+    check_moe_down(base, halo);
 
     constexpr int vocab = 248320;
     float * logits, * scratch, * scores;
