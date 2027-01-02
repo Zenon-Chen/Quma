@@ -3,7 +3,8 @@
 //   Supports: --model, --gguf, --ple, --backend <kfd|vk|mock>, --prompt, --tokens,
 //             -n, --ctx, --mtp <0..4>, --no-adapt, --dflash, --dflash-len <1..7>,
 //             --dflash-adaptive, --dflash-tree, --dflash-temp, --draft-vocab,
-//             --draft-vocab-bilingual, --router-splitk, --temp, --seed, --no-graph,
+//             --draft-vocab-bilingual, --router-splitk, --temp, --top-p, --top-k,
+//             --presence-penalty, --frequency-penalty, --repeat-penalty, --seed, --no-graph,
 //             --bench, --debug-det, --verify-spec, --xray [N], --xray-detail [N],
 //             --eval-ppl <file|->, --dump-logits <out.qlog>, --dump-logits-f32,
 //             --max-mem-gib <float>
@@ -27,6 +28,7 @@
 #include "vk_backend.hpp"
 #endif
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,7 +91,7 @@ static QumaMemSnap sample_memory(const QumaBackend * backend) {
         std::fclose(fp);
     }
 #else
-    (void) read_u64_file;
+    (void) &read_u64_file;
 #endif
     if (!s.has_gpu && backend) {
         MemInfo mi{};
@@ -159,7 +161,13 @@ static void print_usage(const char * prog) {
         "                         0 = full 248320 default for --dflash; target ALWAYS full 248320!)\n"
         "  --router-splitk <n>    Router [256,2048] Split-K factor: 1 (default), 4, or 8\n"
         "  --temp <float>         Sampling temperature (default: 0.0 = deterministic greedy)\n"
-        "  --seed <u64>           RNG seed for --temp > 0 (default: 42)\n"
+        "  --top-p <float>        Nucleus sampling probability mass in (0, 1] (default: 1.0 = off)\n"
+        "  --top-k <int>          Top-K sampling cutoff (default: 0 = full vocab)\n"
+        "  --presence-penalty <f> Subtract once from logits of tokens already generated (default: 0.0)\n"
+        "  --frequency-penalty <f>\n"
+        "                         Subtract (val * count) from logits of generated tokens (default: 0.0)\n"
+        "  --repeat-penalty <f>   Repetition penalty on generated tokens (>0 div, <0 mul; default: 1.0)\n"
+        "  --seed <u64>           SplitMix64 RNG seed for --temp > 0 (default: 42)\n"
         "  --no-graph             Disable static decode/verify graph capture\n"
         "  --bench                Print detailed throughput & latency telemetry\n"
         "  --debug-det            Run 2x greedy determinism + BATCH vs SEQ prefill parity gate\n"
@@ -268,10 +276,9 @@ int main(int argc, char ** argv) {
     std::string prompt_text;
     std::vector<int32_t> prompt_ids;
 
-    QumaEngineConfig cfg{};
+    QumaEngineConfig   cfg{};
+    QumaSamplingParams sp{};
     int      max_new              = 64;
-    float    temp                 = 0.0f;
-    uint64_t seed                 = 42ULL;
     bool     do_bench             = false;
     bool     do_det               = false;
     bool     do_pf64_bisect       = false;
@@ -356,9 +363,19 @@ int main(int argc, char ** argv) {
         } else if (std::strcmp(a, "--router-splitk") == 0 && i + 1 < argc) {
             cfg.router_splitk = std::atoi(argv[++i]);
         } else if (std::strcmp(a, "--temp") == 0 && i + 1 < argc) {
-            temp = (float) std::atof(argv[++i]);
+            sp.temperature = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(a, "--top-p") == 0 && i + 1 < argc) {
+            sp.top_p = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(a, "--top-k") == 0 && i + 1 < argc) {
+            sp.top_k = std::atoi(argv[++i]);
+        } else if (std::strcmp(a, "--presence-penalty") == 0 && i + 1 < argc) {
+            sp.presence_penalty = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(a, "--frequency-penalty") == 0 && i + 1 < argc) {
+            sp.frequency_penalty = (float) std::atof(argv[++i]);
+        } else if ((std::strcmp(a, "--repeat-penalty") == 0 || std::strcmp(a, "--repetition-penalty") == 0) && i + 1 < argc) {
+            sp.repetition_penalty = (float) std::atof(argv[++i]);
         } else if (std::strcmp(a, "--seed") == 0 && i + 1 < argc) {
-            seed = std::strtoull(argv[++i], nullptr, 10);
+            sp.seed = std::strtoull(argv[++i], nullptr, 10);
         } else if (std::strcmp(a, "--no-graph") == 0) {
             cfg.use_graph = false;
         } else if (std::strcmp(a, "--bench") == 0) {
@@ -396,6 +413,12 @@ int main(int argc, char ** argv) {
     if (model_path.empty()) {
         std::fprintf(stderr, "[quma-cli] --model <file.quma> is required.\n");
         print_usage(argv[0]);
+        return 1;
+    }
+    if (!std::isfinite(sp.temperature) || !std::isfinite(sp.top_p) ||
+        !std::isfinite(sp.presence_penalty) || !std::isfinite(sp.frequency_penalty) ||
+        !std::isfinite(sp.repetition_penalty) || sp.repetition_penalty <= 0.0f) {
+        std::fprintf(stderr, "[quma-cli] Invalid sampling/penalty parameters (all floats must be finite, --repeat-penalty > 0).\n");
         return 1;
     }
 
@@ -644,8 +667,12 @@ int main(int argc, char ** argv) {
     if (do_det) {
         int first_diff = -1;
         float bs_max_diff = 0.0f;
-        const bool ok = engine.verify_determinism(prompt_ids, max_new, first_diff, bs_max_diff);
-        std::printf("[quma-cli] --debug-det: %s | 2x_greedy_first_diff=%d | batch_vs_seq_max_diff=%.6e\n",
+        const bool ok = engine.verify_determinism(prompt_ids, max_new, first_diff, bs_max_diff, sp);
+        std::printf("[quma-cli] --debug-det (temp=%.2f top_p=%.2f top_k=%d pen=[%.2f,%.2f,%.2f] seed=%llu): "
+                    "%s | 2x_first_diff=%d | batch_vs_seq_max_diff=%.6e\n",
+                    sp.temperature, sp.top_p, sp.top_k,
+                    sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty,
+                    (unsigned long long) sp.seed,
                     ok ? "PASS" : "FAIL", first_diff, bs_max_diff);
         if (!ok && engine.prefill_64_active() && bs_max_diff > 1e-4f) {
             (void) engine.debug_bisect_pf64(prompt_ids);
@@ -660,13 +687,23 @@ int main(int argc, char ** argv) {
         const int depth = is_df2 ? engine.config().dflash_len : ((cfg.mtp_max_depth > 0) ? cfg.mtp_max_depth : 2);
         int first_diff = -1;
         QumaGenStats b1_st{}, sp_st{};
-        const bool ok = engine.verify_speculative_parity(prompt_ids, max_new, depth, first_diff, &b1_st, &sp_st);
+        const bool ok = engine.verify_speculative_parity(prompt_ids, max_new, depth, first_diff, &b1_st, &sp_st, sp);
         if (is_df2) {
-            std::printf("[quma-cli] --verify-spec (--mtp 0 vs --dflash-len %d %s): %s | first_diff=%d\n",
-                        depth, engine.config().dflash_tree ? "Tree" : "Chain", ok ? "PASS" : "FAIL", first_diff);
+            std::printf("[quma-cli] --verify-spec (--mtp 0 vs --dflash-len %d %s | temp=%.2f top_p=%.2f top_k=%d pen=[%.2f,%.2f,%.2f] seed=%llu): "
+                        "%s | first_diff=%d\n",
+                        depth, engine.config().dflash_tree ? "Tree" : "Chain",
+                        sp.temperature, sp.top_p, sp.top_k,
+                        sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty,
+                        (unsigned long long) sp.seed,
+                        ok ? "PASS" : "FAIL", first_diff);
         } else {
-            std::printf("[quma-cli] --verify-spec (--mtp 0 vs --mtp %d): %s | first_diff=%d\n",
-                        depth, ok ? "PASS" : "FAIL", first_diff);
+            std::printf("[quma-cli] --verify-spec (--mtp 0 vs --mtp %d | temp=%.2f top_p=%.2f top_k=%d pen=[%.2f,%.2f,%.2f] seed=%llu): "
+                        "%s | first_diff=%d\n",
+                        depth,
+                        sp.temperature, sp.top_p, sp.top_k,
+                        sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty,
+                        (unsigned long long) sp.seed,
+                        ok ? "PASS" : "FAIL", first_diff);
         }
         if (do_bench) {
             print_gen_stats(b1_st, 0, 0, false);
@@ -679,7 +716,7 @@ int main(int argc, char ** argv) {
 
     std::vector<int32_t> out_toks;
     QumaGenStats st{};
-    if (!engine.generate(prompt_ids, max_new, temp, seed, out_toks, &st)) {
+    if (!engine.generate(prompt_ids, max_new, sp, out_toks, &st)) {
         std::fprintf(stderr, "[quma-cli] Generation failed.\n");
         return 1;
     }

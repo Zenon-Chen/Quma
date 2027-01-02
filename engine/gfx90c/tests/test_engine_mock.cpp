@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -37,8 +38,20 @@ static int g_failures = 0;
 // Uses vocab_size=256 (multiple of 64) so entire synthetic file is < 2 MiB while
 // exercising 100% of require_all_trunk=true, dual-heap UMA+GTT split, and mmap tok_embd!
 // ============================================================================
+static uint16_t synth_f32_to_fp16(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t s = (x >> 16) & 0x8000u;
+    const int32_t  e = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t m = (x >> 13) & 0x3FFu;
+    if (e <= 0) return (uint16_t) s;
+    if (e >= 31) return (uint16_t)(s | 0x7C00u);
+    return (uint16_t)(s | ((uint32_t) e << 10) | m);
+}
+
 static bool write_full_synth_quma(const char * path, uint32_t moe_mode, bool with_mtp,
-                                  int per_layer_variant = 0, uint32_t lm_dtype = QUMA_W4A16_G32_SOA) {
+                                  int per_layer_variant = 0, uint32_t lm_dtype = QUMA_W4A16_G32_SOA,
+                                  bool tag_tok_embd_id = false) {
     constexpr uint32_t VOCAB = 256; // exact multiple of 64!
     std::vector<QumaTensorDesc> descs;
     uint64_t uma_off = 0;
@@ -243,6 +256,12 @@ static bool write_full_synth_quma(const char * path, uint32_t moe_mode, bool wit
     }
     std::fwrite(gpu_zeros.data(), 1, gpu_zeros.size(), fp);
     std::vector<uint8_t> cpu_zeros((size_t) cpu_bytes, 0x00);
+    if (tag_tok_embd_id) {
+        for (uint32_t r = 0; r < VOCAB; ++r) {
+            const uint16_t h = synth_f32_to_fp16((float) r);
+            std::memcpy(cpu_zeros.data() + (size_t) r * 2048u * sizeof(uint16_t), &h, sizeof(uint16_t));
+        }
+    }
     std::fwrite(cpu_zeros.data(), 1, cpu_zeros.size(), fp);
     std::fclose(fp);
     return true;
@@ -384,6 +403,389 @@ static size_t count_symbol(const std::vector<MockDispatchRec> & log, const std::
     size_t c = 0;
     for (const auto & r : log) if (r.symbol == sym) ++c;
     return c;
+}
+
+// ============================================================================
+// TEST 11: Issue #14 Exact Deterministic-Tree Speculative Sampling & Request-Level Penalties
+//          Separate function keeps Windows 1 MiB default stack frame lean!
+// ============================================================================
+static void run_test_11_sampling_and_penalties(const char * tmp_qdf_w8,
+                                               const std::vector<int32_t> & test_prompt) {
+    std::printf("\n=== TEST 11: Issue #14 Exact Tree Speculative Sampling & Request-Level Penalties ===\n");
+    const char * tmp_tok_id = "test_tmp_tokid_w4.quma";
+    CHECK(write_full_synth_quma(tmp_tok_id, QUMA_MOE_ALL_W4G64, true, 0, QUMA_W4A16_G32_SOA, /*tag_tok_embd_id=*/true),
+          "write token-tagged synth .quma");
+
+    // 11a: Greedy + Request-Level Penalties (prompt NEVER penalized; incremental path penalty within verify round!)
+    {
+        const std::vector<int32_t> rep_prompt = { 42, 42, 42, 10, 11 };
+        QumaMockBackend mock;
+        mock.oracle = [&](bool is_mtp, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            (void) is_mtp;
+            for (uint32_t t = 0; t < N; ++t) {
+                const int32_t pos = (N == 1u && mock.last_batch_n() > 1u)
+                                        ? mock.last_positions()[mock.last_batch_n() - 1u]
+                                        : ((N == 1u) ? kv_pos : mock.last_positions()[t]);
+                float * row = lg + (size_t) t * V;
+                for (uint32_t j = 0; j < V; ++j) row[j] = -5.0f;
+                row[42] = 10.0f;
+                row[43] = 8.8f;
+                row[44] = 8.2f;
+                row[50 + (pos % 20)] = 7.6f;
+                top1[t] = 42;
+            }
+        };
+        mock.df2_oracle = [&](int32_t kv_pos, uint32_t A, uint32_t V, int32_t * out_ids, float * out_vals) {
+            (void) kv_pos;
+            const int32_t cands[4] = { 42, 43, 44, 50 };
+            for (uint32_t p = 0; p < A; ++p) {
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    out_ids[p * 16 + j]  = (j < 4u) ? cands[j] : (int32_t)((51u + j) % V);
+                    out_vals[p * 16 + j] = 9.0f - 0.25f * (float) j;
+                }
+            }
+        };
+
+        auto eng = std::make_unique<QumaEngine>();
+        QumaEngineConfig cfg{};
+        cfg.dflash_len    = 4;
+        cfg.dflash_tree   = true;
+        cfg.dflash_bypass = false;
+        CHECK(eng->init(mock, tmp_tok_id, nullptr, cfg), "11a init");
+        CHECK(eng->load_dflash(tmp_qdf_w8), "11a load_dflash");
+
+        QumaSamplingParams sp{};
+        sp.temperature        = 0.0f;
+        sp.presence_penalty   = 1.5f;
+        sp.frequency_penalty  = 0.5f;
+        sp.repetition_penalty = 1.2f;
+        std::vector<int32_t> out_pen;
+        QumaGenStats st_pen{};
+        CHECK(eng->generate(rep_prompt, 12, sp, out_pen, &st_pen), "11a greedy+penalties Tree-DFlash2 generate");
+        CHECK(out_pen.size() == 12 && out_pen[0] == 42 && out_pen[1] == 43 && out_pen[2] == 44,
+              "11a prompt NOT penalized (tok0=42), incremental path penalty switches tok1=43, tok2=44!");
+        CHECK(st_pen.spec_accepted > 0, "11a accepted penalized draft branches inside verify round!");
+
+        int first_diff = -99;
+        CHECK(eng->verify_speculative_parity(rep_prompt, 20, 0, first_diff, nullptr, nullptr, sp),
+              "11a Greedy+Penalties Tree-DFlash2 == Batch=1 parity");
+        CHECK(first_diff == -1, "11a first_diff must be -1");
+
+        eng->unload_dflash();
+        auto eng_mtp = std::make_unique<QumaEngine>();
+        QumaEngineConfig cfg_mtp{}; cfg_mtp.mtp_max_depth = 3; cfg_mtp.adaptive_mtp = false;
+        CHECK(eng_mtp->init(mock, tmp_tok_id, nullptr, cfg_mtp), "11a MTP init");
+        int mtp_diff = -99;
+        CHECK(eng_mtp->verify_speculative_parity(rep_prompt, 20, 3, mtp_diff, nullptr, nullptr, sp),
+              "11a Greedy+Penalties Fast-MTP == Batch=1 parity");
+        CHECK(mtp_diff == -1, "11a MTP first_diff must be -1");
+
+        eng_mtp->shutdown();
+        eng->shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "11a clean shutdown");
+        std::printf("[PASS] 11a Greedy+Penalties: prompt isolated (tok0=%d->%d->%d), DFlash2 & MTP first_diff=-1!\n",
+                    out_pen[0], out_pen[1], out_pen[2]);
+    }
+
+    // 11b: Multi-Branch Token-Dependent Tree & Chain Sampling + Penalties (K=1..6, Top-K=20, Top-K=0, Top-P)
+    {
+        auto fill_multimodal = [](int32_t pos, int32_t tok, uint32_t V, float * row, int32_t & out_top1) {
+            for (uint32_t j = 0; j < V; ++j) row[j] = -8.0f;
+            const uint32_t h = ((uint32_t) pos * 2654435761u) ^ ((uint32_t) tok * 2246822519u);
+            const int32_t base = 20 + (int32_t)(h % 160u);
+            const float peak_vals[8] = { 4.2f, 3.9f, 3.5f, 3.1f, 2.7f, 2.2f, 1.6f, 1.0f };
+            for (int m = 0; m < 8; ++m) {
+                const int32_t id = 20 + ((base - 20 + m * 7) % 180);
+                row[id] = peak_vals[m];
+            }
+            out_top1 = base;
+        };
+
+        QumaMockBackend mock;
+        mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const uint32_t idx = (N == 1u && mock.last_batch_n() > 1u) ? (mock.last_batch_n() - 1u) : t;
+                const int32_t  pos = (N == 1u && mock.last_batch_n() == 1u) ? kv_pos : mock.last_positions()[idx];
+                const int32_t  tok = (int32_t) std::lround(mock.last_embd0()[idx]);
+                fill_multimodal(pos, tok, V, lg + (size_t) t * V, top1[t]);
+            }
+        };
+        mock.df2_oracle = [&](int32_t kv_pos, uint32_t A, uint32_t V, int32_t * out_ids, float * out_vals) {
+            for (uint32_t p = 0; p < A; ++p) {
+                const int32_t pos = kv_pos + (int32_t) p;
+                const int32_t anchor_guess = 20 + (int32_t)(((uint32_t) pos * 37u) % 160u);
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    out_ids[p * 16 + j]  = 20 + (int32_t)(((uint32_t)(anchor_guess - 20) + j * 7u) % 180u);
+                    out_vals[p * 16 + j] = 4.0f - 0.12f * (float) j;
+                }
+            }
+            (void) V;
+        };
+
+        struct SampleCase {
+            const char * name;
+            int          K;
+            bool         is_tree;
+            QumaSamplingParams sp;
+        };
+        const SampleCase cases[] = {
+            { "NonThink-Tree-K4",  4, true,  { 0.7f, 0.80f, 20, 1.5f, 0.0f, 1.0f, 42ULL } },
+            { "NonThink-Tree-K6",  6, true,  { 0.7f, 0.80f, 20, 1.5f, 0.3f, 1.15f, 101ULL } },
+            { "Thinking-Tree-K5",  5, true,  { 1.0f, 0.95f, 20, 0.0f, 0.0f, 1.0f, 1337ULL } },
+            { "FullVocab-Tree-K5", 5, true,  { 0.85f, 0.90f, 0, 0.8f, 0.4f, 1.2f, 0ULL } },
+            { "Chain-K1",          1, false, { 0.7f, 0.80f, 20, 1.5f, 0.2f, 1.1f, 99ULL } },
+            { "Chain-K3",          3, false, { 0.8f, 0.85f, 10, 1.0f, 0.5f, 1.25f, 2027ULL } },
+            { "Chain-K6",          6, false, { 0.9f, 0.95f, 0,  0.5f, 0.2f, 1.05f, 888ULL } },
+        };
+
+        for (const auto & tc : cases) {
+            auto eng = std::make_unique<QumaEngine>();
+            QumaEngineConfig cfg{};
+            cfg.dflash_len    = tc.K;
+            cfg.dflash_tree   = tc.is_tree;
+            cfg.dflash_bypass = false;
+            CHECK(eng->init(mock, tmp_tok_id, nullptr, cfg), tc.name);
+            CHECK(eng->load_dflash(tmp_qdf_w8), "11b load_dflash");
+
+            int first_diff = -99;
+            QumaGenStats b1{}, sp_st{};
+            CHECK(eng->verify_speculative_parity(test_prompt, 32, 0, first_diff, &b1, &sp_st, tc.sp), tc.name);
+            CHECK(first_diff == -1, "11b sampling+penalties MUST be 100% bit-exact vs Batch=1 (first_diff == -1)");
+            CHECK(eng->dflash_kv_len() == eng->kv_len(), "11b df2_kv_ctx == kv_len invariant");
+
+            if (tc.K == 4 && tc.is_tree) {
+                int det_diff = -99;
+                float bs_diff = -1.0f;
+                CHECK(eng->verify_determinism(test_prompt, 16, det_diff, bs_diff, tc.sp), "11b sampling verify_determinism");
+                CHECK(det_diff == -1 && bs_diff == 0.0f, "11b 2x sampling determinism bit-exact");
+            }
+
+            eng->shutdown();
+            CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "11b clean shutdown");
+        }
+        std::printf("[PASS] 11b Sampling+Penalties (Tree K=4..6, Chain K=1..6, top_k=20/10/0, seed=0..2027): ALL first_diff=-1!\n");
+    }
+
+    // 11c: Alg-6 B=1 Bypass + Re-Probe Recovery under Sampling + Penalties (shared rng & gen_counts!)
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const uint32_t idx = (N == 1u && mock.last_batch_n() > 1u) ? (mock.last_batch_n() - 1u) : t;
+                const int32_t  pos = (N == 1u && mock.last_batch_n() == 1u) ? kv_pos : mock.last_positions()[idx];
+                float * row = lg + (size_t) t * V;
+                for (uint32_t j = 0; j < V; ++j) row[j] = -10.0f;
+                const int32_t a = 100 + (pos % 40);
+                const int32_t b = 100 + ((pos + 1) % 40);
+                const int32_t c = 100 + ((pos + 2) % 40);
+                row[a] = 5.0f; row[b] = 4.5f; row[c] = 4.0f;
+                top1[t] = a;
+            }
+        };
+        mock.df2_oracle = [&](int32_t kv_pos, uint32_t A, uint32_t V, int32_t * out_ids, float * out_vals) {
+            const bool high_acc = (kv_pos >= 25);
+            for (uint32_t p = 0; p < A; ++p) {
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    if (!high_acc) {
+                        out_ids[p * 16 + j]  = 5 + (int32_t) j;
+                        out_vals[p * 16 + j] = 8.0f - 0.1f * (float) j;
+                    } else {
+                        out_ids[p * 16 + j]  = 100 + (int32_t)(((uint32_t)(kv_pos + (int32_t) p) + j) % 40u);
+                        out_vals[p * 16 + j] = (j < 3u) ? (8.0f - 0.15f * (float) j) : (1.0f - 0.1f * (float) j);
+                    }
+                }
+            }
+            (void) V;
+        };
+
+        auto eng = std::make_unique<QumaEngine>();
+        QumaEngineConfig cfg{};
+        cfg.dflash_len    = 4;
+        cfg.dflash_tree   = true;
+        cfg.dflash_bypass = true;
+        CHECK(eng->init(mock, tmp_tok_id, nullptr, cfg), "11c init");
+        CHECK(eng->load_dflash(tmp_qdf_w8), "11c load_dflash");
+
+        QumaSamplingParams sp{};
+        sp.temperature        = 0.7f;
+        sp.top_p              = 0.80f;
+        sp.top_k              = 20;
+        sp.presence_penalty   = 1.5f;
+        sp.frequency_penalty  = 0.25f;
+        sp.repetition_penalty = 1.10f;
+        sp.seed               = 777ULL;
+
+        int first_diff = -99;
+        QumaGenStats b1{}, sp_st{};
+        CHECK(eng->verify_speculative_parity(test_prompt, 44, 0, first_diff, &b1, &sp_st, sp),
+              "11c Alg-6 B=1 Bypass under Sampling+Penalties parity PASS");
+        CHECK(first_diff == -1, "11c Alg-6 bypass MUST be 100% bit-exact across bypass/reprobe (first_diff == -1)");
+        CHECK(sp_st.spec_b1_bypasses >= 16, "11c triggered >= 16 Alg-6 B=1 bypass steps under sampling!");
+        CHECK(sp_st.spec_accepted > 0, "11c recovered speculative acceptance after reprobe under sampling!");
+        CHECK(eng->dflash_kv_len() == eng->kv_len(), "11c df2_kv_ctx == kv_len across sampling bypass");
+
+        eng->shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "11c clean shutdown");
+        std::printf("[PASS] 11c Alg-6 B=1 Bypass under Sampling+Penalties: bypasses=%d, accepted=%d/%d, first_diff=%d!\n",
+                    sp_st.spec_b1_bypasses, sp_st.spec_accepted, sp_st.spec_drafted, first_diff);
+    }
+
+    // 11d: Fast-MTP (blk.40) + Adaptive Bypass under Sampling + Penalties
+    {
+        QumaMockBackend mock;
+        mock.oracle = [&](bool is_mtp, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const uint32_t idx = (N == 1u && mock.last_batch_n() > 1u) ? (mock.last_batch_n() - 1u) : t;
+                const int32_t  pos = is_mtp ? (kv_pos + 1 + (int32_t) t)
+                                            : ((N == 1u && mock.last_batch_n() == 1u) ? kv_pos : mock.last_positions()[idx]);
+                float * row = lg + (size_t) t * V;
+                for (uint32_t j = 0; j < V; ++j) row[j] = -10.0f;
+                const int32_t a = 60 + (pos % 30);
+                const int32_t b = 60 + ((pos + 1) % 30);
+                row[a] = 4.5f;
+                row[b] = 4.1f;
+                top1[t] = (is_mtp && (pos % 3 == 0)) ? 17 : a;
+            }
+        };
+
+        auto eng = std::make_unique<QumaEngine>();
+        QumaEngineConfig cfg{};
+        cfg.mtp_max_depth = 3;
+        cfg.adaptive_mtp  = true;
+        CHECK(eng->init(mock, tmp_tok_id, nullptr, cfg), "11d MTP sampling init");
+
+        QumaSamplingParams sp{};
+        sp.temperature        = 0.8f;
+        sp.top_p              = 0.90f;
+        sp.top_k              = 16;
+        sp.presence_penalty   = 1.0f;
+        sp.frequency_penalty  = 0.3f;
+        sp.repetition_penalty = 1.15f;
+        sp.seed               = 314159ULL;
+
+        int first_diff = -99;
+        QumaGenStats b1{}, sp_st{};
+        CHECK(eng->verify_speculative_parity(test_prompt, 32, 3, first_diff, &b1, &sp_st, sp),
+              "11d Fast-MTP Sampling+Penalties parity PASS");
+        CHECK(first_diff == -1, "11d Fast-MTP sampling+penalties MUST be 100% bit-exact (first_diff == -1)");
+        CHECK(eng->mtp_kv_len() == eng->kv_len() - 1, "11d mtp_kv_len == kv_len - 1 invariant");
+
+        eng->shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "11d clean shutdown");
+        std::printf("[PASS] 11d Fast-MTP Sampling+Penalties: accepted=%d/%d, bypasses=%d, first_diff=%d!\n",
+                    sp_st.spec_accepted, sp_st.spec_drafted, sp_st.spec_b1_bypasses, first_diff);
+    }
+
+    // 11e: End-to-End Monte Carlo Distribution Unbiasedness Test on Multi-Branch Tree-DFlash2 Sampling
+    {
+        const float l0[4] = { 2.2f, 1.8f, 1.3f, 0.9f };
+        const float l1[4] = { 2.0f, 1.7f, 1.4f, 1.0f };
+        QumaSamplingParams sp{};
+        sp.temperature        = 0.8f;
+        sp.top_p              = 1.0f;
+        sp.top_k              = 4;
+        sp.presence_penalty   = 0.8f;
+        sp.frequency_penalty  = 0.3f;
+        sp.repetition_penalty = 1.1f;
+
+        double p0[4], p1_given_0[4][4];
+        {
+            double s0 = 0.0;
+            for (int i = 0; i < 4; ++i) { p0[i] = std::exp(((double) l0[i] - (double) l0[0]) / (double) sp.temperature); s0 += p0[i]; }
+            for (int i = 0; i < 4; ++i) p0[i] /= s0;
+            for (int i = 0; i < 4; ++i) {
+                float pen1[4];
+                float mx = -1e30f;
+                for (int j = 0; j < 4; ++j) {
+                    pen1[j] = (j == i) ? apply_token_penalty(l1[j], 1u, sp) : l1[j];
+                    if (pen1[j] > mx) mx = pen1[j];
+                }
+                double s1 = 0.0;
+                for (int j = 0; j < 4; ++j) {
+                    p1_given_0[i][j] = std::exp(((double) pen1[j] - (double) mx) / (double) sp.temperature);
+                    s1 += p1_given_0[i][j];
+                }
+                for (int j = 0; j < 4; ++j) p1_given_0[i][j] /= s1;
+            }
+        }
+
+        QumaMockBackend mock;
+        mock.record_dispatches = false;
+        const std::vector<int32_t> short_p = { 1, 2, 3 };
+        mock.oracle = [&](bool /*is_mtp*/, int32_t kv_pos, uint32_t N, uint32_t V, int32_t * top1, float * lg) {
+            for (uint32_t t = 0; t < N; ++t) {
+                const uint32_t idx = (N == 1u && mock.last_batch_n() > 1u) ? (mock.last_batch_n() - 1u) : t;
+                const int32_t  pos = (N == 1u && mock.last_batch_n() == 1u) ? kv_pos : mock.last_positions()[idx];
+                float * row = lg + (size_t) t * V;
+                for (uint32_t j = 0; j < V; ++j) row[j] = -20.0f;
+                const float * src = (pos == 2) ? l0 : l1;
+                for (int k = 0; k < 4; ++k) row[10 + k] = src[k];
+                top1[t] = 10;
+            }
+        };
+        mock.df2_oracle = [&](int32_t /*kv_pos*/, uint32_t A, uint32_t V, int32_t * out_ids, float * out_vals) {
+            for (uint32_t p = 0; p < A; ++p) {
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    out_ids[p * 16 + j]  = (j < 4u) ? (10 + (int32_t) j) : (int32_t)((30u + j) % V);
+                    out_vals[p * 16 + j] = (j < 4u) ? (5.0f - 0.1f * (float) j) : -5.0f;
+                }
+            }
+        };
+
+        auto eng = std::make_unique<QumaEngine>();
+        QumaEngineConfig cfg{};
+        cfg.dflash_len    = 4;
+        cfg.dflash_tree   = true;
+        cfg.dflash_bypass = false;
+        CHECK(eng->init(mock, tmp_tok_id, nullptr, cfg), "11e init");
+        CHECK(eng->load_dflash(tmp_qdf_w8), "11e load_dflash");
+
+        auto eng_b1 = std::make_unique<QumaEngine>();
+        QumaEngineConfig cfg_b1{};
+        cfg_b1.dflash_len = 0;
+        CHECK(eng_b1->init(mock, tmp_tok_id, nullptr, cfg_b1), "11e b1 init");
+
+        constexpr int N_SEEDS = 2000;
+        int obs[4][4] = {};
+        int exact_matches = 0;
+        int total_acc = 0;
+        for (int s = 0; s < N_SEEDS; ++s) {
+            sp.seed = 100000ULL + (uint64_t) s;
+            std::vector<int32_t> out_sp;
+            QumaGenStats st_sp{};
+            // max_new_tokens=5 -> rem=4 -> max_k=4 -> genuine multi-branch Tree-DFlash2 (N=5)!
+            CHECK(eng->generate(short_p, 5, sp, out_sp, &st_sp), "11e tree generate");
+            total_acc += st_sp.spec_accepted;
+            if (s < 100) {
+                std::vector<int32_t> out_b1;
+                CHECK(eng_b1->generate(short_p, 5, sp, out_b1), "11e b1 generate");
+                if (out_sp == out_b1) ++exact_matches;
+            }
+            const int i = out_sp[0] - 10;
+            const int j = out_sp[1] - 10;
+            CHECK(i >= 0 && i < 4 && j >= 0 && j < 4, "11e sample in valid support {10..13}");
+            if (i >= 0 && i < 4 && j >= 0 && j < 4) ++obs[i][j];
+        }
+        CHECK(exact_matches == 100, "11e 100/100 seeds match Batch=1 bit-exact!");
+        CHECK(total_acc > N_SEEDS, "11e multi-branch tree actually accepted >1 speculative draft/seed!");
+
+        double chi2 = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                const double exp_c = p0[i] * p1_given_0[i][j] * (double) N_SEEDS;
+                const double diff  = (double) obs[i][j] - exp_c;
+                chi2 += (diff * diff) / exp_c;
+            }
+        }
+        CHECK(chi2 < 38.0, "11e end-to-end Tree-DFlash2 Monte Carlo joint (tok0, tok1) Chi2 must pass!");
+        std::printf("[PASS] 11e End-to-End Tree-DFlash2 Monte Carlo (N=%d seeds): 100/100 B1 exact, accepted=%d, joint Chi2=%.2f (<38.0, df=15)!\n",
+                    N_SEEDS, total_acc, chi2);
+
+        eng_b1->shutdown();
+        eng->shutdown();
+        CHECK(mock.live_allocs() == 0 && mock.live_graphs() == 0 && mock.abi_violations == 0, "11e clean shutdown");
+    }
+    std::remove(tmp_tok_id);
 }
 
 int main() {
@@ -1190,10 +1592,23 @@ int main() {
                   "DF-3 drafted token strictly clamped inside [0, vocab)");
         }
 
-        // ENG-2: generate(temperature > 0) MUST skip DFlash2 prefill mirror -> df2_kv_len() stays 0!
+        // ENG-2: Issue #14 unlocks DFlash2 speculative sampling for temp > 0 while keeping df2_kv_len == kv_len;
+        //        when dflash_len == 0, temp > 0 skips DFlash2 KV mirroring (df2_kv_len stays 0)!
         std::vector<int32_t> temp_out;
-        CHECK(eng.generate(test_prompt, 8, 0.7f, 123ULL, temp_out), "ENG-2 temp>0 generate PASS");
-        CHECK(eng.dflash_kv_len() == 0, "ENG-2 temp>0 skips DFlash2 KV mirroring (zero desync/waste!)");
+        CHECK(eng.generate(test_prompt, 8, 0.7f, 123ULL, temp_out), "ENG-2 temp>0 DFlash2 speculative sampling PASS");
+        CHECK(eng.dflash_kv_len() == eng.kv_len(), "ENG-2 temp>0 with dflash_len>0 keeps df2_kv_len == kv_len (zero desync!)");
+        {
+            auto eng_b1 = std::make_unique<QumaEngine>();
+            QumaEngineConfig cfg_b1 = cfg;
+            cfg_b1.dflash_len = 0;
+            CHECK(eng_b1->init(mock, tmp_w4, nullptr, cfg_b1), "ENG-2 b1 init");
+            CHECK(eng_b1->load_dflash(tmp_qdf_w8), "ENG-2 b1 load_dflash");
+            std::vector<int32_t> b1_out;
+            CHECK(eng_b1->generate(test_prompt, 8, 0.7f, 123ULL, b1_out), "ENG-2 temp>0 dflash_len=0 PASS");
+            CHECK(eng_b1->dflash_kv_len() == 0, "ENG-2 temp>0 with dflash_len=0 skips DFlash2 KV mirror");
+            CHECK(temp_out == b1_out, "ENG-2 temp>0 DFlash2 matches Batch=1 bit-exact!");
+            eng_b1->shutdown();
+        }
 
         // ENG-1: profile_xray(N) MUST return false when kv_len_ + N > max_ctx (zero KV OOB!)
         std::vector<int32_t> long_prompt(62, 10);
@@ -1525,6 +1940,8 @@ int main() {
                         sp.spec_b1_bypasses, sp.spec_accepted, sp.spec_drafted, sp.final_ema_acc, first_diff);
         }
     }
+    run_test_11_sampling_and_penalties(tmp_qdf_w8, test_prompt);
+
     std::remove(tmp_p9);
 
     std::remove(tmp_m3);

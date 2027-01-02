@@ -12,6 +12,7 @@
 #include "quma_kernel_abi.h"
 #include "quma_model.hpp"
 #include "quma_ple.hpp"
+#include "quma_sampling.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -372,7 +373,13 @@ public:
                              int n_tokens,
                              int start_pos);
 
-    // End-to-end generation (auto-selects Batch=1 or Adaptive Fast-MTP speculative decoding)
+    // End-to-end generation (Pure Batch=1, Adaptive Fast-MTP, or DFlash2 Chain/Tree Speculative Sampling)
+    bool generate(const std::vector<int32_t> & prompt,
+                  int max_new_tokens,
+                  const QumaSamplingParams & params,
+                  std::vector<int32_t> & out_tokens,
+                  QumaGenStats * out_stats = nullptr);
+
     bool generate(const std::vector<int32_t> & prompt,
                   int max_new_tokens,
                   float temperature,
@@ -400,11 +407,12 @@ public:
     // Per-component GPU timing breakdown across all 40 layers + final head (detail=true splits per-kernel)
     bool profile_xray(int N, QumaXrayStats & out_stats, bool detail = false);
 
-    // Diagnostic verification gates (bit-exact 2x greedy + BATCH vs SEQ + MTP vs Batch=1)
+    // Diagnostic verification gates (bit-exact 2x determinism + BATCH vs SEQ + Speculative vs Batch=1)
     bool verify_determinism(const std::vector<int32_t> & prompt,
                             int n_gen,
                             int & out_first_diff,
-                            float & out_batch_seq_max_diff);
+                            float & out_batch_seq_max_diff,
+                            const QumaSamplingParams & params = {});
 
     // Surgical Alg-5 PF64 vs SEQ (N=1) layer-by-layer & per-kernel bisector (prints exact first diverging op)
     bool debug_bisect_pf64(const std::vector<int32_t> & prompt);
@@ -414,7 +422,8 @@ public:
                                    int mtp_depth,
                                    int & out_first_diff,
                                    QumaGenStats * out_b1_stats = nullptr,
-                                   QumaGenStats * out_spec_stats = nullptr);
+                                   QumaGenStats * out_spec_stats = nullptr,
+                                   const QumaSamplingParams & params = {});
 
     // Exact teacher-forced Perplexity & full-248K Logit Dumper (.qlog for exact KL divergence vs ref)
     bool eval_ppl(const std::vector<int32_t> & tokens,
@@ -702,11 +711,22 @@ private:
                               uint32_t M, uint32_t K, int NT, uint32_t flags);
     bool enqueue_dflash_inject_n1(GraphHandle g);
     bool forward_step_dflash_n1(int32_t tok, int32_t & out_next_tok,
-                                double * out_io_ms = nullptr, double * out_gpu_ms = nullptr);
+                                double * out_io_ms = nullptr, double * out_gpu_ms = nullptr,
+                                float * out_logits = nullptr);
     bool enqueue_dflash_block(GraphHandle g, int A);
     void destroy_dflash_graphs();
 
-    int32_t sample_logits_host(const float * logits, uint32_t V, float temp, uint64_t & rng_state) const;
+    bool walk_verify_tree_sampled(const QumaDraftTree & tree,
+                                  const QumaSamplingParams & params,
+                                  QumaSplitMix64 & rng,
+                                  QumaGenTracker & tracker,
+                                  std::vector<float> & host_logits,
+                                  int max_new_tokens,
+                                  std::vector<int32_t> & out_tokens,
+                                  int32_t * out_path,
+                                  int & out_valid_acc,
+                                  int32_t & out_bonus_tok,
+                                  bool & out_stopped_eog);
 };
 
 } // namespace quma

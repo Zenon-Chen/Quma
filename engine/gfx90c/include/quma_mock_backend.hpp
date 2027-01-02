@@ -59,6 +59,8 @@ public:
     size_t live_allocs() const { return allocs_.size(); }
     size_t live_graphs() const { return graphs_.size(); }
     const int32_t * last_positions() const { return last_positions_; }
+    const float *   last_embd0() const { return last_embd0_; }
+    uint32_t        last_batch_n() const { return last_batch_n_; }
 
     std::string device_name() const override { return "Mock gfx90c Vega 8 (Wave64)"; }
     bool mem_info(MemInfo & out) const override {
@@ -200,6 +202,7 @@ private:
     int32_t  last_kv_pos_  = 0;
     uint32_t last_batch_n_ = 1;
     int32_t  last_positions_[64]{};
+    float    last_embd0_[64]{};
     int32_t  last_df2_kv_pos_ = 0;
     uint32_t last_df2_v_      = 0;
     uint32_t last_df2_a_      = 0;
@@ -262,6 +265,15 @@ private:
     bool execute_mock_op(const MockDispatchRec & rec) {
         if (rec.symbol == QUMA_K_HC_INIT) {
             last_step_is_mtp_ = false;
+            if (rec.kernargs.size() == sizeof(QumaHcInitArgs)) {
+                QumaHcInitArgs a{};
+                std::memcpy(&a, rec.kernargs.data(), sizeof(a));
+                const uint32_t n = (a.N >= 1u && a.N <= 64u) ? a.N : 1u;
+                if (uint8_t * ep = resolve_va(a.embd_va, (size_t) n * 2048ULL * sizeof(float))) {
+                    const float * fp = reinterpret_cast<const float *>(ep);
+                    for (uint32_t i = 0; i < n; ++i) last_embd0_[i] = fp[(size_t) i * 2048u];
+                }
+            }
             return true;
         }
         if (rec.symbol == QUMA_K_MTP_PROLOGUE) {

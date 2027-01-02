@@ -10,6 +10,7 @@
 #include "quma_kernel_abi.h"
 #include "quma_model.hpp"
 #include "quma_ple.hpp"
+#include "quma_sampling.hpp"
 #include "quma_tokenizer.hpp"
 
 #include <algorithm>
@@ -705,6 +706,164 @@ int main(int argc, char ** argv) {
     std::remove(tmp_ok);
     std::remove(tmp_bad1);
     std::remove(tmp_bad2);
+
+    // ------------------------------------------------------------------------
+    // TEST 5: Sampling, Penalties (Exact Formula & Monotonicity) & SplitMix64 Chi-Squared
+    // ------------------------------------------------------------------------
+    std::printf("\n=== TEST 5: QumaSampling (Penalties, Top-K/Top-P & Chi-Squared Unbiasedness) ===\n");
+    {
+        // 5a: Exact penalty formula & strict ordering: rep_pen (>0 div, <=0 mul) -> -pres -> -freq*cnt
+        QumaSamplingParams sp{};
+        CHECK(sp.is_pure_greedy() && !sp.has_penalties(), "default params must be pure greedy with no penalties");
+
+        sp.repetition_penalty = 1.25f;
+        sp.presence_penalty   = 1.50f;
+        sp.frequency_penalty  = 0.40f;
+        CHECK(sp.has_penalties() && !sp.is_pure_greedy(), "penalties disable pure greedy fast path");
+
+        // Unseen token (cnt == 0) MUST be untouched
+        CHECK(apply_token_penalty(4.0f, 0u, sp) == 4.0f, "cnt=0 must be untouched");
+        CHECK(apply_token_penalty(-4.0f, 0u, sp) == -4.0f, "cnt=0 negative logit must be untouched");
+
+        // Positive logit: (4.0 / 1.25) - 1.50 - 0.40 * 3 = 3.20 - 1.50 - 1.20 = 0.50
+        const float pos_p = apply_token_penalty(4.0f, 3u, sp);
+        CHECK(std::fabs(pos_p - 0.50f) < 1e-6f, "positive logit exact order: (L/rep) - pres - freq*cnt");
+        // Verify order sensitivity: ((4.0 - 1.50 - 1.20) / 1.25) = 1.04 != 0.50
+        CHECK(std::fabs(pos_p - 1.04f) > 0.5f, "penalty order must apply rep_pen BEFORE pres/freq");
+
+        // Negative logit: (-4.0 * 1.25) - 1.50 - 0.40 * 2 = -5.0 - 1.50 - 0.80 = -7.30
+        const float neg_p = apply_token_penalty(-4.0f, 2u, sp);
+        CHECK(std::fabs(neg_p - (-7.30f)) < 1e-6f, "negative logit exact order: (L*rep) - pres - freq*cnt");
+
+        // Zero logit: (0.0 * 1.25) - 1.50 - 0.40 * 1 = -1.90
+        const float zero_p = apply_token_penalty(0.0f, 1u, sp);
+        CHECK(std::fabs(zero_p - (-1.90f)) < 1e-6f, "zero logit penalty exact");
+
+        // 5b: Monotonicity with respect to count, rep_pen, presence_penalty, frequency_penalty
+        for (float raw : { -3.0f, -0.5f, 0.0f, 0.5f, 5.0f }) {
+            const float c1 = apply_token_penalty(raw, 1u, sp);
+            const float c2 = apply_token_penalty(raw, 2u, sp);
+            const float c5 = apply_token_penalty(raw, 5u, sp);
+            CHECK(c1 > c2 && c2 > c5, "frequency_penalty must be strictly monotonically decreasing with count");
+        }
+        {
+            QumaSamplingParams r1{}; r1.repetition_penalty = 1.0f;
+            QumaSamplingParams r2{}; r2.repetition_penalty = 1.2f;
+            QumaSamplingParams r3{}; r3.repetition_penalty = 1.8f;
+            CHECK(apply_token_penalty(3.0f, 1u, r1) > apply_token_penalty(3.0f, 1u, r2) &&
+                  apply_token_penalty(3.0f, 1u, r2) > apply_token_penalty(3.0f, 1u, r3),
+                  "rep_pen > 1 monotonically lowers positive logits");
+            CHECK(apply_token_penalty(-3.0f, 1u, r1) > apply_token_penalty(-3.0f, 1u, r2) &&
+                  apply_token_penalty(-3.0f, 1u, r2) > apply_token_penalty(-3.0f, 1u, r3),
+                  "rep_pen > 1 monotonically lowers negative logits");
+
+            QumaSamplingParams p1{}; p1.presence_penalty = 0.0f;
+            QumaSamplingParams p2{}; p2.presence_penalty = 0.7f;
+            QumaSamplingParams p3{}; p3.presence_penalty = 1.5f;
+            CHECK(apply_token_penalty(2.0f, 1u, p1) > apply_token_penalty(2.0f, 1u, p2) &&
+                  apply_token_penalty(2.0f, 1u, p2) > apply_token_penalty(2.0f, 1u, p3),
+                  "presence_penalty > 0 monotonically lowers logits");
+        }
+
+        // 5c: QumaGenTracker + Greedy Penalty Argmax Switch + Deterministic Smallest-ID Tie-Break
+        {
+            QumaGenTracker tr;
+            tr.init(16);
+            tr.record(3);
+            tr.record(3);
+            tr.record(7);
+            CHECK(tr.count_of(3) == 2u && tr.count_of(7) == 1u && tr.count_of(0) == 0u, "tracker counts exact");
+            std::vector<float> lg(16, -5.0f);
+            lg[3] = 5.0f;
+            lg[5] = 4.0f;
+            lg[7] = 4.5f;
+            QumaSamplingParams gp{};
+            gp.temperature       = 0.0f;
+            gp.presence_penalty  = 1.0f;
+            gp.frequency_penalty = 0.5f;
+            tr.apply_penalties(lg.data(), gp);
+            // lg[3]: 5.0 - 1.0 - 1.0 = 3.0; lg[5]: 4.0 (unseen); lg[7]: 4.5 - 1.0 - 0.5 = 3.0
+            QumaSplitMix64 rng(42ULL);
+            CHECK(sample_logits_vector(lg.data(), 16u, gp, rng) == 5, "greedy + penalty switches argmax to unseen token 5");
+            // Exact tie-break check: smallest ID wins
+            std::vector<float> tie_lg(16, 1.0f);
+            tie_lg[9] = 4.0f; tie_lg[2] = 4.0f; tie_lg[14] = 4.0f;
+            CHECK(sample_logits_vector(tie_lg.data(), 16u, gp, rng) == 2, "greedy tie-break picks smallest ID");
+        }
+
+        // 5d: Top-K fast min-heap vs full-vocab exactness + Top-P truncation
+        {
+            std::vector<float> lg(600, -10.0f);
+            lg[100] = 5.0f; lg[50] = 5.0f; lg[300] = 4.5f; lg[400] = 4.0f; lg[12] = 3.0f;
+            // With top_k=2, ONLY tied leaders {50, 100} may ever be sampled!
+            QumaSamplingParams tk2{};
+            tk2.temperature = 1.0f;
+            tk2.top_k       = 2;
+            tk2.top_p       = 1.0f;
+            QumaSplitMix64 rng(999ULL);
+            int c50 = 0, c100 = 0;
+            for (int i = 0; i < 2000; ++i) {
+                const int32_t s = sample_logits_vector(lg.data(), (uint32_t) lg.size(), tk2, rng);
+                CHECK(s == 50 || s == 100, "top_k=2 strictly restricts support to top 2 tokens");
+                if (s == 50) ++c50; else if (s == 100) ++c100;
+            }
+            CHECK(c50 > 800 && c100 > 800, "equal-logit top_k=2 produces ~50/50 split");
+
+            // With top_p=0.40 on {50: 5.0, 100: 5.0, 300: 4.5}, p(50) ~ 0.384, p(100) ~ 0.384, p(300) ~ 0.233
+            // cum(50) = 0.384 < 0.40, cum(50,100) = 0.767 >= 0.40 -> keep = {50, 100}, exclude 300!
+            QumaSamplingParams tp{};
+            tp.temperature = 1.0f;
+            tp.top_k       = 3;
+            tp.top_p       = 0.40f;
+            for (int i = 0; i < 500; ++i) {
+                const int32_t s = sample_logits_vector(lg.data(), (uint32_t) lg.size(), tp, rng);
+                CHECK(s == 50 || s == 100, "top_p=0.40 truncates tail token 300 cleanly");
+            }
+        }
+
+        // 5e: Monte Carlo Chi-Squared Unbiasedness Check (100,000 draws, temp=0.7, top_k=5, top_p=0.90)
+        {
+            const float raw[6] = { 2.4f, 1.9f, 1.3f, 0.8f, 0.2f, -1.0f };
+            QumaSamplingParams mc{};
+            mc.temperature = 0.7f;
+            mc.top_k       = 5;
+            mc.top_p       = 0.90f;
+            // Compute exact analytical target distribution over top_k=5 then top_p=0.90
+            double w[5];
+            double tot = 0.0;
+            for (int i = 0; i < 5; ++i) {
+                w[i] = std::exp(((double) raw[i] - (double) raw[0]) / (double) mc.temperature);
+                tot += w[i];
+            }
+            int keep = 5;
+            double cum = 0.0;
+            for (int i = 0; i < 5; ++i) {
+                cum += w[i];
+                if (cum >= (double) mc.top_p * tot) { keep = i + 1; break; }
+            }
+            double theo[6] = {};
+            for (int i = 0; i < keep; ++i) theo[i] = w[i] / cum;
+
+            constexpr int N_DRAWS = 100000;
+            int obs[6] = {};
+            QumaSplitMix64 rng(20270102ULL);
+            for (int n = 0; n < N_DRAWS; ++n) {
+                const int32_t s = sample_logits_vector(raw, 6u, mc, rng);
+                CHECK(s >= 0 && s < keep, "Monte Carlo draw strictly inside top_p nucleus");
+                if (s >= 0 && s < 6) ++obs[s];
+            }
+            double chi2 = 0.0;
+            for (int i = 0; i < keep; ++i) {
+                const double exp_c = theo[i] * (double) N_DRAWS;
+                const double diff  = (double) obs[i] - exp_c;
+                chi2 += (diff * diff) / exp_c;
+            }
+            // df = keep - 1 (<= 4); 99.9% critical value for df=4 is 18.47 (df=3 is 16.27)
+            CHECK(chi2 < 20.0, "Monte Carlo chi-squared goodness-of-fit must pass (unbiased SplitMix64 sampler)");
+            std::printf("[PASS] QumaSampling: exact penalty formula & order, monotonicity, Top-K/Top-P & Chi2=%.3f (keep=%d, N=%d)\n",
+                        chi2, keep, N_DRAWS);
+        }
+    }
 
     std::printf("\n=== SUMMARY: %s (%d failures) ===\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
