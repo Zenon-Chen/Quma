@@ -654,9 +654,7 @@ public:
                                 const XeLpDraftBudget & budget,
                                 const int32_t         * top_ids,
                                 const float             scores[7][16][16],
-                                XeLpDraftTree         & out_tree,
-                                float                   sample_temp = 0.0f,
-                                XeLpRng               * rng = nullptr) {
+                                XeLpDraftTree         & out_tree) {
         const int32_t A           = std::clamp<int32_t>(budget.A, 1, XELP_MAX_DRAFT_A);
         const int32_t eff_n_nodes = std::clamp<int32_t>(budget.eff_n_nodes, 2, XELP_MAX_VERIFY_N);
 
@@ -664,82 +662,6 @@ public:
         out_tree.N         = 1;
         out_tree.tokens[0] = anchor_tok;
         out_tree.parent[0] = -1;
-
-        // Issue #14: Lossless Stochastic Proposal Tree for temp > 0 (exact SpecInfer without-replacement sampling!)
-        if (sample_temp > 0.0f && rng != nullptr) {
-            const float inv_t = 1.0f / std::max(sample_temp, 0.05f);
-            auto fill_node_q = [&](int u, int p, int pi) {
-                const float * row = scores[p][pi];
-                float mx = row[0];
-                for (int j = 1; j < 16; ++j) if (row[j] > mx) mx = row[j];
-                double sm = 0.0;
-                float q[16];
-                for (int j = 0; j < 16; ++j) {
-                    q[j] = std::exp((row[j] - mx) * inv_t);
-                    sm += (double) q[j];
-                }
-                const float inv_s = (sm > 1e-30) ? (float)(1.0 / sm) : (1.0f / 16.0f);
-                out_tree.has_draft_q[u] = true;
-                for (int j = 0; j < 16; ++j) {
-                    out_tree.draft_q_ids[u][j]  = top_ids[p * 16 + j];
-                    out_tree.draft_q_prob[u][j] = q[j] * inv_s;
-                }
-            };
-            auto sample_q_masked = [&](int u, const bool used_mask[16]) -> int {
-                double rem_sum = 0.0;
-                for (int j = 0; j < 16; ++j) if (!used_mask[j]) rem_sum += (double) out_tree.draft_q_prob[u][j];
-                if (rem_sum <= 1e-12) return -1;
-                const double thr = (double) rng->next_f32() * rem_sum;
-                double acc = 0.0;
-                int last_valid = -1;
-                for (int j = 0; j < 16; ++j) {
-                    if (used_mask[j]) continue;
-                    last_valid = j;
-                    acc += (double) out_tree.draft_q_prob[u][j];
-                    if (acc >= thr) return j;
-                }
-                return last_valid;
-            };
-
-            bool used[16][16] = {};
-            int  node_dp[16]  = {};
-            int  node_cj[16]  = {};
-            int  cur_u        = 0;
-            // Primary sampled chain along depth 0..A-1
-            for (int32_t p = 0; p < A && out_tree.N < eff_n_nodes; ++p) {
-                const int pi = (p == 0) ? 0 : node_cj[cur_u];
-                if (!out_tree.has_draft_q[cur_u]) fill_node_q(cur_u, p, pi);
-                const int j = sample_q_masked(cur_u, used[cur_u]);
-                if (j < 0) break;
-                used[cur_u][j] = true;
-                const int nu = out_tree.N++;
-                out_tree.tokens[nu] = out_tree.draft_q_ids[cur_u][j];
-                out_tree.parent[nu] = cur_u;
-                node_dp[nu] = p + 1;
-                node_cj[nu] = j;
-                cur_u = nu;
-            }
-            // If budget has extra slots (e.g. eff_n_nodes > A+1), add without-replacement sibling branches at shallow nodes
-            for (int pass = 0; pass < 4 && out_tree.N < eff_n_nodes; ++pass) {
-                for (int u = 0; u < out_tree.N && out_tree.N < eff_n_nodes; ++u) {
-                    const int p = node_dp[u];
-                    if (p >= A) continue;
-                    if (!out_tree.has_draft_q[u]) fill_node_q(u, p, (p == 0) ? 0 : node_cj[u]);
-                    const int j = sample_q_masked(u, used[u]);
-                    if (j < 0) continue;
-                    used[u][j] = true;
-                    const int nu = out_tree.N++;
-                    out_tree.tokens[nu] = out_tree.draft_q_ids[u][j];
-                    out_tree.parent[nu] = u;
-                    node_dp[nu] = p + 1;
-                    node_cj[nu] = j;
-                }
-            }
-            int mx_d = 1;
-            for (int u = 1; u < out_tree.N; ++u) if (node_dp[u] > mx_d) mx_d = node_dp[u];
-            adapt_last_depth = mx_d;
-            return xelp_emit_hl_dfs_bytecode(out_tree);
-        }
 
         if (!cfg.use_tree) {
             int prev_idx = 0;
@@ -829,15 +751,13 @@ public:
                                        const float           * h_gate,
                                        XeLpDraftTree         & out_tree,
                                        const int32_t         * draft_id_map = nullptr,
-                                       size_t                  draft_id_map_len = 0,
-                                       float                   sample_temp = 0.0f,
-                                       XeLpRng               * rng = nullptr) {
+                                       size_t                  draft_id_map_len = 0) {
         if (!selector.ready()) return false;
         float   scores[7][16][16];
         int32_t clean_ids[7 * 16];
         selector.score_lattice(anchor_tok, budget.A, h_top_ids, h_top_vals, h_gate,
                                scores, clean_ids, cfg.logit_scale, draft_id_map, draft_id_map_len);
-        return build_tree_from_scores(anchor_tok, budget, clean_ids, scores, out_tree, sample_temp, rng);
+        return build_tree_from_scores(anchor_tok, budget, clean_ids, scores, out_tree);
     }
 
     void record_acceptance(int32_t n_accepted_draft) {
@@ -894,56 +814,122 @@ public:
 };
 
 // ============================================================================
-// 4. Issue #14: Zero-Overhead Greedy Default + Repeat Penalty + Lossless SpecInfer Sampler
+// 4. Issue #14: Zero-Overhead Greedy Default + Request-Generated Penalties +
+//               Exact Deterministic-Tree Speculative Sampling (4-Platform Unified)
+//
+//    Penalty scope: ONLY tokens generated in the current request (gen_counts[tok]).
+//    Exact penalty order for cnt > 0:
+//      1) repeat_penalty:    v = (v > 0) ? (v / rp) : (v * rp)
+//      2) presence_penalty:  v -= presence_penalty
+//      3) frequency_penalty: v -= frequency_penalty * cnt
+//
+//    Exact Deterministic-Tree Speculative Sampling Theorem:
+//      DFlash2 draft_tree is a pure deterministic function of the prefix (never
+//      consumes rng). At each visited tree node cur:
+//        - Apply baseline gen_counts + incremental accepted path tokens [root->cur)
+//        - Apply temperature / top_k / top_p and draw y using SplitMix64 rng
+//        - If y matches a child v of cur (tree.tokens[v] == y), accept v, increment
+//          path count for y, and descend to cur = v; else stop with bonus_tok = y.
+//      100% mathematically unbiased for any tree topology and 100% bit-exact
+//      token-for-token with pure N=1 decoding under the same seed (including across
+//      Alg-6 N=1 bypass bursts).
 // ============================================================================
 struct XeLpSampler {
-    float    temp           = 0.0f;
-    float    top_p          = 1.0f;
-    float    repeat_penalty = 1.0f;
-    int32_t  repeat_last_n  = 64;
-    uint64_t init_seed      = 42ULL;
+    float    temp              = 0.0f;
+    float    top_p             = 1.0f;
+    int32_t  top_k             = 0;     // 0 = disabled (full vocabulary)
+    float    presence_penalty  = 0.0f;
+    float    frequency_penalty = 0.0f;
+    float    repeat_penalty    = 1.0f;
+    uint64_t init_seed         = 42ULL;
     XeLpRng  rng{};
 
-    std::vector<uint32_t>                  seen_stamp;
-    uint32_t                               cur_stamp = 1u;
-    std::vector<float>                     prob_buf;
+    int32_t                                vocab_size = 0;
+    std::vector<uint32_t>                  gen_counts;
+    std::vector<int32_t>                   gen_unique;
+    std::vector<double>                    w_buf;
     std::vector<std::pair<float, int32_t>> cand_buf;
+    std::vector<float>                     node_logits_buf;
 
-    void configure(int32_t vocab, float t, float tp, float rp, int32_t rln, uint64_t sd) {
-        temp           = (t > 0.0f) ? t : 0.0f;
-        top_p          = std::clamp(tp, 0.01f, 1.0f);
-        repeat_penalty = std::clamp(rp, 1.0f, 2.5f);
-        repeat_last_n  = std::clamp(rln, 0, 4096);
-        init_seed      = sd;
+    void configure(int32_t  vocab,
+                   float    t,
+                   float    tp,
+                   int32_t  tk,
+                   float    pres_pen,
+                   float    freq_pen,
+                   float    rep_pen,
+                   uint64_t sd) {
+        vocab_size        = (vocab > 0) ? vocab : 0;
+        temp              = (std::isfinite(t) && t > 0.0f) ? t : 0.0f;
+        top_p             = (std::isfinite(tp) && tp > 0.0f && tp < 1.0f) ? tp : 1.0f;
+        top_k             = (tk > 0) ? tk : 0;
+        presence_penalty  = std::isfinite(pres_pen) ? pres_pen : 0.0f;
+        frequency_penalty = std::isfinite(freq_pen) ? freq_pen : 0.0f;
+        repeat_penalty    = (std::isfinite(rep_pen) && rep_pen > 0.0f) ? rep_pen : 1.0f;
+        init_seed         = sd;
         rng.seed(sd);
-        if (is_active() && vocab > 0) {
-            if (seen_stamp.size() < (size_t) vocab) seen_stamp.assign((size_t) vocab, 0u);
-            if (temp > 0.0f && prob_buf.size() < (size_t) vocab) prob_buf.assign((size_t) vocab, 0.0f);
+
+        gen_unique.clear();
+        if (has_penalty() && vocab_size > 0) {
+            gen_counts.assign((size_t) vocab_size, 0u);
+        } else {
+            gen_counts.clear();
+        }
+        if (is_active() && vocab_size > 0) {
+            node_logits_buf.resize((size_t) vocab_size);
         }
     }
 
-    void reset_rng() { rng.seed(init_seed); }
-    bool is_active() const { return temp > 0.0f || repeat_penalty != 1.0f; }
-    bool is_stochastic() const { return temp > 0.0f; }
-
-    void apply_repeat_penalty(float * logits, int32_t vocab, const int32_t * hist, size_t hist_len) {
-        if (repeat_penalty == 1.0f || repeat_last_n <= 0 || !hist || hist_len == 0) return;
-        if (seen_stamp.size() < (size_t) vocab) seen_stamp.assign((size_t) vocab, 0u);
-        ++cur_stamp;
-        if (cur_stamp == 0u) {
-            std::fill(seen_stamp.begin(), seen_stamp.end(), 0u);
-            cur_stamp = 1u;
+    void reset_request() {
+        for (int32_t tid : gen_unique) {
+            if (tid >= 0 && (size_t) tid < gen_counts.size()) gen_counts[(size_t) tid] = 0u;
         }
-        const size_t n_win = std::min<size_t>(hist_len, (size_t) repeat_last_n);
-        const size_t start = hist_len - n_win;
-        const float  inv_rp = 1.0f / repeat_penalty;
-        for (size_t i = start; i < hist_len; ++i) {
-            const int32_t tid = hist[i];
+        gen_unique.clear();
+        rng.seed(init_seed);
+    }
+
+    void reset_rng() { rng.seed(init_seed); }
+
+    bool has_penalty() const {
+        return repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
+    }
+    bool is_stochastic() const { return temp > 0.0f; }
+    bool is_active() const { return temp > 0.0f || has_penalty(); }
+
+    void record_generated(int32_t tok) {
+        if (!has_penalty() || tok < 0 || vocab_size <= 0 || tok >= vocab_size) return;
+        if (gen_counts.size() < (size_t) vocab_size) gen_counts.assign((size_t) vocab_size, 0u);
+        if (gen_counts[(size_t) tok] == 0u) gen_unique.push_back(tok);
+        ++gen_counts[(size_t) tok];
+    }
+
+    uint32_t generated_count(int32_t tok) const {
+        if (tok < 0 || (size_t) tok >= gen_counts.size()) return 0u;
+        return gen_counts[(size_t) tok];
+    }
+
+    inline float apply_penalty_scalar(float v, uint32_t cnt) const {
+        if (cnt == 0u) return v;
+        if (repeat_penalty != 1.0f) {
+            v = (v > 0.0f) ? (v / repeat_penalty) : (v * repeat_penalty);
+        }
+        if (presence_penalty != 0.0f) {
+            v -= presence_penalty;
+        }
+        if (frequency_penalty != 0.0f) {
+            v -= frequency_penalty * (float) cnt;
+        }
+        return v;
+    }
+
+    void apply_penalties_inplace(float * logits, int32_t vocab) const {
+        if (!has_penalty() || !logits || vocab <= 0 || gen_unique.empty()) return;
+        for (int32_t tid : gen_unique) {
             if (tid < 0 || tid >= vocab) continue;
-            if (seen_stamp[(size_t) tid] == cur_stamp) continue;
-            seen_stamp[(size_t) tid] = cur_stamp;
-            const float v = logits[tid];
-            logits[tid] = (v > 0.0f) ? (v * inv_rp) : (v * repeat_penalty);
+            const uint32_t cnt = gen_counts[(size_t) tid];
+            if (cnt > 0u) {
+                logits[tid] = apply_penalty_scalar(logits[tid], cnt);
+            }
         }
     }
 
@@ -956,175 +942,245 @@ struct XeLpSampler {
         return best_i;
     }
 
-    // Build exact normalized target probability distribution p[0..vocab-1] (with optional top-p nucleus)
-    void build_target_dist(const float * logits, int32_t vocab) {
-        if (prob_buf.size() < (size_t) vocab) prob_buf.assign((size_t) vocab, 0.0f);
-        float mx = logits[0];
-        for (int32_t i = 1; i < vocab; ++i) if (logits[i] > mx) mx = logits[i];
-        const float inv_t = 1.0f / std::max(temp, 1e-4f);
-        double sm = 0.0;
-        for (int32_t i = 0; i < vocab; ++i) {
-            const float d = (logits[i] - mx) * inv_t;
-            const float e = (d > -80.0f) ? std::exp(d) : 0.0f;
-            prob_buf[(size_t) i] = e;
-            sm += (double) e;
-        }
-        const float inv_s = (sm > 1e-30) ? (float)(1.0 / sm) : 0.0f;
-        for (int32_t i = 0; i < vocab; ++i) prob_buf[(size_t) i] *= inv_s;
+    static inline bool is_better_cand(const std::pair<float, int32_t> & a,
+                                      const std::pair<float, int32_t> & b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    }
 
-        if (top_p < 0.9999f) {
-            cand_buf.clear();
-            for (int32_t i = 0; i < vocab; ++i) {
-                const float p = prob_buf[(size_t) i];
-                if (p > 1e-7f) cand_buf.emplace_back(p, i);
-                prob_buf[(size_t) i] = 0.0f;
-            }
-            if (!cand_buf.empty()) {
-                std::sort(cand_buf.begin(), cand_buf.end(),
-                          [](const auto & a, const auto & b) {
-                              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-                          });
-                double cum = 0.0;
-                size_t keep = 0;
-                for (; keep < cand_buf.size(); ++keep) {
-                    cum += (double) cand_buf[keep].first;
-                    if (cum >= (double) top_p) { ++keep; break; }
-                }
-                if (keep == 0) keep = 1;
-                const float renorm = (cum > 1e-30) ? (float)(1.0 / cum) : 1.0f;
-                for (size_t k = 0; k < keep; ++k) {
-                    prob_buf[(size_t) cand_buf[k].second] = cand_buf[k].first * renorm;
+    // Sample one token from ALREADY-penalized logits using exact temperature / top_k / top_p
+    // and exactly one SplitMix64 rng.next_f32() draw when temp > 0.
+    int32_t sample_penalized_logits(const float * logits, int32_t vocab) {
+        if (vocab <= 0 || !logits) return 0;
+        if (temp <= 0.0f) return argmax_host(logits, vocab);
+
+        const double inv_t = 1.0 / (double) temp;
+
+        // Case 1: top_k filtering active (0 < top_k < vocab)
+        if (top_k > 0 && top_k < vocab) {
+            const int32_t K = top_k;
+            if (K <= 256) {
+                cand_buf.resize((size_t) K);
+                for (int32_t i = 0; i < K; ++i) cand_buf[(size_t) i] = { logits[i], i };
+                // std::make_heap with is_better_cand puts the WORST of the top-K at front()
+                std::make_heap(cand_buf.begin(), cand_buf.end(), is_better_cand);
+                for (int32_t i = K; i < vocab; ++i) {
+                    const float v = logits[i];
+                    const auto & worst = cand_buf.front();
+                    if (v > worst.first || (v == worst.first && i < worst.second)) {
+                        std::pop_heap(cand_buf.begin(), cand_buf.end(), is_better_cand);
+                        cand_buf.back() = { v, i };
+                        std::push_heap(cand_buf.begin(), cand_buf.end(), is_better_cand);
+                    }
                 }
             } else {
-                prob_buf[(size_t) argmax_host(logits, vocab)] = 1.0f;
+                cand_buf.resize((size_t) vocab);
+                for (int32_t i = 0; i < vocab; ++i) cand_buf[(size_t) i] = { logits[i], i };
+                std::nth_element(cand_buf.begin(), cand_buf.begin() + (size_t) K, cand_buf.end(), is_better_cand);
+                cand_buf.resize((size_t) K);
             }
-        }
-    }
+            std::sort(cand_buf.begin(), cand_buf.end(), is_better_cand);
 
-    int32_t sample_from_prob_buf(int32_t vocab, double total_mass, const float * fallback_logits) {
-        if (total_mass <= 1e-12) return argmax_host(fallback_logits, vocab);
-        const double thr = (double) rng.next_f32() * total_mass;
-        double acc = 0.0;
-        int32_t last_nz = 0;
+            const double mx = (double) cand_buf[0].first;
+            w_buf.resize((size_t) K);
+            double sum = 0.0;
+            for (int32_t j = 0; j < K; ++j) {
+                const double d = ((double) cand_buf[(size_t) j].first - mx) * inv_t;
+                const double w = (d > -700.0) ? std::exp(d) : 0.0;
+                w_buf[(size_t) j] = w;
+                sum += w;
+            }
+
+            size_t keep      = (size_t) K;
+            double kept_mass = sum;
+            if (top_p < 1.0f && sum > 0.0) {
+                const double target_mass = (double) top_p * sum;
+                double cum = 0.0;
+                keep = 0;
+                for (size_t j = 0; j < (size_t) K; ++j) {
+                    cum += w_buf[j];
+                    ++keep;
+                    if (cum >= target_mass) break;
+                }
+                if (keep == 0) { keep = 1; cum = w_buf[0]; }
+                kept_mass = cum;
+            }
+
+            const double u = (double) rng.next_f32();
+            if (kept_mass <= 0.0) return cand_buf[0].second;
+            const double thr = u * kept_mass;
+            double acc = 0.0;
+            for (size_t j = 0; j < keep; ++j) {
+                acc += w_buf[j];
+                if (acc >= thr) return cand_buf[j].second;
+            }
+            return cand_buf[keep - 1].second;
+        }
+
+        // Case 2: Full vocabulary (top_k == 0 || top_k >= vocab)
+        float mx_f = logits[0];
+        for (int32_t i = 1; i < vocab; ++i) {
+            if (logits[i] > mx_f) mx_f = logits[i];
+        }
+        const double mx = (double) mx_f;
+        w_buf.resize((size_t) vocab);
+        double sum = 0.0;
         for (int32_t i = 0; i < vocab; ++i) {
-            const float p = prob_buf[(size_t) i];
-            if (p > 0.0f) {
-                last_nz = i;
-                acc += (double) p;
-                if (acc >= thr) return i;
+            const double d = ((double) logits[i] - mx) * inv_t;
+            const double w = (d > -700.0) ? std::exp(d) : 0.0;
+            w_buf[(size_t) i] = w;
+            sum += w;
+        }
+
+        if (top_p >= 1.0f) {
+            const double u = (double) rng.next_f32();
+            if (sum <= 0.0) return argmax_host(logits, vocab);
+            const double thr = u * sum;
+            double acc = 0.0;
+            int32_t last_nz = 0;
+            for (int32_t i = 0; i < vocab; ++i) {
+                const double w = w_buf[(size_t) i];
+                if (w > 0.0) {
+                    last_nz = i;
+                    acc += w;
+                    if (acc >= thr) return i;
+                }
+            }
+            return last_nz;
+        }
+
+        // Full-vocab + nucleus top_p: exact two-tier filter (100% mathematically identical to full sort)
+        const double target_mass = (double) top_p * sum;
+        const double hi_thresh   = 1e-7 * sum;
+        cand_buf.clear();
+        double hi_sum = 0.0;
+        for (int32_t i = 0; i < vocab; ++i) {
+            const double w = w_buf[(size_t) i];
+            if (w >= hi_thresh && w > 0.0) {
+                cand_buf.emplace_back(logits[i], i);
+                hi_sum += w;
             }
         }
-        return last_nz;
+        if (hi_sum < target_mass || cand_buf.empty()) {
+            cand_buf.clear();
+            cand_buf.reserve((size_t) vocab);
+            for (int32_t i = 0; i < vocab; ++i) {
+                if (w_buf[(size_t) i] > 0.0) cand_buf.emplace_back(logits[i], i);
+            }
+        }
+        std::sort(cand_buf.begin(), cand_buf.end(), is_better_cand);
+
+        double cum = 0.0;
+        size_t keep = 0;
+        for (size_t j = 0; j < cand_buf.size(); ++j) {
+            cum += w_buf[(size_t) cand_buf[j].second];
+            ++keep;
+            if (cum >= target_mass) break;
+        }
+        if (keep == 0 && !cand_buf.empty()) {
+            keep = 1;
+            cum  = w_buf[(size_t) cand_buf[0].second];
+        }
+
+        const double u = (double) rng.next_f32();
+        if (keep == 0 || cum <= 0.0) return argmax_host(logits, vocab);
+        const double thr = u * cum;
+        double acc = 0.0;
+        for (size_t j = 0; j < keep; ++j) {
+            acc += w_buf[(size_t) cand_buf[j].second];
+            if (acc >= thr) return cand_buf[j].second;
+        }
+        return cand_buf[keep - 1].second;
     }
 
-    int32_t sample_logits_inplace(float * logits, int32_t vocab, const int32_t * hist, size_t hist_len) {
-        apply_repeat_penalty(logits, vocab, hist, hist_len);
-        if (temp <= 0.0f) return argmax_host(logits, vocab);
-        build_target_dist(logits, vocab);
-        return sample_from_prob_buf(vocab, 1.0, logits);
+    int32_t sample_logits_inplace(float * logits, int32_t vocab) {
+        apply_penalties_inplace(logits, vocab);
+        return sample_penalized_logits(logits, vocab);
     }
 
-    // Exact Speculative Tree Acceptance for repeat_penalty (deterministic) & temp > 0 (Lossless SpecInfer!)
-    bool extract_accept_path_sampled(
+    // Exact Deterministic-Tree Speculative Sampling with On-Demand Node Logits Fetcher!
+    // Only fetches d_logits[cur] for actually visited tree nodes (1 <= visited <= N).
+    // Temporarily applies incremental path penalties for accepted draft tokens and
+    // cleanly rolls them back before returning (caller commits acc.emitted_tokens via record_generated).
+    template<typename FetchNodeFn>
+    bool extract_accept_path_sampled_ondemand(
             const XeLpDraftTree & tree,
-            float               * logits_n_v, // [N, vocab], modified in-place
             int32_t               vocab,
-            const int32_t       * hist,
-            size_t                hist_len,
             int32_t               max_emit_tokens,
             int32_t               eos_id,
             int32_t               pad_id,
-            XeLpAcceptResult    & out) {
+            XeLpAcceptResult    & out,
+            FetchNodeFn        && fetch_node_logits) {
         out = XeLpAcceptResult{};
-        if (tree.N < 1 || tree.N > XELP_MAX_BATCH_N || !logits_n_v || vocab <= 0) return false;
+        if (tree.N < 1 || tree.N > XELP_MAX_BATCH_N || vocab <= 0) return false;
+        if (node_logits_buf.size() < (size_t) vocab) node_logits_buf.resize((size_t) vocab);
+        if (has_penalty() && gen_counts.size() < (size_t) vocab) gen_counts.assign((size_t) vocab, 0u);
 
-        std::vector<int32_t> path_hist;
-        if (repeat_penalty != 1.0f && repeat_last_n > 0 && hist && hist_len > 0) {
-            const size_t n_keep = std::min<size_t>(hist_len, (size_t) repeat_last_n);
-            path_hist.assign(hist + (hist_len - n_keep), hist + hist_len);
+        const int32_t emit_cap = (max_emit_tokens >= 0) ? std::min<int32_t>(max_emit_tokens, 16) : 16;
+        if (emit_cap == 0) {
+            out.path[0]   = 0;
+            out.raw_acc   = 1;
+            out.valid_acc = 1;
+            return true;
         }
+        const size_t  saved_uniq_sz = gen_unique.size();
+        int32_t       temp_added[16] = {};
+        int32_t       n_temp         = 0;
 
-        int32_t cur = 0;
-        int32_t n_acc = 0;
+        int32_t cur       = 0;
+        int32_t n_acc     = 0;
         int32_t bonus_tok = 0;
+        bool    stopped_early_eog = false;
+        bool    stopped_early_cap = false;
 
         for (;;) {
             out.path[n_acc++] = cur;
-            float * row = logits_n_v + (size_t) cur * (size_t) vocab;
-            apply_repeat_penalty(row, vocab, path_hist.data(), path_hist.size());
+            fetch_node_logits(cur, node_logits_buf.data());
+            const int32_t pred = sample_logits_inplace(node_logits_buf.data(), vocab);
 
-            if (temp <= 0.0f) {
-                const int32_t pred = argmax_host(row, vocab);
-                int32_t match = -1;
-                for (int32_t v = cur + 1; v < tree.N; ++v) {
-                    if (tree.parent[v] == cur && tree.tokens[v] == pred) { match = v; break; }
-                }
-                if (match < 0) { bonus_tok = pred; break; }
-                if (repeat_penalty != 1.0f) path_hist.push_back(pred);
-                cur = match;
-            } else {
-                build_target_dist(row, vocab);
-                int32_t ch_nodes[16];
-                int32_t n_ch = 0;
-                for (int32_t v = cur + 1; v < tree.N; ++v) {
-                    if (tree.parent[v] == cur && n_ch < 16) ch_nodes[n_ch++] = v;
-                }
-                int32_t accepted_v = -1;
-                double  Z_cur      = 1.0;
-                if (n_ch > 0 && tree.has_draft_q[cur]) {
-                    float q_rem[16];
-                    for (int k = 0; k < 16; ++k) q_rem[k] = tree.draft_q_prob[cur][k];
-                    for (int ci = 0; ci < n_ch; ++ci) {
-                        const int32_t v   = ch_nodes[ci];
-                        const int32_t tok = tree.tokens[v];
-                        int j = -1;
-                        for (int k = 0; k < 16; ++k) {
-                            if (tree.draft_q_ids[cur][k] == tok) { j = k; break; }
-                        }
-                        const double qv = (j >= 0) ? (double) q_rem[j] : 0.0;
-                        const double pv = (tok >= 0 && tok < vocab) ? (double) prob_buf[(size_t) tok] : 0.0;
-                        const double r  = (double) rng.next_f32();
-                        if (qv > 0.0 && r * qv * Z_cur < pv) {
-                            accepted_v = v;
-                            break;
-                        }
-                        // Exact O(16) residual update: p_new_raw(x) = max(0, p_raw(x) - Z_cur * q_rem(x))
-                        double removed = 0.0;
-                        for (int k = 0; k < 16; ++k) {
-                            if (q_rem[k] <= 0.0f) continue;
-                            const int32_t tid = tree.draft_q_ids[cur][k];
-                            if (tid < 0 || tid >= vocab) continue;
-                            const float sub   = (float)(Z_cur * (double) q_rem[k]);
-                            const float old_p = prob_buf[(size_t) tid];
-                            const float new_p = (old_p > sub) ? (old_p - sub) : 0.0f;
-                            removed += (double)(old_p - new_p);
-                            prob_buf[(size_t) tid] = new_p;
-                        }
-                        Z_cur = std::max(0.0, Z_cur - removed);
-                        if (j >= 0) q_rem[j] = 0.0f;
-                        double qsum = 0.0;
-                        for (int k = 0; k < 16; ++k) qsum += (double) q_rem[k];
-                        if (qsum > 1e-12) {
-                            const float inv_q = (float)(1.0 / qsum);
-                            for (int k = 0; k < 16; ++k) q_rem[k] *= inv_q;
-                        } else {
-                            for (int k = 0; k < 16; ++k) q_rem[k] = 0.0f;
-                        }
-                    }
-                }
-                if (accepted_v >= 0) {
-                    if (repeat_penalty != 1.0f) path_hist.push_back(tree.tokens[accepted_v]);
-                    cur = accepted_v;
-                } else {
-                    bonus_tok = sample_from_prob_buf(vocab, Z_cur, row);
+            int32_t match = -1;
+            for (int32_t v = cur + 1; v < tree.N; ++v) {
+                if (tree.parent[v] == cur && tree.tokens[v] == pred) {
+                    match = v;
                     break;
                 }
             }
+            if (match < 0) {
+                bonus_tok = pred;
+                break;
+            }
+            // Matched draft child `match` (token = pred): check EOG / emit cap before fetching child logits
+            // so we never waste a D2H copy or advance RNG past EOG / n_predict!
+            if (pred == eos_id || pred == pad_id) {
+                out.path[n_acc++] = match;
+                bonus_tok = pred;
+                stopped_early_eog = true;
+                break;
+            }
+            if (n_acc >= emit_cap) {
+                out.path[n_acc++] = match;
+                bonus_tok = pred;
+                stopped_early_cap = true;
+                break;
+            }
+            if (has_penalty() && pred >= 0 && pred < vocab) {
+                if (gen_counts[(size_t) pred] == 0u) gen_unique.push_back(pred);
+                ++gen_counts[(size_t) pred];
+                temp_added[n_temp++] = pred;
+            }
+            cur = match;
+        }
+
+        // Roll back temporary path penalty increments cleanly
+        if (n_temp > 0) {
+            for (int32_t i = n_temp - 1; i >= 0; --i) {
+                --gen_counts[(size_t) temp_added[i]];
+            }
+            gen_unique.resize(saved_uniq_sz);
         }
 
         out.raw_acc   = n_acc;
         out.bonus_tok = bonus_tok;
-        const int32_t emit_cap = (max_emit_tokens >= 0) ? std::min<int32_t>(max_emit_tokens, 16) : 16;
+
         int32_t valid_acc = 1;
         out.n_emitted = 0;
         out.hit_eog   = false;
@@ -1140,7 +1196,9 @@ struct XeLpSampler {
             }
         }
         if (!out.hit_eog) {
-            if (out.n_emitted < emit_cap) out.emitted_tokens[out.n_emitted++] = bonus_tok;
+            if (!stopped_early_eog && !stopped_early_cap && out.n_emitted < emit_cap) {
+                out.emitted_tokens[out.n_emitted++] = bonus_tok;
+            }
             out.next_anchor_tok = bonus_tok;
         }
         out.valid_acc = valid_acc;
@@ -1149,5 +1207,23 @@ struct XeLpSampler {
             if (out.path[k] != k) { out.need_kv_compact = true; break; }
         }
         return true;
+    }
+
+    // Convenience overload reading from contiguous in-memory [N, vocab] logits (non-destructive!)
+    bool extract_accept_path_sampled(
+            const XeLpDraftTree & tree,
+            const float         * logits_n_v,
+            int32_t               vocab,
+            int32_t               max_emit_tokens,
+            int32_t               eos_id,
+            int32_t               pad_id,
+            XeLpAcceptResult    & out) {
+        if (!logits_n_v) return false;
+        return extract_accept_path_sampled_ondemand(
+            tree, vocab, max_emit_tokens, eos_id, pad_id, out,
+            [&](int32_t node_idx, float * dst) {
+                std::memcpy(dst, logits_n_v + (size_t) node_idx * (size_t) vocab,
+                            (size_t) vocab * sizeof(float));
+            });
     }
 };

@@ -698,9 +698,6 @@ struct XeLpDraftTree {
     int32_t  dfs_n_ops      = 0;
     int32_t  dfs_ops[32]    = {};
     int32_t  max_stack_used = 0;
-    int32_t  draft_q_ids[16][16]  = {}; // Top-16 draft candidate IDs per node (for lossless rejection sampling)
-    float    draft_q_prob[16][16] = {}; // Normalized draft proposal distribution q_u(x) over top-16
-    bool     has_draft_q[16]      = {};
 
     void build_derived() {
         depth[0] = 0;
