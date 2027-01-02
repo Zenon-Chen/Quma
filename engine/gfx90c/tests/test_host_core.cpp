@@ -352,7 +352,12 @@ int main(int argc, char ** argv) {
     CHECK(sizeof(QumaHeader) == 512, "QumaHeader must be 512 bytes");
     CHECK(sizeof(QumaTensorDesc) == 128, "QumaTensorDesc must be 128 bytes");
     CHECK(QUMA_ALIGN == 256, "QUMA_ALIGN must be 256");
-    std::printf("[PASS] QumaHeader=%zu B, QumaTensorDesc=%zu B, all 26 kernarg structs <= 128 B & 8B-aligned\n",
+    CHECK(QUMA_LM4_I8_G32_SOA == 23 && QUMA_VQ4D_S8_F16_SOA == 24 && QUMA_VQ4D_S10_F16_SOA == 25,
+          "Phase 9B QumaDType enum values (23, 24, 25) locked");
+    CHECK(sizeof(QumaPrefillDenseArgs) == 56 && sizeof(QumaGdnBaFusedArgs) == 48 &&
+          sizeof(QumaGdnConvArgs) == 64 && sizeof(QumaDf2QkRopeKvArgs) == 112 &&
+          sizeof(QumaDf2GqaArgs) == 80, "Phase 9B kernarg struct sizes exact");
+    std::printf("[PASS] QumaHeader=%zu B, QumaTensorDesc=%zu B, all Phase 9B kernarg structs <= 128 B & 8B-aligned\n",
                 sizeof(QumaHeader), sizeof(QumaTensorDesc));
 
     // ------------------------------------------------------------------------

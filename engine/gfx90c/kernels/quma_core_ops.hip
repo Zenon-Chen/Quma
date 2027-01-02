@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Quma-5800H — Bare-Metal gfx90c (GCN5 Wave64) Core Architectural Kernel Suite for Qwen4-35B-A3B
-// Ownership: ALL 33 non-GEMV/non-MoE kernels declared in include/quma_kernel_abi.h.
+// Ownership: ALL 46 non-GEMV/non-MoE kernels declared in include/quma_kernel_abi.h
+//            (Phase 9B: Alg-4 0-Barrier GDN + Alg-5 N<=64 Batch Prefill + Alg-6 2048 Ring KV).
 // Compile:
 //   clang++ -x hip -O3 -std=c++17 --cuda-device-only --offload-arch=gfx90c -I include \
 //     -Xarch_device -Rpass-analysis=kernel-resource-usage -c kernels/quma_core_ops.hip -o build/quma_core_ops.o
 // Target Rules (AMD Cezanne Vega 8 gfx90c):
 //   - Native Wave64 (warpSize == 64, 256 threads = 4 waves, 128 threads = 2 waves, 64 threads = 1 wave)
-//   - 0 SGPR spills, 0 VGPR spills, 0 Scratch bytes across ALL 33 kernels
-//   - 1-SGPR constant-bus hoisting on v_and_or_b32 / v_pk_fma_f16 (hc_up_pre_nt1..8)
+//   - 0 SGPR spills, 0 VGPR spills, 0 Scratch bytes across ALL 46 kernels
+//   - 1-SGPR constant-bus hoisting on v_and_or_b32 / v_pk_fma_f16 (hc_up_pre_nt1..8 & prefill)
 //   - 512B-aligned LDS, 0 atomicAdd (100% bit-exact deterministic)
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -57,10 +58,6 @@ static __device__ __forceinline__ float q_silu(float x) {
 
 static __device__ __forceinline__ float q_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
-}
-
-static __device__ __forceinline__ float q_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
 // Deterministic 4-tap Conv1D dot product: prevents LLVM FP_CONTRACT from swapping
@@ -312,36 +309,32 @@ static __device__ __forceinline__ void hc_up_pre_impl(QumaHcUpPreGatedArgs args)
     }
 }
 
-// Templated Heavy-Light DFS Tree GDN Recurrence (MAX_SLOTS=1 -> 5 KiB LDS; MAX_SLOTS=2 -> 9 KiB LDS)
+// Templated Heavy-Light DFS Tree GDN Recurrence (Alg-4 Stage 3: 0-Barrier, 4 KiB / 8 KiB LDS!)
+//   Consumes pre-L2-normalized Q/K from conv_out_va and pre-activated (beta, g_val) from ba_va!
 //   Grid: (32 V-heads, 16 col-blocks, 1), Block: (64, 1, 1) [1 single Wave64!]
+//   MAX_SLOTS=1 -> exact 4096 B LDS (10w/SIMD); MAX_SLOTS=2 -> exact 8192 B LDS (8w/SIMD)!
 template<int MAX_SLOTS>
 static __device__ __forceinline__ void gdn_rec_tree_impl(QumaGdnRecArgs args) {
     const int vh    = blockIdx.x;
     const int kh    = vh >> 1;
-    const int tid   = threadIdx.x; // 0..63 (1 Wave64!)
+    const int tid   = threadIdx.x; // 0..63 (1 Wave64 -> 0 barriers needed for per-lane s_stack!)
     const int col   = blockIdx.y * 8 + (tid >> 3);
     const int lane8 = tid & 7;
 
-    __shared__ float  s_q[128];
-    __shared__ float  s_k[128];
-    __shared__ float4 s_stack[MAX_SLOTS][64][4];
+    __shared__ float4 s_stack[MAX_SLOTS][64][4]; // 4096 B (s1) or 8192 B (s2), exact 512B multiple!
 
-    const float   * __restrict__ conv_out = reinterpret_cast<const float   *>(args.conv_out_va);
-    const float   * __restrict__ ba       = reinterpret_cast<const float   *>(args.ba_va);
-    const float   * __restrict__ gdn_a    = reinterpret_cast<const float   *>(args.gdn_a_va);
-    const float   * __restrict__ dt_bias  = reinterpret_cast<const float   *>(args.dt_bias_va);
-    const float4  * __restrict__ sp4      = reinterpret_cast<const float4  *>(args.ssm_state_va)
-                                          + (((size_t) vh * 128 + col) * 32);
-    float         * __restrict__ out      = reinterpret_cast<float         *>(args.out_va);
-    const int32_t * __restrict__ dfs_ops  = reinterpret_cast<const int32_t *>(args.dfs_ops_va);
-    const int32_t * __restrict__ dfs_nops = reinterpret_cast<const int32_t *>(args.dfs_n_ops_va);
+    QUMA_CGLOBAL(float)   conv_out = reinterpret_cast<QUMA_CGLOBAL(float)>(args.conv_out_va);
+    QUMA_CONST(float)     ba       = reinterpret_cast<QUMA_CONST(float)>(args.ba_va);
+    QUMA_CGLOBAL(float4)  sp4      = reinterpret_cast<QUMA_CGLOBAL(float4)>(args.ssm_state_va)
+                                   + (((size_t) vh * 128 + col) * 32);
+    float * __restrict__  out      = reinterpret_cast<float *>(args.out_va);
+    QUMA_CONST(int32_t)   dfs_ops  = reinterpret_cast<QUMA_CONST(int32_t)>(args.dfs_ops_va);
+    QUMA_CONST(int32_t)   dfs_nops = reinterpret_cast<QUMA_CONST(int32_t)>(args.dfs_n_ops_va);
 
     float4 s4[4];
     #pragma unroll
     for (int r = 0; r < 4; ++r) s4[r] = sp4[r * 8 + lane8];
 
-    const float a_h       = gdn_a[vh];
-    const float dt_h      = dt_bias[vh];
     const float out_scale = 0.0883883476f; // 1 / sqrt(128)
     const int   n_ops     = dfs_nops[0];
 
@@ -360,31 +353,20 @@ static __device__ __forceinline__ void gdn_rec_tree_impl(QumaGdnRecArgs args) {
             continue;
         }
         const int t = op;
-        const float * base  = conv_out + (size_t) t * 8192;
-        const float * q_raw = base + kh * 128;
-        const float * k_raw = base + 2048 + kh * 128;
-        const float * v_raw = base + 4096 + vh * 128;
+        QUMA_CGLOBAL(float)  base  = conv_out + (size_t) t * 8192;
+        QUMA_CGLOBAL(float4) sq4   = reinterpret_cast<QUMA_CGLOBAL(float4)>(base + kh * 128);
+        QUMA_CGLOBAL(float4) sk4   = reinterpret_cast<QUMA_CGLOBAL(float4)>(base + 2048 + kh * 128);
+        const float          v_col = (base + 4096 + vh * 128)[col];
 
-        const float q0 = q_raw[tid], q1 = q_raw[tid + 64];
-        const float k0 = k_raw[tid], k1 = k_raw[tid + 64];
-        const float iq = rsqrtf(wave64_sum(q0 * q0 + q1 * q1) + 128.0f * args.rms_eps);
-        const float ik = rsqrtf(wave64_sum(k0 * k0 + k1 * k1) + 128.0f * args.rms_eps);
-        s_q[tid] = q0 * iq; s_q[tid + 64] = q1 * iq;
-        s_k[tid] = k0 * ik; s_k[tid + 64] = k1 * ik;
-        __syncthreads();
+        const float beta  = ba[(size_t) t * 64 + vh];
+        const float g_val = ba[(size_t) t * 64 + 32 + vh];
 
-        const float beta  = q_sigmoid(ba[(size_t) t * 64 + vh]);
-        const float alpha = ba[(size_t) t * 64 + 32 + vh] + dt_h;
-        const float g_val = expf(q_softplus(alpha) * a_h);
-        const float v_col = v_raw[col];
-
-        const float4 * sk4 = reinterpret_cast<const float4 *>(s_k);
-        const float4 * sq4 = reinterpret_cast<const float4 *>(s_q);
         float kv = 0.0f;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const float4 kk = sk4[r * 8 + lane8];
             kv += s4[r].x * kk.x + s4[r].y * kk.y + s4[r].z * kk.z + s4[r].w * kk.w;
+            asm volatile("" : "+v"(kv));
             __builtin_amdgcn_sched_barrier(0);
         }
         kv = sub8_sum(kv);
@@ -399,13 +381,15 @@ static __device__ __forceinline__ void gdn_rec_tree_impl(QumaGdnRecArgs args) {
             s4[r].y = g_val * s4[r].y + kk.y * delta;
             s4[r].z = g_val * s4[r].z + kk.z * delta;
             s4[r].w = g_val * s4[r].w + kk.w * delta;
+            asm volatile("" : "+v"(s4[r].x), "+v"(s4[r].y), "+v"(s4[r].z), "+v"(s4[r].w));
+            __builtin_amdgcn_sched_barrier(0);
             const float4 qq = sq4[idx];
             att += s4[r].x * qq.x + s4[r].y * qq.y + s4[r].z * qq.z + s4[r].w * qq.w;
+            asm volatile("" : "+v"(att));
             __builtin_amdgcn_sched_barrier(0);
         }
         att = sub8_sum(att);
         if (lane8 == 0) out[(size_t) t * 4096 + vh * 128 + col] = att * out_scale;
-        __syncthreads();
     }
 }
 
@@ -579,6 +563,138 @@ QUMA_DEF_HC_UP_PRE(7)
 QUMA_DEF_HC_UP_PRE(8)
 #undef QUMA_DEF_HC_UP_PRE
 
+// Alg-5 Batch Prefill HC_UP [8192, 256] W4A16_G32 + sigmoid gate + 4-stream mean (N <= 64, L2-reused weights!)
+//   Grid: ((N + 7) / 8, 32, 1), Block: (256, 1, 1) [blockIdx.x = t_blk, blockIdx.y = dblk 0..31]
+//   NO SLC on weights -> all (N+7)/8 token tiles for same dblk reuse 4.25 KiB weights in L2!
+extern "C" __global__ void __launch_bounds__(256)
+k_quma_hc_up_pre_prefill(QumaHcUpPreGatedArgs args) {
+    __shared__ float s_part[3][8][64]; // 6144 B (12 x 512 B)
+
+    const int t0   = (int) blockIdx.x * 8;
+    const int N    = (int) args.N;
+    if (t0 >= N) return;
+    const int rem  = (N - t0 < 8) ? (N - t0) : 8;
+
+    const int tid  = threadIdx.x; // 0..255
+    const int st   = tid >> 6;    // 0..3 (1 Wave64 per HC stream)
+    const int lane = tid & 63;    // 0..63
+    const int dblk = (int) blockIdx.y; // 0..31
+    const int d    = dblk * 64 + lane; // 0..2047
+
+    const int wave_g = st * 32 + dblk; // 0..127
+    QUMA_CGLOBAL(quma_u32x4) w_blk  = reinterpret_cast<QUMA_CGLOBAL(quma_u32x4)>(args.w_qs_va) + (size_t) wave_g * 8 * 64 + lane;
+    QUMA_CGLOBAL(_Float16)   sc_blk = reinterpret_cast<QUMA_CGLOBAL(_Float16)>(args.w_sc_va)   + (size_t) wave_g * 8 * 64 + lane;
+    QUMA_CONST(quma_u32x4)   x_f16  = reinterpret_cast<QUMA_CONST(quma_u32x4)>(args.x_f16_va) + (size_t) t0 * 32;
+    QUMA_CONST(float)        x_sc   = reinterpret_cast<QUMA_CONST(float)>(args.x_sc_va)      + (size_t) t0 * 8;
+    const float * __restrict__ xn    = reinterpret_cast<const float *>(args.xn_va);
+    float       * __restrict__ mixed = reinterpret_cast<float       *>(args.mixed_va);
+
+    const uint32_t s_m0 = 0x000F000Fu;
+    const uint32_t s_m1 = 0x00F000F0u;
+    uint32_t v_magic;
+    asm("v_mov_b32 %0, 0x64006400" : "=v"(v_magic));
+    const quma_f16x2 s_neg1032 = { (_Float16)(-1032.0f), (_Float16)(-1032.0f) };
+    const quma_f16x2 s_scale16 = { (_Float16)(0.0625f),  (_Float16)(0.0625f)  };
+    uint32_t v_n72_bits;
+    asm("v_mov_b32 %0, 0xD480D480" : "=v"(v_n72_bits));
+    const quma_f16x2 v_neg72 = q_u32_to_f16x2(v_n72_bits);
+
+    float gate_v[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) gate_v[t] = 0.0f;
+
+    // Double-buffered L2-cached weight loads (NO SLC!)
+    quma_u32x4 q_cur = w_blk[0];
+    _Float16   s_cur = sc_blk[0];
+
+    #pragma unroll 1
+    for (int g = 0; g < 8; ++g) {
+        quma_u32x4 q_nxt = q_cur;
+        _Float16   s_nxt = s_cur;
+        if (g + 1 < 8) {
+            q_nxt = w_blk[(g + 1) * 64];
+            s_nxt = sc_blk[(g + 1) * 64];
+        }
+
+        quma_f16x2 acc[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) acc[t] = { (_Float16) 0.0f, (_Float16) 0.0f };
+
+        const uint32_t qw[4] = { q_cur[0], q_cur[1], q_cur[2], q_cur[3] };
+        #pragma nounroll
+        for (int c = 0; c < 4; ++c) {
+            QUMA_CONST(quma_u32x4) xc = x_f16 + (g * 4 + c);
+            asm volatile("" : "+s"(xc));
+            quma_u32x4 xv0[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int tc = (t < rem) ? t : 0;
+                xv0[t] = q_smem_u4_batch(xc + tc * 32);
+            }
+            quma_f16x2 w0, w1, w2, w3;
+            q_unpack_w4_8(qw[c], s_m0, s_m1, v_magic, s_neg1032, s_scale16, v_neg72, w0, w1, w2, w3);
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                acc[t] += w0 * q_u32_to_f16x2(xv0[t][0]);
+                acc[t] += w1 * q_u32_to_f16x2(xv0[t][1]);
+                acc[t] += w2 * q_u32_to_f16x2(xv0[t][2]);
+                acc[t] += w3 * q_u32_to_f16x2(xv0[t][3]);
+            }
+            asm volatile("" : "+v"(acc[0]), "+v"(acc[1]), "+v"(acc[2]), "+v"(acc[3]),
+                              "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3));
+            __builtin_amdgcn_sched_barrier(0);
+            quma_u32x4 xv1[4];
+            #pragma unroll
+            for (int t = 4; t < 8; ++t) {
+                const int tc = (t < rem) ? t : 0;
+                xv1[t - 4] = q_smem_u4_batch(xc + tc * 32);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int t = 4; t < 8; ++t) {
+                acc[t] += w0 * q_u32_to_f16x2(xv1[t - 4][0]);
+                acc[t] += w1 * q_u32_to_f16x2(xv1[t - 4][1]);
+                acc[t] += w2 * q_u32_to_f16x2(xv1[t - 4][2]);
+                acc[t] += w3 * q_u32_to_f16x2(xv1[t - 4][3]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        const float dw = (float) s_cur;
+        QUMA_CONST(float) xsc_g = x_sc + g;
+        asm volatile("" : "+s"(xsc_g));
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const int tc = (t < rem) ? t : 0;
+            gate_v[t] += dw * q_smem_f32_batch(xsc_g + tc * 8) * hsum_f16x2(acc[t]);
+        }
+        q_cur = q_nxt;
+        s_cur = s_nxt;
+    }
+
+    float prod[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const int tk = (t < rem) ? (t0 + t) : t0;
+        prod[t] = xn[(size_t) tk * 8192 + st * 2048 + d] * q_sigmoid(gate_v[t]);
+    }
+    if (st > 0) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) s_part[st - 1][t][lane] = prod[t];
+    }
+    __syncthreads();
+    if (st == 0) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < rem) {
+                const float tot = prod[t] + s_part[0][t][lane] + s_part[1][t][lane] + s_part[2][t][lane];
+                mixed[(size_t)(t0 + t) * 2048 + d] = tot * 0.25f;
+            }
+        }
+    }
+}
+
 // Vectorized float4 HC post: Grid (8, N, 1), Block (64, 1, 1) -> 8 WGs x 1 Wave64 across all 8 CUs!
 //   4x fewer memory ops (global_load/store_dwordx4) + 4x fewer expf calls!
 extern "C" __global__ void __launch_bounds__(64)
@@ -750,12 +866,23 @@ k_quma_ple_conv(QumaPleConvArgs args) {
 }
 
 // ============================================================================
-// 4. 30-LAYER GATED DELTANET (GDN) LINEAR ATTENTION & BATCHED COMMITS
+// 4. 30-LAYER GATED DELTANET (GDN) LINEAR ATTENTION & BATCHED COMMITS (Alg-4!)
 // ============================================================================
-extern "C" __global__ void __launch_bounds__(256)
+// Alg-4 Stage 2: 1-WG-per-Head Conv1D + SiLU + In-Place Q/K L2-Norm!
+//   Grid: (64, 1, 1), Block: (128, 1, 1) [blockIdx.x = head 0..63, threadIdx.x = dim 0..127]
+//   - head < 32 (Q 0..15, K 16..31): double-buffered 16 B LDS + 1 barrier/tok in-place L2-Norm!
+//   - head >= 32 (V 32..63): 0-Barrier direct SiLU write!
+//   - Supports BOTH sequential (N = 1..64) AND tree verify (N <= 8) with 0.0 ULP bit-exact parity!
+extern "C" __global__ void __launch_bounds__(128)
 k_quma_gdn_conv_silu(QumaGdnConvArgs args) {
-    const int ch = blockIdx.x * 256 + threadIdx.x;
-    if (ch >= 8192) return;
+    const int head   = (int) blockIdx.x;  // 0..63 (0..15=Q, 16..31=K, 32..63=V)
+    const int tid    = (int) threadIdx.x; // 0..127 (2 Wave64s)
+    const int ch     = head * 128 + tid;  // 0..8191
+    const int wave64 = tid >> 6;          // 0 or 1
+    const int lane64 = tid & 63;
+
+    // Double-buffered across (t & 1) -> strictly 1 barrier per token for head < 32, ZERO race!
+    __shared__ float s_w[2][2];
 
     const float   * __restrict__ qkvz       = reinterpret_cast<const float   *>(args.qkvz_va);
     const float   * __restrict__ conv_w     = reinterpret_cast<const float   *>(args.conv_w_va);
@@ -771,6 +898,7 @@ k_quma_gdn_conv_silu(QumaGdnConvArgs args) {
     const float w1 = conv_w[(size_t) ch * 4 + 1];
     const float w2 = conv_w[(size_t) ch * 4 + 2];
     const float w3 = conv_w[(size_t) ch * 4 + 3];
+    const float eps128 = 128.0f * args.rms_eps;
 
     if (parent) {
         for (int t = 0; t < (int) args.N; ++t) {
@@ -789,15 +917,31 @@ k_quma_gdn_conv_silu(QumaGdnConvArgs args) {
             } else {
                 tm1 = qkvz[(size_t) p1 * 12288 + ch]; tm2 = qkvz[(size_t) p2 * 12288 + ch]; tm3 = qkvz[(size_t) p3 * 12288 + ch];
             }
-            conv_out[(size_t) t * 8192 + ch] = q_silu(q_conv4_dot(w0, tm3, w1, tm2, w2, tm1, w3, x0));
+            float v = q_silu(q_conv4_dot(w0, tm3, w1, tm2, w2, tm1, w3, x0));
+            if (head < 32) {
+                const int slot = t & 1;
+                const float ss = wave64_sum(v * v);
+                if (lane64 == 0) s_w[slot][wave64] = ss;
+                __syncthreads();
+                v *= rsqrtf((s_w[slot][0] + s_w[slot][1]) + eps128);
+            }
+            conv_out[(size_t) t * 8192 + ch] = v;
         }
         return;
     }
 
     for (uint32_t t = 0; t < args.N; ++t) {
         const float x = qkvz[(size_t) t * 12288 + ch];
-        conv_out[(size_t) t * 8192 + ch] = q_silu(q_conv4_dot(w0, h0, w1, h1, w2, h2, w3, x));
+        float v = q_silu(q_conv4_dot(w0, h0, w1, h1, w2, h2, w3, x));
         h0 = h1; h1 = h2; h2 = x;
+        if (head < 32) {
+            const int slot = (int)(t & 1u);
+            const float ss = wave64_sum(v * v);
+            if (lane64 == 0) s_w[slot][wave64] = ss;
+            __syncthreads();
+            v *= rsqrtf((s_w[slot][0] + s_w[slot][1]) + eps128);
+        }
+        conv_out[(size_t) t * 8192 + ch] = v;
     }
     if (args.commit_state) {
         conv_state[0 * 8192 + ch] = h0;
@@ -806,59 +950,48 @@ k_quma_gdn_conv_silu(QumaGdnConvArgs args) {
     }
 }
 
+// Alg-4 Stage 3: 0-Barrier / 0-LDS Sequential GDN Recurrence (N = 1..64, >= 8w/SIMD!)
+//   Consumes pre-L2-normalized Q/K from conv_out_va and pre-activated (beta, g_val) from ba_va!
+//   Keeps s4[0..3] in registers across ALL N tokens -> 8x less SSM state traffic at N=64!
 extern "C" __global__ void __launch_bounds__(64)
 k_quma_gdn_rec_seq(QumaGdnRecArgs args) {
     const int vh    = blockIdx.x;
     const int kh    = vh >> 1;
-    const int tid   = threadIdx.x; // 0..63 (1 single Wave64!)
+    const int tid   = threadIdx.x; // 0..63 (1 single Wave64, 0 B LDS, 0 barriers!)
     const int col   = blockIdx.y * 8 + (tid >> 3);
     const int lane8 = tid & 7;
 
-    __shared__ float s_q[128];
-    __shared__ float s_k[128];
-
-    const float * __restrict__ conv_out = reinterpret_cast<const float *>(args.conv_out_va);
-    const float * __restrict__ ba       = reinterpret_cast<const float *>(args.ba_va);
-    const float * __restrict__ gdn_a    = reinterpret_cast<const float *>(args.gdn_a_va);
-    const float * __restrict__ dt_bias  = reinterpret_cast<const float *>(args.dt_bias_va);
-    float4      * __restrict__ sp4      = reinterpret_cast<float4      *>(args.ssm_state_va)
-                                        + (((size_t) vh * 128 + col) * 32);
-    float       * __restrict__ out      = reinterpret_cast<float       *>(args.out_va);
+    QUMA_CGLOBAL(float)   conv_out = reinterpret_cast<QUMA_CGLOBAL(float)>(args.conv_out_va);
+    QUMA_CONST(float)     ba       = reinterpret_cast<QUMA_CONST(float)>(args.ba_va);
+    float4 __attribute__((address_space(1))) * sp_vh =
+        reinterpret_cast<float4 __attribute__((address_space(1))) *>(args.ssm_state_va)
+        + (size_t) vh * (128u * 32u);
+    float __attribute__((address_space(1))) * out_vh =
+        reinterpret_cast<float __attribute__((address_space(1))) *>(args.out_va)
+        + (size_t) vh * 128u;
+    const uint32_t sp_off0 = (uint32_t) col * 32u + (uint32_t) lane8;
 
     float4 s4[4];
     #pragma unroll
-    for (int r = 0; r < 4; ++r) s4[r] = sp4[r * 8 + lane8];
+    for (int r = 0; r < 4; ++r) s4[r] = sp_vh[sp_off0 + (uint32_t)(r * 8)];
 
-    const float a_h       = gdn_a[vh];
-    const float dt_h      = dt_bias[vh];
     const float out_scale = 0.0883883476f;
 
     for (uint32_t t = 0; t < args.N; ++t) {
-        const float * base  = conv_out + (size_t) t * 8192;
-        const float * q_raw = base + kh * 128;
-        const float * k_raw = base + 2048 + kh * 128;
-        const float * v_raw = base + 4096 + vh * 128;
+        QUMA_CGLOBAL(float)  base  = conv_out + (size_t) t * 8192;
+        QUMA_CGLOBAL(float4) sq4   = reinterpret_cast<QUMA_CGLOBAL(float4)>(base + kh * 128);
+        QUMA_CGLOBAL(float4) sk4   = reinterpret_cast<QUMA_CGLOBAL(float4)>(base + 2048 + kh * 128);
+        const float          v_col = (base + 4096 + vh * 128)[col];
 
-        const float q0 = q_raw[tid], q1 = q_raw[tid + 64];
-        const float k0 = k_raw[tid], k1 = k_raw[tid + 64];
-        const float iq = rsqrtf(wave64_sum(q0 * q0 + q1 * q1) + 128.0f * args.rms_eps);
-        const float ik = rsqrtf(wave64_sum(k0 * k0 + k1 * k1) + 128.0f * args.rms_eps);
-        s_q[tid] = q0 * iq; s_q[tid + 64] = q1 * iq;
-        s_k[tid] = k0 * ik; s_k[tid + 64] = k1 * ik;
-        __syncthreads();
+        const float beta  = ba[(size_t) t * 64 + vh];
+        const float g_val = ba[(size_t) t * 64 + 32 + vh];
 
-        const float beta  = q_sigmoid(ba[(size_t) t * 64 + vh]);
-        const float alpha = ba[(size_t) t * 64 + 32 + vh] + dt_h;
-        const float g_val = expf(q_softplus(alpha) * a_h);
-        const float v_col = v_raw[col];
-
-        const float4 * sk4 = reinterpret_cast<const float4 *>(s_k);
-        const float4 * sq4 = reinterpret_cast<const float4 *>(s_q);
         float kv = 0.0f;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const float4 kk = sk4[r * 8 + lane8];
             kv += s4[r].x * kk.x + s4[r].y * kk.y + s4[r].z * kk.z + s4[r].w * kk.w;
+            asm volatile("" : "+v"(kv));
             __builtin_amdgcn_sched_barrier(0);
         }
         kv = sub8_sum(kv);
@@ -873,18 +1006,20 @@ k_quma_gdn_rec_seq(QumaGdnRecArgs args) {
             s4[r].y = g_val * s4[r].y + kk.y * delta;
             s4[r].z = g_val * s4[r].z + kk.z * delta;
             s4[r].w = g_val * s4[r].w + kk.w * delta;
+            asm volatile("" : "+v"(s4[r].x), "+v"(s4[r].y), "+v"(s4[r].z), "+v"(s4[r].w));
+            __builtin_amdgcn_sched_barrier(0);
             const float4 qq = sq4[idx];
             att += s4[r].x * qq.x + s4[r].y * qq.y + s4[r].z * qq.z + s4[r].w * qq.w;
+            asm volatile("" : "+v"(att));
             __builtin_amdgcn_sched_barrier(0);
         }
         att = sub8_sum(att);
-        if (lane8 == 0) out[(size_t) t * 4096 + vh * 128 + col] = att * out_scale;
-        __syncthreads();
+        if (lane8 == 0) out_vh[(size_t) t * 4096u + (uint32_t) col] = att * out_scale;
     }
 
     if (args.commit_state) {
         #pragma unroll
-        for (int r = 0; r < 4; ++r) sp4[r * 8 + lane8] = s4[r];
+        for (int r = 0; r < 4; ++r) sp_vh[sp_off0 + (uint32_t)(r * 8)] = s4[r];
     }
 }
 
@@ -943,53 +1078,44 @@ k_quma_gdn_conv_commit_all30(QumaGdnCommitAll30Args args) {
     cstate[2 * 8192 + ch] = h2;
 }
 
+// Alg-4 Stage 3: 0-Barrier / 0-LDS 30-Layer Batched GDN SSM Commit (>= 8w/SIMD!)
+//   Consumes pre-L2-normalized K from save_all_va and pre-activated (beta, g_val) from ba_all_va!
 extern "C" __global__ void __launch_bounds__(64)
 k_quma_gdn_rec_commit_all30(QumaGdnCommitAll30Args args) {
     const int vh    = blockIdx.x;
     const int kh    = vh >> 1;
     const int gi    = blockIdx.z; // 0..29
-    const int tid   = threadIdx.x; // 0..63 (1 Wave64!)
+    const int tid   = threadIdx.x; // 0..63 (1 Wave64, 0 B LDS, 0 barriers!)
     const int col   = blockIdx.y * 8 + (tid >> 3);
     const int lane8 = tid & 7;
 
-    __shared__ float s_k[128];
-
-    const float   * __restrict__ conv_out = reinterpret_cast<const float   *>(args.save_all_va) + (size_t) gi * (8ULL * 8192);
-    const float   * __restrict__ ba       = reinterpret_cast<const float   *>(args.ba_all_va)   + (size_t) gi * (8ULL * 64);
-    const float   * __restrict__ ab       = reinterpret_cast<const float   *>(args.ab_all30_va) + (size_t) gi * 64;
-    float4        * __restrict__ sp4      = reinterpret_cast<float4        *>(args.state_all_va)
-                                          + ((((size_t) gi * 32 + vh) * 128 + col) * 32);
-    const int32_t * __restrict__ path     = reinterpret_cast<const int32_t *>(args.path_va);
+    QUMA_CGLOBAL(float)   conv_out = reinterpret_cast<QUMA_CGLOBAL(float)>(args.save_all_va) + (size_t) gi * (8ULL * 8192);
+    QUMA_CONST(float)     ba       = reinterpret_cast<QUMA_CONST(float)>(args.ba_all_va)   + (size_t) gi * (8ULL * 64);
+    float4 __attribute__((address_space(1))) * sp_vh =
+        reinterpret_cast<float4 __attribute__((address_space(1))) *>(args.state_all_va)
+        + ((size_t) gi * 32u + (uint32_t) vh) * (128u * 32u);
+    QUMA_CONST(int32_t)   path     = reinterpret_cast<QUMA_CONST(int32_t)>(args.path_va);
+    const uint32_t sp_off0 = (uint32_t) col * 32u + (uint32_t) lane8;
 
     float4 s4[4];
     #pragma unroll
-    for (int r = 0; r < 4; ++r) s4[r] = sp4[r * 8 + lane8];
-
-    const float a_h  = ab[vh];
-    const float dt_h = ab[32 + vh];
+    for (int r = 0; r < 4; ++r) s4[r] = sp_vh[sp_off0 + (uint32_t)(r * 8)];
 
     for (uint32_t k = 0; k < args.n_acc; ++k) {
         const int t = path[k];
-        const float * base  = conv_out + (size_t) t * 8192;
-        const float * k_raw = base + 2048 + kh * 128;
-        const float * v_raw = base + 4096 + vh * 128;
+        QUMA_CGLOBAL(float)  base  = conv_out + (size_t) t * 8192;
+        QUMA_CGLOBAL(float4) sk4   = reinterpret_cast<QUMA_CGLOBAL(float4)>(base + 2048 + kh * 128);
+        const float          v_col = (base + 4096 + vh * 128)[col];
 
-        const float k0 = k_raw[tid], k1 = k_raw[tid + 64];
-        const float ik = rsqrtf(wave64_sum(k0 * k0 + k1 * k1) + 128.0f * args.rms_eps);
-        s_k[tid] = k0 * ik; s_k[tid + 64] = k1 * ik;
-        __syncthreads();
+        const float beta  = ba[(size_t) t * 64 + vh];
+        const float g_val = ba[(size_t) t * 64 + 32 + vh];
 
-        const float beta  = q_sigmoid(ba[(size_t) t * 64 + vh]);
-        const float alpha = ba[(size_t) t * 64 + 32 + vh] + dt_h;
-        const float g_val = expf(q_softplus(alpha) * a_h);
-        const float v_col = v_raw[col];
-
-        const float4 * sk4 = reinterpret_cast<const float4 *>(s_k);
         float kv = 0.0f;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const float4 kk = sk4[r * 8 + lane8];
             kv += s4[r].x * kk.x + s4[r].y * kk.y + s4[r].z * kk.z + s4[r].w * kk.w;
+            asm volatile("" : "+v"(kv));
             __builtin_amdgcn_sched_barrier(0);
         }
         kv = sub8_sum(kv);
@@ -1002,13 +1128,13 @@ k_quma_gdn_rec_commit_all30(QumaGdnCommitAll30Args args) {
             s4[r].y = g_val * s4[r].y + kk.y * delta;
             s4[r].z = g_val * s4[r].z + kk.z * delta;
             s4[r].w = g_val * s4[r].w + kk.w * delta;
+            asm volatile("" : "+v"(s4[r].x), "+v"(s4[r].y), "+v"(s4[r].z), "+v"(s4[r].w));
             __builtin_amdgcn_sched_barrier(0);
         }
-        __syncthreads();
     }
 
     #pragma unroll
-    for (int r = 0; r < 4; ++r) sp4[r * 8 + lane8] = s4[r];
+    for (int r = 0; r < 4; ++r) sp_vh[sp_off0 + (uint32_t)(r * 8)] = s4[r];
 }
 
 // ============================================================================
@@ -1199,6 +1325,146 @@ k_quma_qsa_gqa_gated(QumaQsaGqaArgs args) {
         o0.w * inv_l * q_sigmoid(g0.w));
 }
 
+// Alg-5 Wave64 4-Wave Shared-KV Causal FlashAttention-2 Prefill + Fused Sigmoid Gate (N <= 64, 0-ULP vs N=1!)
+//   Grid: ((N + 1) / 2, 4, 1), Block: (256, 1, 1) [t0 = blockIdx.x * 2, qh = blockIdx.y * 4 + wave64, kvh = blockIdx.y >> 1]
+//   8 KiB LDS (BKV = 8 KV tokens shared across 2 query tokens x 4 Q heads = 8x KV bandwidth reduction!)
+//   Causal early exit + exact qsa_dot4 / wave64_sum4 / qsa_online_step -> 0.0 ULP bit-exact with N=1!
+extern "C" __global__ void __launch_bounds__(256)
+k_quma_qsa_fa2_prefill(QumaQsaGqaArgs args) {
+    const int wave64 = threadIdx.x >> 6; // 0..3
+    const int lane64 = threadIdx.x & 63; // 0..63 (4 elems/lane -> 256 head_dim!)
+    const int t0     = (int) blockIdx.x * 2;
+    const int N      = (int) args.N;
+    if (t0 >= N) return;
+    const int has_t1 = (t0 + 1 < N) ? 1 : 0;
+    const int qh     = (int) blockIdx.y * 4 + wave64; // 0..15
+    const int kvh    = (int) blockIdx.y >> 1;         // 0 or 1 (UNIFORM across all 4 waves!)
+
+    __shared__ uint2 s_k[8][64]; // 4096 B
+    __shared__ uint2 s_v[8][64]; // 4096 B (total 8192 B = 8.0 KiB, exact 16 x 512B -> 8w/SIMD!)
+
+    const float   * __restrict__ q_in     = reinterpret_cast<const float   *>(args.q_in_va);
+    const float   * __restrict__ qkv_raw  = reinterpret_cast<const float   *>(args.qkv_raw_va);
+    QUMA_CGLOBAL(uint2)          k_u2     = reinterpret_cast<QUMA_CGLOBAL(uint2)>(args.k_cache_va);
+    QUMA_CGLOBAL(uint2)          v_u2     = reinterpret_cast<QUMA_CGLOBAL(uint2)>(args.v_cache_va);
+    const int32_t * __restrict__ d_kv_len = reinterpret_cast<const int32_t *>(args.kv_len_va);
+    float         * __restrict__ attn_out = reinterpret_cast<float         *>(args.attn_out_va);
+
+    const int kv_prefix = d_kv_len[0];
+    const int end0      = kv_prefix + t0 + 1;
+    const int end1      = has_t1 ? (kv_prefix + t0 + 2) : end0;
+    const float scale   = 0.0625f; // 1 / sqrt(256)
+
+    const float4 qA = reinterpret_cast<const float4 *>(q_in + ((size_t) t0 * 16 + qh) * 256)[lane64];
+    const float4 qB = has_t1
+                    ? reinterpret_cast<const float4 *>(q_in + ((size_t)(t0 + 1) * 16 + qh) * 256)[lane64]
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float  mA = -1e30f, lA = 0.0f;
+    float4 oA = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  mB = -1e30f, lB = 0.0f;
+    float4 oB = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    // 1. Cooperative 4-wave BKV=8 tiled scan over unmasked causal prefix [0 .. end0 & ~7)
+    int kp = 0;
+    for (; kp + 8 <= end0; kp += 8) {
+        const size_t slot_a = ((size_t)(kp + wave64)     * 2 + kvh) * 64 + lane64;
+        const size_t slot_b = ((size_t)(kp + wave64 + 4) * 2 + kvh) * 64 + lane64;
+        s_k[wave64][lane64]     = k_u2[slot_a];
+        s_v[wave64][lane64]     = v_u2[slot_a];
+        s_k[wave64 + 4][lane64] = k_u2[slot_b];
+        s_v[wave64 + 4][lane64] = v_u2[slot_b];
+        __syncthreads();
+
+        // Query token t0: sub-tiles [0..3] and [4..7]
+        {
+            float d0 = qsa_dot4(qA, s_k[0][lane64]);
+            float d1 = qsa_dot4(qA, s_k[1][lane64]);
+            float d2 = qsa_dot4(qA, s_k[2][lane64]);
+            float d3 = qsa_dot4(qA, s_k[3][lane64]);
+            wave64_sum4(d0, d1, d2, d3);
+            qsa_online_step(d0, scale, s_v[0][lane64], mA, lA, oA);
+            qsa_online_step(d1, scale, s_v[1][lane64], mA, lA, oA);
+            qsa_online_step(d2, scale, s_v[2][lane64], mA, lA, oA);
+            qsa_online_step(d3, scale, s_v[3][lane64], mA, lA, oA);
+            __builtin_amdgcn_sched_barrier(0);
+
+            float d4 = qsa_dot4(qA, s_k[4][lane64]);
+            float d5 = qsa_dot4(qA, s_k[5][lane64]);
+            float d6 = qsa_dot4(qA, s_k[6][lane64]);
+            float d7 = qsa_dot4(qA, s_k[7][lane64]);
+            wave64_sum4(d4, d5, d6, d7);
+            qsa_online_step(d4, scale, s_v[4][lane64], mA, lA, oA);
+            qsa_online_step(d5, scale, s_v[5][lane64], mA, lA, oA);
+            qsa_online_step(d6, scale, s_v[6][lane64], mA, lA, oA);
+            qsa_online_step(d7, scale, s_v[7][lane64], mA, lA, oA);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        // Query token t0 + 1: reuses exact same 8 KiB LDS s_k / s_v tile!
+        if (has_t1) {
+            float d0 = qsa_dot4(qB, s_k[0][lane64]);
+            float d1 = qsa_dot4(qB, s_k[1][lane64]);
+            float d2 = qsa_dot4(qB, s_k[2][lane64]);
+            float d3 = qsa_dot4(qB, s_k[3][lane64]);
+            wave64_sum4(d0, d1, d2, d3);
+            qsa_online_step(d0, scale, s_v[0][lane64], mB, lB, oB);
+            qsa_online_step(d1, scale, s_v[1][lane64], mB, lB, oB);
+            qsa_online_step(d2, scale, s_v[2][lane64], mB, lB, oB);
+            qsa_online_step(d3, scale, s_v[3][lane64], mB, lB, oB);
+            __builtin_amdgcn_sched_barrier(0);
+
+            float d4 = qsa_dot4(qB, s_k[4][lane64]);
+            float d5 = qsa_dot4(qB, s_k[5][lane64]);
+            float d6 = qsa_dot4(qB, s_k[6][lane64]);
+            float d7 = qsa_dot4(qB, s_k[7][lane64]);
+            wave64_sum4(d4, d5, d6, d7);
+            qsa_online_step(d4, scale, s_v[4][lane64], mB, lB, oB);
+            qsa_online_step(d5, scale, s_v[5][lane64], mB, lB, oB);
+            qsa_online_step(d6, scale, s_v[6][lane64], mB, lB, oB);
+            qsa_online_step(d7, scale, s_v[7][lane64], mB, lB, oB);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        __syncthreads();
+    }
+
+    // 2. Causal tail [kp .. end1) (1..8 KV tokens)
+    for (; kp < end1; ++kp) {
+        const size_t slot = ((size_t) kp * 2 + kvh) * 64 + lane64;
+        const uint2 kv = k_u2[slot];
+        const uint2 vv = v_u2[slot];
+        if (kp < end0) {
+            const float dotA = wave64_sum(qsa_dot4(qA, kv));
+            qsa_online_step(dotA, scale, vv, mA, lA, oA);
+        }
+        if (has_t1) {
+            const float dotB = wave64_sum(qsa_dot4(qB, kv));
+            qsa_online_step(dotB, scale, vv, mB, lB, oB);
+        }
+    }
+
+    // 3. Fused Output Sigmoid Gate epilogue for t0 and (optional) t0 + 1
+    {
+        const float inv_lA = 1.0f / fmaxf(lA, 1e-30f);
+        const float4 gA = reinterpret_cast<const float4 *>(qkv_raw + (size_t) t0 * 9216 + qh * 512 + 256)[lane64];
+        float4 * dstA = reinterpret_cast<float4 *>(attn_out + (size_t) t0 * 4096 + qh * 256);
+        dstA[lane64] = make_float4(
+            oA.x * inv_lA * q_sigmoid(gA.x),
+            oA.y * inv_lA * q_sigmoid(gA.y),
+            oA.z * inv_lA * q_sigmoid(gA.z),
+            oA.w * inv_lA * q_sigmoid(gA.w));
+    }
+    if (has_t1) {
+        const float inv_lB = 1.0f / fmaxf(lB, 1e-30f);
+        const float4 gB = reinterpret_cast<const float4 *>(qkv_raw + (size_t)(t0 + 1) * 9216 + qh * 512 + 256)[lane64];
+        float4 * dstB = reinterpret_cast<float4 *>(attn_out + (size_t)(t0 + 1) * 4096 + qh * 256);
+        dstB[lane64] = make_float4(
+            oB.x * inv_lB * q_sigmoid(gB.x),
+            oB.y * inv_lB * q_sigmoid(gB.y),
+            oB.z * inv_lB * q_sigmoid(gB.z),
+            oB.w * inv_lB * q_sigmoid(gB.w));
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256)
 k_quma_qsa_kv_compact(QumaKvCompactArgs args) {
     const int kvh = blockIdx.x;
@@ -1373,6 +1639,133 @@ k_quma_router_topk_dedup(QumaRouterTopKArgs args) {
         pair_tok[pid]    = tid >> 3;
         pair_w[pid]      = s_top_w[tid];
         tok_pair_id[tid] = pid;
+    }
+}
+
+// Alg-5 Batch Prefill Router TopK-8 + Deterministic Zipf Expert Dedup (N <= 64, tot_p <= 512, 0 atomicAdd!)
+//   Grid: (1, 1, 1), Block: (256, 1, 1) [4 Wave64s, 4128 B LDS -> 10w/SIMD]
+//   Each thread tid (0..255 = expert ID) scatters its OWN disjoint [p_off .. p_off+c) slice in strict rank order!
+extern "C" __global__ void __launch_bounds__(256)
+k_quma_router_topk_dedup_prefill(QumaRouterTopKArgs args) {
+    const int tid    = threadIdx.x; // 0..255 (1 thread per expert!)
+    const int wave64 = tid >> 6;    // 0..3
+    const int lane64 = tid & 63;    // 0..63
+
+    __shared__ int32_t s_top_id[64 * 8]; // 2048 B
+    __shared__ float   s_top_w[64 * 8];  // 2048 B
+    __shared__ int32_t s_wu[4];          // 16 B
+    __shared__ int32_t s_wp[4];          // 16 B (total 4128 B)
+
+    const float * __restrict__ logits        = reinterpret_cast<const float *>(args.logits_va);
+    int32_t     * __restrict__ uniq_exp_id   = reinterpret_cast<int32_t     *>(args.uniq_exp_va);
+    int32_t     * __restrict__ uniq_pair_off = reinterpret_cast<int32_t     *>(args.uniq_off_va);
+    int32_t     * __restrict__ uniq_pair_cnt = reinterpret_cast<int32_t     *>(args.uniq_cnt_va);
+    int32_t     * __restrict__ pair_tok      = reinterpret_cast<int32_t     *>(args.pair_tok_va);
+    float       * __restrict__ pair_w        = reinterpret_cast<float       *>(args.pair_w_va);
+    int32_t     * __restrict__ tok_pair_id   = reinterpret_cast<int32_t     *>(args.tok_pid_va);
+    int32_t     * __restrict__ out_n_uniq    = reinterpret_cast<int32_t     *>(args.n_uniq_va);
+
+    const int N  = (args.N <= 64u) ? (int) args.N : 64;
+    const int SK = (args.sk > 0u) ? (int) args.sk : 1;
+
+    for (int tb = 0; tb < N; tb += 4) {
+        const int t = tb + wave64;
+        if (t < N) {
+            float r0, r1, r2, r3;
+            if (SK == 1) {
+                const float * row = logits + (size_t) t * 256;
+                r0 = row[  0 + lane64];
+                r1 = row[ 64 + lane64];
+                r2 = row[128 + lane64];
+                r3 = row[192 + lane64];
+            } else {
+                r0 = 0.0f; r1 = 0.0f; r2 = 0.0f; r3 = 0.0f;
+                for (int sk = 0; sk < SK; ++sk) {
+                    const float * row = logits + ((size_t) sk * N + t) * 256;
+                    r0 += row[  0 + lane64];
+                    r1 += row[ 64 + lane64];
+                    r2 += row[128 + lane64];
+                    r3 += row[192 + lane64];
+                }
+            }
+            const float mx = wave64_max(fmaxf(fmaxf(r0, r1), fmaxf(r2, r3)));
+            r0 = expf(r0 - mx); r1 = expf(r1 - mx);
+            r2 = expf(r2 - mx); r3 = expf(r3 - mx);
+            const float inv = 1.0f / fmaxf(wave64_sum((r0 + r1) + (r2 + r3)), 1e-30f);
+            r0 *= inv; r1 *= inv; r2 *= inv; r3 *= inv;
+
+            float wsum = 0.0f;
+            #pragma unroll
+            for (int sel = 0; sel < 8; ++sel) {
+                float bv = r0; int bi = 0 + lane64;
+                if (r1 > bv) { bv = r1; bi =  64 + lane64; }
+                if (r2 > bv) { bv = r2; bi = 128 + lane64; }
+                if (r3 > bv) { bv = r3; bi = 192 + lane64; }
+                #pragma unroll
+                for (int off = 32; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor(bv, off, 64);
+                    const int   oi = __shfl_xor(bi, off, 64);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane64 == 0) {
+                    s_top_id[t * 8 + sel] = bi;
+                    s_top_w[t * 8 + sel]  = bv;
+                    wsum += bv;
+                }
+                if ((bi & 63) == lane64) {
+                    const int wk = bi >> 6;
+                    if (wk == 0) r0 = -2.0f;
+                    else if (wk == 1) r1 = -2.0f;
+                    else if (wk == 2) r2 = -2.0f;
+                    else r3 = -2.0f;
+                }
+            }
+            if (lane64 == 0) {
+                const float iw = (wsum > 0.0f) ? (1.0f / wsum) : 0.125f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) s_top_w[t * 8 + k] *= iw;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int tot_p = N * 8;
+    int c = 0;
+    for (int i = 0; i < tot_p; ++i) {
+        if (s_top_id[i] == tid) ++c;
+    }
+    const int has_e  = (c > 0) ? 1 : 0;
+    const int u_in_w = wave64_excl_prefix_sum(has_e, lane64);
+    const int p_in_w = wave64_excl_prefix_sum(c,     lane64);
+    if (lane64 == 63) {
+        s_wu[wave64] = u_in_w + has_e;
+        s_wp[wave64] = p_in_w + c;
+    }
+    __syncthreads();
+
+    int u_base = 0, p_base = 0;
+    for (int w = 0; w < wave64; ++w) {
+        u_base += s_wu[w];
+        p_base += s_wp[w];
+    }
+    const int u_idx = u_base + u_in_w;
+    const int p_off = p_base + p_in_w;
+    if (tid == 0) {
+        out_n_uniq[0] = s_wu[0] + s_wu[1] + s_wu[2] + s_wu[3];
+    }
+    if (c > 0) {
+        uniq_exp_id[u_idx]   = tid;
+        uniq_pair_off[u_idx] = p_off;
+        uniq_pair_cnt[u_idx] = c;
+        int pid = p_off;
+        for (int i = 0; i < tot_p; ++i) {
+            if (s_top_id[i] == tid) {
+                pair_tok[pid]  = i >> 3;
+                pair_w[pid]    = s_top_w[i];
+                tok_pair_id[i] = pid;
+                ++pid;
+            }
+        }
     }
 }
 
@@ -1804,8 +2197,17 @@ k_quma_df2_qk_norm_rope_kv(QumaDf2QkRopeKvArgs args) {
 
     if (is_q) {
         q_out[((size_t) tok * 16 + h) * 128 + tid] = val;
+    } else if (!args.is_inject && args.draft_k_va != 0ULL) {
+        // Alg-6: transient draft KV buffer (indexed by tok = 0..B-1 -> ZERO ring pollution!)
+        __half * __restrict__ dk = reinterpret_cast<__half *>(args.draft_k_va);
+        __half * __restrict__ dv = reinterpret_cast<__half *>(args.draft_v_va);
+        const size_t dslot = ((size_t) tok * 2 + h) * 128 + tid;
+        dk[dslot] = __float2half(val);
+        dv[dslot] = __float2half(row[args.v_off + h * 128 + tid]);
     } else {
-        const size_t slot = ((size_t) p * 2 + h) * 128 + tid;
+        // Alg-6: main circular ring (p & ring_mask when ring_mask != 0, else linear p)
+        const uint32_t rp = (args.ring_mask != 0u) ? ((uint32_t) p & args.ring_mask) : (uint32_t) p;
+        const size_t slot = ((size_t) rp * 2 + h) * 128 + tid;
         k_cache[slot] = __float2half(val);
         v_cache[slot] = __float2half(row[args.v_off + h * 128 + tid]);
     }
@@ -1813,6 +2215,8 @@ k_quma_df2_qk_norm_rope_kv(QumaDf2QkRopeKvArgs args) {
 
 // 8.7 Cooperative 4-Wave KV-Tiled Wave64 Online-Softmax GQA Attention (16 Q / 2 KV, head_dim=128)
 //   Grid: (4, B, 1), Block: (256, 1, 1) [4 Wave64s/WG share 1 kvh -> 4x fewer KV loads!]
+//   Alg-6: reads [kp_start .. kv_ctx) from circular ring k_cache/v_cache[kp & ring_mask] and
+//          [kv_ctx .. kp_end) from transient draft_k/v[kp - kv_ctx] when draft_k_va != 0!
 //   2048 B LDS (512B aligned, 10w/SIMD) + batched wave64_sum4 + 1-cycle hardware v_exp_f32!
 extern "C" __global__ void __launch_bounds__(256)
 k_quma_df2_gqa_attn(QumaDf2GqaArgs args) {
@@ -1828,6 +2232,8 @@ k_quma_df2_gqa_attn(QumaDf2GqaArgs args) {
     const float   * __restrict__ q_in     = reinterpret_cast<const float   *>(args.q_in_va);
     QUMA_CGLOBAL(uint32_t)       k_u32    = reinterpret_cast<QUMA_CGLOBAL(uint32_t)>(args.k_cache_va);
     QUMA_CGLOBAL(uint32_t)       v_u32    = reinterpret_cast<QUMA_CGLOBAL(uint32_t)>(args.v_cache_va);
+    QUMA_CGLOBAL(uint32_t)       dk_u32   = reinterpret_cast<QUMA_CGLOBAL(uint32_t)>(args.draft_k_va);
+    QUMA_CGLOBAL(uint32_t)       dv_u32   = reinterpret_cast<QUMA_CGLOBAL(uint32_t)>(args.draft_v_va);
     const int32_t * __restrict__ d_kv_ctx = reinterpret_cast<const int32_t *>(args.kv_ctx_va);
     float         * __restrict__ out      = reinterpret_cast<float         *>(args.out_va);
 
@@ -1836,8 +2242,14 @@ k_quma_df2_gqa_attn(QumaDf2GqaArgs args) {
     const float scale = 0.0883883476f; // 1 / sqrt(128)
 
     const int q_pos    = kv_ctx + tok;
-    const int kp_start = (args.swa > 0u && q_pos >= (int) args.swa) ? (q_pos - (int) args.swa + 1) : 0;
+    int kp_start       = (args.swa > 0u && q_pos >= (int) args.swa) ? (q_pos - (int) args.swa + 1) : 0;
+    const uint32_t rmask = args.ring_mask;
+    if (rmask != 0u) {
+        const int ring_min = kv_ctx - (int)(rmask + 1u);
+        if (kp_start < ring_min) kp_start = ring_min;
+    }
     const int kp_end   = args.causal ? (kv_ctx + tok + 1) : (kv_ctx + (int) args.B);
+    const bool has_draft = (args.draft_k_va != 0ULL);
 
     float  m_max = -1e30f;
     float  l_sum = 0.0f;
@@ -1846,9 +2258,17 @@ k_quma_df2_gqa_attn(QumaDf2GqaArgs args) {
     // 1. Cooperative 4-wave tiled scan over [kp_start .. kp_end) in steps of 4 KV tokens
     int kp = kp_start;
     for (; kp + 4 <= kp_end; kp += 4) {
-        const size_t slot = ((size_t)(kp + wave64) * 2 + kvh) * 64 + lane64;
-        s_k[wave64][lane64] = k_u32[slot];
-        s_v[wave64][lane64] = v_u32[slot];
+        const int kpos = kp + wave64;
+        if (!has_draft || kpos < kv_ctx) {
+            const uint32_t rp = (rmask != 0u) ? ((uint32_t) kpos & rmask) : (uint32_t) kpos;
+            const size_t slot = ((size_t) rp * 2 + kvh) * 64 + lane64;
+            s_k[wave64][lane64] = k_u32[slot];
+            s_v[wave64][lane64] = v_u32[slot];
+        } else {
+            const size_t slot = ((size_t)(kpos - kv_ctx) * 2 + kvh) * 64 + lane64;
+            s_k[wave64][lane64] = dk_u32[slot];
+            s_v[wave64][lane64] = dv_u32[slot];
+        }
         __syncthreads();
 
         float d[4];
@@ -1887,8 +2307,17 @@ k_quma_df2_gqa_attn(QumaDf2GqaArgs args) {
 
     // 2. Remaining 0..3 tail KV tokens
     for (; kp < kp_end; ++kp) {
-        const size_t slot = ((size_t) kp * 2 + kvh) * 64 + lane64;
-        const uint32_t ku = k_u32[slot];
+        uint32_t ku, vu;
+        if (!has_draft || kp < kv_ctx) {
+            const uint32_t rp = (rmask != 0u) ? ((uint32_t) kp & rmask) : (uint32_t) kp;
+            const size_t slot = ((size_t) rp * 2 + kvh) * 64 + lane64;
+            ku = k_u32[slot];
+            vu = v_u32[slot];
+        } else {
+            const size_t slot = ((size_t)(kp - kv_ctx) * 2 + kvh) * 64 + lane64;
+            ku = dk_u32[slot];
+            vu = dv_u32[slot];
+        }
         const float2  kf = __half22float2(*reinterpret_cast<const __half2 *>(&ku));
         const float dot  = qv.x * kf.x + qv.y * kf.y;
         const float sc   = wave64_sum(dot) * scale;
@@ -1897,7 +2326,6 @@ k_quma_df2_gqa_attn(QumaDf2GqaArgs args) {
         const float alpha = q_expf_fast(m_max - m_new);
         const float p     = q_expf_fast(sc - m_new);
 
-        const uint32_t vu = v_u32[slot];
         const float2  vf = __half22float2(*reinterpret_cast<const __half2 *>(&vu));
         o_acc.x = o_acc.x * alpha + p * vf.x;
         o_acc.y = o_acc.y * alpha + p * vf.y;

@@ -147,6 +147,12 @@ static void print_usage(const char * prog) {
         "  --dflash-tree          Enable calibrated Tree-DFlash2 mode (vs Chain-DFlash2)\n"
         "  --dflash-temp <flt>    Tree-DFlash2 score calibration temperature (default: 2.0; 1.0 = llama.cpp)\n"
         "  --dflash-depth-pen <f> Tree-DFlash2 depth penalty (<0 = auto 0.10/0.28; 0.0 = llama.cpp)\n"
+        "  --no-dflash-bypass     Disable Alg-6 unbiased EMA adaptive 0-hole Batch=1 bypass\n"
+        "  --dflash-bypass-thresh <f>\n"
+        "                         Override Alg-6 DFlash2 bypass threshold (<0 = auto 1.60/1.90/2.25)\n"
+        "  --prefill-chunk <8|64> Alg-5 batch prefill chunk size (default: 64; use 8 for A/B baseline)\n"
+        "  --vq4d-vp <s8,s10>     Override Alg-1 VQ4D OLS vp_scale (default: 1.050,1.022; 1.0,1.0 = raw)\n"
+        "  --debug-pf64           Run surgical PF64 vs SEQ(N=1) layer & per-kernel bisector\n"
         "  --draft-vocab <int>    Raw prefix draft lm_head size (0 = force full 248320 vocab)\n"
         "  --draft-vocab-bilingual <int>\n"
         "                         Bilingual contiguous draft lm_head (default: 49152 for --mtp>=1 & --gguf;\n"
@@ -214,14 +220,16 @@ static void print_gen_stats(const QumaGenStats & st, int mtp_depth, int dflash_l
     std::printf("  Prefill:  %d tok in %.2f ms (%.2f tok/s)\n", st.prompt_tokens, st.prefill_ms, pp_tps);
     std::printf("  Decode:   %d tok in %.2f ms -> %.2f ms/tok (%.2f tok/s) | PLE IO: %.2f ms\n",
                 dec_n, st.decode_ms, ms_tok, tg_tps, st.ple_io_ms);
-    if (dflash_len > 0 && st.spec_rounds > 0) {
+    if (dflash_len > 0 && (st.spec_rounds > 0 || st.spec_b1_bypasses > 0)) {
         const double acc_rate = (st.spec_drafted > 0)
                                     ? (100.0 * st.spec_accepted / st.spec_drafted) : 0.0;
-        const double tok_per_round = (double)(st.spec_accepted + st.spec_rounds) / st.spec_rounds;
-        std::printf("  DFlash2 (%s K=%d): rounds=%d | drafted=%d | accepted=%d (%.1f%%, %.2f tok/round) | ema=%.2f\n",
+        const double tok_per_round = (st.spec_rounds > 0)
+                                    ? ((double)(st.spec_accepted + st.spec_rounds) / st.spec_rounds) : 0.0;
+        std::printf("  DFlash2 (%s K=%d): rounds=%d | drafted=%d | accepted=%d (%.1f%%, %.2f tok/round) | "
+                    "b1_bypasses=%d | ema=%.2f\n",
                     dflash_tree ? "Tree" : "Chain", dflash_len,
                     st.spec_rounds, st.spec_drafted, st.spec_accepted, acc_rate, tok_per_round,
-                    st.final_ema_acc);
+                    st.spec_b1_bypasses, st.final_ema_acc);
         std::printf("  Breakdown: draft=%.2f ms | inject=%.2f ms | verify=%.2f ms | commit=%.2f ms\n",
                     st.mtp_draft_ms, st.dflash_inject_ms, st.verify_ms, st.commit_ms);
     } else if (mtp_depth > 0 && st.spec_rounds > 0) {
@@ -266,6 +274,7 @@ int main(int argc, char ** argv) {
     uint64_t seed                 = 42ULL;
     bool     do_bench             = false;
     bool     do_det               = false;
+    bool     do_pf64_bisect       = false;
     bool     do_ver_spec          = false;
     bool     do_xray              = false;
     bool     do_xray_detail       = false;
@@ -319,6 +328,23 @@ int main(int argc, char ** argv) {
             cfg.dflash_tree_temp = (float) std::atof(argv[++i]);
         } else if (std::strcmp(a, "--dflash-depth-pen") == 0 && i + 1 < argc) {
             cfg.dflash_depth_pen = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(a, "--no-dflash-bypass") == 0) {
+            cfg.dflash_bypass = false;
+        } else if (std::strcmp(a, "--dflash-bypass-thresh") == 0 && i + 1 < argc) {
+            cfg.dflash_bypass_thresh = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(a, "--prefill-chunk") == 0 && i + 1 < argc) {
+            cfg.prefill_chunk = std::atoi(argv[++i]);
+        } else if (std::strcmp(a, "--vq4d-vp") == 0 && i + 1 < argc) {
+            float v8 = 0.0f, v10 = 0.0f;
+            if (std::sscanf(argv[++i], "%f,%f", &v8, &v10) == 2) {
+                cfg.vq4d_s8_vp  = v8;
+                cfg.vq4d_s10_vp = v10;
+            } else {
+                std::fprintf(stderr, "[quma-cli] Invalid --vq4d-vp format (expected <s8,s10>, e.g. 1.050,1.022)\n");
+                return 1;
+            }
+        } else if (std::strcmp(a, "--debug-pf64") == 0) {
+            do_pf64_bisect = true;
         } else if (std::strcmp(a, "--draft-vocab") == 0 && i + 1 < argc) {
             cfg.draft_vocab      = std::atoi(argv[++i]);
             draft_vocab_explicit = true;
@@ -376,7 +402,7 @@ int main(int argc, char ** argv) {
     auto backend = create_backend(backend_name);
     if (!backend) return 1;
     if (!backend->load_module(kQumaGfx90cHsaco, kQumaGfx90cHsacoSize)) {
-        std::fprintf(stderr, "[quma-cli] Failed to load embedded gfx90c 107-kernel HSACO (%zu bytes).\n",
+        std::fprintf(stderr, "[quma-cli] Failed to load embedded gfx90c 138-kernel HSACO (%zu bytes).\n",
                      kQumaGfx90cHsacoSize);
         return 1;
     }
@@ -433,13 +459,15 @@ int main(int argc, char ** argv) {
             return 1;
         }
         const auto & dh = engine.dflash().hdr;
-        std::printf("[quma-cli] DFlash2: %s (%s, %s K=%d, adapt=%d) | GPU=%.1f MiB (%s), CPU_pread=%.1f MiB (2 MiB cache) | "
+        std::printf("[quma-cli] DFlash2: %s (%s, %s K=%d, adapt=%d, bypass=%d@%.2f, ring=2048) | GPU=%.1f MiB (%s), CPU_pread=%.1f MiB (2 MiB cache) | "
                     "taps=[%d,%d,%d,%d,%d] mask=%d\n",
                     dflash_path.c_str(),
                     engine.dflash().format_name(),
                     engine.config().dflash_tree ? "Tree" : "Chain",
                     engine.config().dflash_len,
                     engine.config().dflash_adaptive ? 1 : 0,
+                    engine.config().dflash_bypass ? 1 : 0,
+                    engine.dflash_bypass_threshold(engine.config().dflash_len, engine.config().dflash_tree),
                     engine.dflash_gpu_bytes() / 1048576.0,
                     engine.dflash().gpu_buf.is_vram ? "VRAM" : "GTT",
                     dh.cpu_arena_bytes / 1048576.0,
@@ -480,10 +508,14 @@ int main(int argc, char ** argv) {
                     engine.active_draft_vocab(), engine.header().vocab_size, engine.header().vocab_size);
     }
 
-    std::printf("[quma-cli] Backend: %s | Model: %s (layers=%u, vocab=%u, moe_mode=%u, mtp=%u, router_sk=%d)\n",
+    std::printf("[quma-cli] Backend: %s | Model: %s (layers=%u, vocab=%u, moe_mode=%u, lm=%s, mtp=%u, pf_chunk=%d, vq4d_vp=%.3f/%.3f, router_sk=%d)\n",
                 backend->device_name().c_str(), model_path.c_str(),
                 engine.header().n_layers, engine.header().vocab_size,
-                engine.header().moe_mode, engine.header().has_mtp,
+                engine.header().moe_mode,
+                (engine.model().lm_head.dtype == QUMA_LM4_I8_G32_SOA) ? "LM4_i8" : "W4G32",
+                engine.header().has_mtp,
+                engine.prefill_64_active() ? 64 : 8,
+                engine.config().vq4d_s8_vp, engine.config().vq4d_s10_vp,
                 engine.config().router_splitk);
     std::printf("[quma-cli] Arenas: UMA=%.2f GiB, GTT=%.2f GiB, State=%.1f MiB, Scratch=%.1f MiB, DraftLM=%.1f MiB (ctx=%d)\n",
                 engine.header().uma_arena_bytes / 1073741824.0,
@@ -601,12 +633,23 @@ int main(int argc, char ** argv) {
         return mem_ok ? 0 : 2;
     }
 
+    if (do_pf64_bisect) {
+        if (!engine.debug_bisect_pf64(prompt_ids)) {
+            std::fprintf(stderr, "[quma-cli] --debug-pf64 failed.\n");
+            return 1;
+        }
+        return 0;
+    }
+
     if (do_det) {
         int first_diff = -1;
         float bs_max_diff = 0.0f;
         const bool ok = engine.verify_determinism(prompt_ids, max_new, first_diff, bs_max_diff);
         std::printf("[quma-cli] --debug-det: %s | 2x_greedy_first_diff=%d | batch_vs_seq_max_diff=%.6e\n",
                     ok ? "PASS" : "FAIL", first_diff, bs_max_diff);
+        if (!ok && engine.prefill_64_active() && bs_max_diff > 1e-4f) {
+            (void) engine.debug_bisect_pf64(prompt_ids);
+        }
         const QumaMemSnap mem_peak = sample_memory(backend.get());
         const bool mem_ok = report_mem_and_gate(mem_base, mem_peak, max_mem_gib);
         return (ok && mem_ok) ? 0 : (ok ? 2 : 1);

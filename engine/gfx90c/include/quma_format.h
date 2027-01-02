@@ -40,6 +40,18 @@ enum QumaDType : uint32_t {
     //   qs: [E][M/64][K/256][4][64] uvec4 (16 2-bit codes/u32), sc: [E][M/64][K/256][64] float16_t
     //   Normalized FP16 levels: {-1.0, -36/121, +36/121, +1.0} (9.37 dB SQNR)
     QUMA_4A_EXACT_F16_SOA     = 22,
+    // Non-Uniform 4-bit Gaussian Lloyd-Max lm_head (4.50 bpw, +0 B vs W4A16_G32_SOA, +1.34 dB SQNR!):
+    //   qs: [M/64][K/32][64] uvec4 (identical byte stride to W4A16_G32_SOA -> bilingual slice 0 changes!),
+    //   sc: [M/64][K/32][64] float16_t (= fp16(s_opt)); 1 KiB half2 LDS ds_read_b32, C_f16=f16(LM4_i8), outer *(1/127.0f)
+    QUMA_LM4_I8_G32_SOA       = 23,
+    // 4D Gaussian Vector-Quantized MoE (2.0625 bpw, +0 B vs 4A): FWHT-256 + 256-entry 4D LUT (Pos/Full hybrid)
+    //   qs: [E][M/64][K/256][4 sub64][64] uvec4 (16 x 8-bit 4D codes / uvec4 = 64 wts/sub64), sc: [E][M/64][K/256][64] f16
+    //   C_f16 = float16(C_i8), sc = fp16(s_opt), outer FP32 *(1.0f / 121.0f), vp_scale = 1.0f
+    QUMA_VQ4D_S8_F16_SOA      = 24,
+    // 4D Gaussian Vector-Quantized MoE (2.5625 bpw, +0 B vs Base-5): FWHT-256 + 1024-entry 4D LUT, Wave64 4+1 zero-cross-word
+    //   qs: [E][M/64][K/256][4 sub64], each sub64 = 1280 B = [64] uvec4 qlo (1024 B) + [64] uint32 qhi (256 B)
+    //   sc: [E][M/64][K/256][64] float16_t; C_f16 = float16(C_i8), sc = fp16(s_opt), outer FP32 *(1.0f / 121.0f), vp_scale = 1.0f
+    QUMA_VQ4D_S10_F16_SOA     = 25,
 };
 
 enum QumaFlags : uint32_t {

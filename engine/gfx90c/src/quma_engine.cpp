@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <thread>
 
 namespace quma {
 
@@ -53,6 +54,18 @@ void QumaEngine::destroy_dflash_graphs() {
             dflash_graphs_[a] = {};
         }
     }
+    if (decode1_df2_graph_.valid()) {
+        backend_->graph_destroy(decode1_df2_graph_);
+        decode1_df2_graph_ = {};
+    }
+}
+
+void QumaEngine::destroy_prefill_graph() {
+    if (backend_ && prefill_chunk_graph_.valid()) {
+        backend_->graph_destroy(prefill_chunk_graph_);
+    }
+    prefill_chunk_graph_     = {};
+    prefill_chunk_graph_df2_ = false;
 }
 
 void QumaEngine::destroy_graphs() {
@@ -76,6 +89,7 @@ void QumaEngine::destroy_graphs() {
         mtp_step_graph_ = {};
     }
     destroy_dflash_graphs();
+    destroy_prefill_graph();
 }
 
 void QumaEngine::clear_draft_vocab_map() {
@@ -175,6 +189,7 @@ bool QumaEngine::set_draft_vocab_map(const std::vector<int32_t> & ids, double * 
 
 void QumaEngine::unload_dflash() {
     destroy_dflash_graphs();
+    destroy_prefill_graph();
     // Invalidate target graphs so k_quma_df2_tap_copy is removed cleanly if target continues without DFlash2
     if (backend_) {
         for (int n = 1; n <= MAX_VERIFY_N; ++n) {
@@ -188,7 +203,10 @@ void QumaEngine::unload_dflash() {
     df2_.unload();
     df2_kv_buf_      = {};
     df2_scratch_buf_ = {};
-    for (int i = 0; i < 5; ++i) { d_df2_kv_k_[i] = 0; d_df2_kv_v_[i] = 0; }
+    for (int i = 0; i < 5; ++i) {
+        d_df2_kv_k_[i] = 0; d_df2_kv_v_[i] = 0;
+        d_df2_draft_k_[i] = 0; d_df2_draft_v_[i] = 0;
+    }
     d_tap_feats_ = d_df2_tap_gather_ = d_df2_inj_h_ = d_df2_cur_ = d_df2_norm_ = 0;
     d_df2_dyn_ = d_df2_qkv_ = d_df2_q_rope_ = d_df2_attn_o_ = d_df2_proj_o_ = 0;
     d_df2_ffn_gu_ = d_df2_ffn_mid_ = d_df2_gate_ = d_df2_xf16_ = d_df2_xsc_ = d_df2_kv_ctx_ = 0;
@@ -230,8 +248,8 @@ bool QumaEngine::load_dflash(const char * qdf_path) {
         if (lid >= 0 && lid < N_LAYERS) df2_tap_slot_[lid] = (int) k;
     }
 
-    // Allocate DFlash2 KV cache [5, 2, max_ctx, 2, 128] F16 (~20 MiB @ 4K ctx)
-    const uint64_t kv_one = align_up((uint64_t) cfg_.max_ctx * 2ULL * 128ULL * sizeof(uint16_t), QUMA_ALIGN);
+    // Alg-6: Fixed 2048-slot circular DFlash2 KV ring [5, 2, 2048, 2, 128] F16 (10.0 MiB, saves 10 MiB @ 4K / 70 MiB @ 16K!)
+    const uint64_t kv_one = align_up((uint64_t) DF2_RING_SLOTS * 2ULL * 128ULL * sizeof(uint16_t), QUMA_ALIGN);
     const uint64_t kv_tot = 5ULL * 2ULL * kv_one + 4096ULL;
     df2_kv_buf_ = backend_->alloc_vram((size_t) kv_tot, false);
     if (!df2_kv_buf_.gpu_va) df2_kv_buf_ = backend_->alloc_gtt((size_t) kv_tot, true);
@@ -245,7 +263,7 @@ bool QumaEngine::load_dflash(const char * qdf_path) {
         d_df2_kv_v_[L] = kvp; kvp += kv_one;
     }
 
-    // Allocate DFlash2 dedicated scratch arena (~2.5 MiB)
+    // Allocate DFlash2 dedicated scratch arena (~2.5 MiB + 40 KiB Alg-6 transient draft KV!)
     auto layout_df2_scratch = [&](uint64_t base_va) -> uint64_t {
         uint64_t cur = base_va;
         auto sub = [&](uint64_t & dst, uint64_t bytes) {
@@ -273,6 +291,10 @@ bool QumaEngine::load_dflash(const char * qdf_path) {
         sub(d_df2_part_vals_,  7ULL * 256ULL * 4);
         sub(d_df2_top_ids_,    7ULL * 16ULL  * 4);
         sub(d_df2_top_vals_,   7ULL * 16ULL  * 4);
+        for (int L = 0; L < 5; ++L) {
+            sub(d_df2_draft_k_[L], (uint64_t) MAX_VERIFY_N * 2ULL * 128ULL * sizeof(uint16_t));
+            sub(d_df2_draft_v_[L], (uint64_t) MAX_VERIFY_N * 2ULL * 128ULL * sizeof(uint16_t));
+        }
         return cur - base_va;
     };
     const uint64_t sc_tot = layout_df2_scratch(0) + 4096ULL;
@@ -289,7 +311,8 @@ bool QumaEngine::load_dflash(const char * qdf_path) {
         return false;
     }
 
-    // Invalidate any pre-existing target graphs so they rebuild WITH k_quma_df2_tap_copy baked in!
+    // Invalidate any pre-existing target & prefill graphs so they rebuild WITH tap_copy / DF2 inject!
+    destroy_prefill_graph();
     for (int n = 1; n <= MAX_VERIFY_N; ++n) {
         if (seq_graphs_[n].valid())   { backend_->graph_destroy(seq_graphs_[n]);   seq_graphs_[n]   = {}; }
         if (chain_graphs_[n].valid()) { backend_->graph_destroy(chain_graphs_[n]); chain_graphs_[n] = {}; }
@@ -343,6 +366,12 @@ bool QumaEngine::resolve_kernels() {
         ok &= req(k_.dense_w4_g32[n], sym);
         std::snprintf(sym, sizeof(sym), QUMA_K_DENSE_W8_G32_FMT, n);
         k_.dense_w8_g32[n] = backend_->get_kernel(sym);
+        std::snprintf(sym, sizeof(sym), QUMA_K_LM4_G32_FMT, n);
+        k_.lm4_g32[n] = backend_->get_kernel(sym);
+        if (model_.lm_head.dtype == QUMA_LM4_I8_G32_SOA && !k_.lm4_g32[n].id) {
+            std::fprintf(stderr, "[QumaEngine] Missing required Alg-3 LM4_i8 kernel symbol: %s\n", sym);
+            ok = false;
+        }
         std::snprintf(sym, sizeof(sym), QUMA_K_DENSE_W4_SPLITK_FMT, 4, n);
         ok &= req(k_.dense_w4_sk4[n], sym);
         std::snprintf(sym, sizeof(sym), QUMA_K_DENSE_W4_SPLITK_FMT, 16, n);
@@ -363,6 +392,7 @@ bool QumaEngine::resolve_kernels() {
     ok &= req(k_.hc_post,          QUMA_K_HC_POST);
     ok &= req(k_.ple_gate_norm,    QUMA_K_PLE_GATE_NORM);
     ok &= req(k_.ple_conv,         QUMA_K_PLE_CONV);
+    ok &= req(k_.gdn_ba_fused,     QUMA_K_GDN_BA_FUSED);
     ok &= req(k_.gdn_conv,         QUMA_K_GDN_CONV);
     ok &= req(k_.gdn_rec_seq,      QUMA_K_GDN_REC_SEQ);
     ok &= req(k_.gdn_rec_tree1,    QUMA_K_GDN_REC_TREE1);
@@ -379,7 +409,7 @@ bool QumaEngine::resolve_kernels() {
     ok &= req(k_.shexp_gate_hc_post, QUMA_K_SHEXP_GATE_HC_POST);
     ok &= req(k_.argmax_vocab,     QUMA_K_ARGMAX_VOCAB);
 
-    // Optional/mode-dependent MoE + FWHT kernels
+    // Optional/mode-dependent MoE + FWHT kernels (incl. Alg-1 VQ4D-S8 & VQ4D-S10!)
     k_.fwht256_quant   = backend_->get_kernel(QUMA_K_FWHT256_QUANT);
     k_.moe_gu_w4g64    = backend_->get_kernel(QUMA_K_MOE_GU_W4G64);
     k_.moe_dn_w4g64    = backend_->get_kernel(QUMA_K_MOE_DN_W4G64);
@@ -389,6 +419,10 @@ bool QumaEngine::resolve_kernels() {
     k_.moe_dn_4a_exact = backend_->get_kernel(QUMA_K_MOE_DN_4A_EXACT);
     k_.moe_gu_base5    = backend_->get_kernel(QUMA_K_MOE_GU_BASE5);
     k_.moe_dn_base5    = backend_->get_kernel(QUMA_K_MOE_DN_BASE5);
+    k_.moe_gu_vq4d_s8  = backend_->get_kernel(QUMA_K_MOE_GU_VQ4D_S8);
+    k_.moe_dn_vq4d_s8  = backend_->get_kernel(QUMA_K_MOE_DN_VQ4D_S8);
+    k_.moe_gu_vq4d_s10 = backend_->get_kernel(QUMA_K_MOE_GU_VQ4D_S10);
+    k_.moe_dn_vq4d_s10 = backend_->get_kernel(QUMA_K_MOE_DN_VQ4D_S10);
 
     auto check_moe_dtype = [&](uint32_t dt, bool is_dn) -> bool {
         switch (dt) {
@@ -396,6 +430,8 @@ bool QumaEngine::resolve_kernels() {
             case QUMA_BASE5_F16_G256_SOA: return k_.fwht256_quant.id != 0 && (is_dn ? k_.moe_dn_base5.id    : k_.moe_gu_base5.id) != 0;
             case QUMA_4A_BITMASK_F16_SOA: return k_.fwht256_quant.id != 0 && (is_dn ? k_.moe_dn_4abm.id     : k_.moe_gu_4abm.id) != 0;
             case QUMA_4A_EXACT_F16_SOA:   return k_.fwht256_quant.id != 0 && (is_dn ? k_.moe_dn_4a_exact.id : k_.moe_gu_4a_exact.id) != 0;
+            case QUMA_VQ4D_S8_F16_SOA:    return k_.fwht256_quant.id != 0 && (is_dn ? k_.moe_dn_vq4d_s8.id  : k_.moe_gu_vq4d_s8.id) != 0;
+            case QUMA_VQ4D_S10_F16_SOA:   return k_.fwht256_quant.id != 0 && (is_dn ? k_.moe_dn_vq4d_s10.id : k_.moe_gu_vq4d_s10.id) != 0;
             default:                      return false;
         }
     };
@@ -446,6 +482,38 @@ bool QumaEngine::resolve_kernels() {
     k_.df2_swiglu_quant  = backend_->get_kernel(QUMA_K_DF2_SWIGLU_QUANT_G32);
     k_.df2_topk16_s1     = backend_->get_kernel(QUMA_K_DF2_TOPK16_STAGE1);
     k_.df2_topk16_merge  = backend_->get_kernel(QUMA_K_DF2_TOPK16_MERGE);
+
+    // Optional Alg-5 N<=64 Batch Prefill Suite (cleanly falls back to chunk=8 if absent!)
+    k_.dense_w4_g32_pf      = backend_->get_kernel(QUMA_K_DENSE_W4_G32_PREFILL);
+    k_.dense_w8_g32_pf      = backend_->get_kernel(QUMA_K_DENSE_W8_G32_PREFILL);
+    k_.matvec_f16_pf        = backend_->get_kernel(QUMA_K_MATVEC_F16_PREFILL);
+    k_.hc_up_pre_pf         = backend_->get_kernel(QUMA_K_HC_UP_PRE_PREFILL);
+    k_.router_topk_dedup_pf = backend_->get_kernel(QUMA_K_ROUTER_TOPK_DEDUP_PREFILL);
+    k_.qsa_fa2_pf           = backend_->get_kernel(QUMA_K_QSA_FA2_PREFILL);
+    k_.moe_gu_w4g64_pf      = backend_->get_kernel(QUMA_K_MOE_GU_W4G64_PREFILL);
+    k_.moe_dn_w4g64_pf      = backend_->get_kernel(QUMA_K_MOE_DN_W4G64_PREFILL);
+    k_.moe_gu_4abm_pf       = backend_->get_kernel(QUMA_K_MOE_GU_4ABM_PREFILL);
+    k_.moe_dn_4abm_pf       = backend_->get_kernel(QUMA_K_MOE_DN_4ABM_PREFILL);
+    k_.moe_gu_4a_exact_pf   = backend_->get_kernel(QUMA_K_MOE_GU_4A_EXACT_PREFILL);
+    k_.moe_dn_4a_exact_pf   = backend_->get_kernel(QUMA_K_MOE_DN_4A_EXACT_PREFILL);
+    k_.moe_gu_base5_pf      = backend_->get_kernel(QUMA_K_MOE_GU_BASE5_PREFILL);
+    k_.moe_dn_base5_pf      = backend_->get_kernel(QUMA_K_MOE_DN_BASE5_PREFILL);
+    k_.moe_gu_vq4d_s8_pf    = backend_->get_kernel(QUMA_K_MOE_GU_VQ4D_S8_PREFILL);
+    k_.moe_dn_vq4d_s8_pf    = backend_->get_kernel(QUMA_K_MOE_DN_VQ4D_S8_PREFILL);
+    k_.moe_gu_vq4d_s10_pf   = backend_->get_kernel(QUMA_K_MOE_GU_VQ4D_S10_PREFILL);
+    k_.moe_dn_vq4d_s10_pf   = backend_->get_kernel(QUMA_K_MOE_DN_VQ4D_S10_PREFILL);
+
+    has_prefill_kernels_ = (k_.dense_w4_g32_pf.id != 0 && k_.matvec_f16_pf.id != 0 &&
+                            k_.hc_up_pre_pf.id != 0 && k_.router_topk_dedup_pf.id != 0 &&
+                            k_.qsa_fa2_pf.id != 0);
+    for (int L = 0; L < N_LAYERS && has_prefill_kernels_; ++L) {
+        if (model_.layers[L].moe_gu.base_va && !moe_gu_kernel(model_.layers[L].moe_gu.dtype, true).id) {
+            has_prefill_kernels_ = false;
+        }
+        if (model_.layers[L].moe_dn.base_va && !moe_dn_kernel(model_.layers[L].moe_dn.dtype, true).id) {
+            has_prefill_kernels_ = false;
+        }
+    }
     return ok;
 }
 
@@ -570,6 +638,90 @@ bool QumaEngine::allocate_arenas() {
         d_gdn_ba_save_[gi]   = d_gdn_ba_save_all_   + (uint64_t) gi * (max_n * 64ULL * 4);
     }
 
+    // Alg-5: Zero-extra-VRAM N<=64 Prefill scratch aliasing inside the 15.06 MiB idle GDN tree-save region!
+    //   d_gdn_qkv_save_all_ (7.50 MiB) + d_gdn_conv_save_all_ (7.50 MiB) + d_gdn_ba_save_all_ (60 KiB) = 15.06 MiB.
+    //   Peak N=64 liveness = 7.58 MiB base + 7.02 MiB max overlay = 14.60 MiB <= 15.06 MiB (+0.0 MiB net VRAM!).
+    //   Strictly disjoint from d_gdn_ab_all30_, d_res_hc_, d_logits_, d_top1_, and d_mtp_*!
+    pf_pool_base_  = d_gdn_qkv_save_all_;
+    pf_pool_bytes_ = (d_gdn_ab_all30_ > d_gdn_qkv_save_all_) ? (d_gdn_ab_all30_ - d_gdn_qkv_save_all_) : 0ULL;
+    {
+        uint64_t cur = pf_pool_base_;
+        auto psub = [&](uint64_t & dst, uint64_t bytes) {
+            dst = cur;
+            cur += align_up(bytes, QUMA_ALIGN);
+        };
+        constexpr uint64_t PFN = MAX_PREFILL_N;
+        // Persistent across all 40 layers of a Prefill chunk (~7.58 MiB)
+        psub(pf_res_hc_,      PFN * 8192ULL  * 4);
+        psub(pf_ple_emb_,     PFN * 2048ULL  * 4);
+        psub(pf_tap_feats_,   PFN * 10240ULL * 4);
+        psub(pf_pos_,         PFN * 4ULL);
+        psub(pf_hc_inj_part_, PFN * 16ULL    * 4);
+        psub(pf_hc_inj_,      PFN * 4ULL     * 4);
+        psub(pf_splitk_buf_,  PFN * 1024ULL  * 4);
+        psub(pf_x_f16_,       PFN * 10240ULL * 2);
+        psub(pf_x_sc_,        PFN * 320ULL   * 4);
+        psub(pf_mixed_,       PFN * 2048ULL  * 4);
+        psub(pf_block_out_,   PFN * 2048ULL  * 4);
+
+        const uint64_t ov_base = cur;
+        uint64_t peak_end = ov_base;
+        auto finish_ov = [&]() {
+            if (cur > peak_end) peak_end = cur;
+            cur = ov_base;
+        };
+
+        // Overlay 0 (Init before L0): 0.50 MiB
+        psub(pf_embd_, PFN * 2048ULL * 4);
+        finish_ov();
+
+        // Overlay 1 (HC Mix): 2.00 MiB
+        psub(pf_xn_, PFN * 8192ULL * 4);
+        finish_ov();
+
+        // Overlay 2 (L1 PLE): 6.50 MiB
+        psub(pf_ple_key_,   PFN * 8192ULL * 4);
+        psub(pf_ple_val_,   PFN * 2048ULL * 4);
+        psub(pf_ple_gated_, PFN * 8192ULL * 4);
+        psub(pf_ple_cin_,   PFN * 8192ULL * 4);
+        finish_ov();
+
+        // Overlay 3 (GDN / QSA): 7.02 MiB (Peak!)
+        psub(pf_qkvz_,     PFN * 12288ULL * 4);
+        psub(pf_ba_,       PFN * 64ULL    * 4);
+        psub(pf_conv_out_, PFN * 8192ULL  * 4);
+        psub(pf_attn_tmp_, PFN * 4096ULL  * 4);
+        psub(pf_attn_o_,   PFN * 4096ULL  * 4);
+        finish_ov();
+
+        // Overlay 4 (MoE / ShExp): 5.57 MiB
+        psub(pf_router_l_,  PFN * 256ULL * 4);
+        psub(pf_shexp_o_,   PFN * 2048ULL * 4);
+        psub(pf_hmid_,      PFN * 8ULL * 512ULL * 4);
+        psub(pf_moe_pairs_, PFN * 8ULL * 2048ULL * 4);
+        psub(pf_n_uniq_,    16ULL);
+        psub(pf_ue_,        256ULL * 4);
+        psub(pf_uo_,        256ULL * 4);
+        psub(pf_uc_,        256ULL * 4);
+        psub(pf_pt_,        PFN * 8ULL * 4);
+        psub(pf_tpid_,      PFN * 8ULL * 4);
+        psub(pf_pw_,        PFN * 8ULL * 4);
+        finish_ov();
+
+        // Overlay 5 (Inlined DFlash2 Inject after L39): 1.13 MiB
+        psub(pf_df2_inj_h_, PFN * 2048ULL * 4);
+        psub(pf_df2_norm_,  PFN * 2048ULL * 4);
+        psub(pf_df2_qkv_,   PFN * 512ULL  * 4);
+        finish_ov();
+
+        if (peak_end - pf_pool_base_ > pf_pool_bytes_) {
+            std::fprintf(stderr, "[QumaEngine] FATAL: N=64 Prefill alias overflow (%llu > %llu B)\n",
+                         (unsigned long long)(peak_end - pf_pool_base_),
+                         (unsigned long long) pf_pool_bytes_);
+            return false;
+        }
+    }
+
     // Upload deterministic Rademacher FWHT-256 sign vectors
     std::vector<float> s_in(2048), s_mid(512);
     make_rademacher(s_in.data(),  2048, model_.hdr.fwht_seed_in  ? model_.hdr.fwht_seed_in  : 2026u);
@@ -604,6 +756,7 @@ bool QumaEngine::init(QumaBackend & backend,
     cfg_.max_ctx       = std::clamp(cfg_.max_ctx, 64, 32768);
     cfg_.mtp_max_depth = std::clamp(cfg_.mtp_max_depth, 0, MAX_MTP_DEPTH);
     cfg_.dflash_len    = std::clamp(cfg_.dflash_len, 0, 7);
+    cfg_.prefill_chunk = (cfg_.prefill_chunk >= MAX_PREFILL_N) ? MAX_PREFILL_N : MAX_VERIFY_N;
     if (cfg_.router_splitk != 1 && cfg_.router_splitk != 4 && cfg_.router_splitk != 8) {
         cfg_.router_splitk = 1;
     }
@@ -679,6 +832,57 @@ bool QumaEngine::reset_state() {
     last_tok_[0]      = -1;
     last_tok_[1]      = -1;
     return true;
+}
+
+// ============================================================================
+// Unified Format & Threshold Dispatch Helpers (Alg-1, Alg-3, Alg-6)
+// ============================================================================
+float QumaEngine::moe_vp_for(uint32_t dt, float hdr_vp) const {
+    if (dt == QUMA_W4A16_G64_SOA)    return 1.0f;
+    if (dt == QUMA_VQ4D_S8_F16_SOA)  return (cfg_.vq4d_s8_vp  > 0.0f) ? cfg_.vq4d_s8_vp  : 1.0f;
+    if (dt == QUMA_VQ4D_S10_F16_SOA) return (cfg_.vq4d_s10_vp > 0.0f) ? cfg_.vq4d_s10_vp : 1.0f;
+    if (model_.hdr.moe_mode != QUMA_MOE_PER_LAYER_MIX) return hdr_vp;
+    if (dt == QUMA_BASE5_F16_G256_SOA) return 1.042f;
+    if (dt == QUMA_4A_EXACT_F16_SOA)   return 1.063f;
+    if (dt == QUMA_4A_BITMASK_F16_SOA) return 1.065f;
+    return 1.0f;
+}
+
+KernelHandle QumaEngine::moe_gu_kernel(uint32_t dt, bool prefill) const {
+    switch (dt) {
+        case QUMA_4A_BITMASK_F16_SOA: return prefill ? k_.moe_gu_4abm_pf     : k_.moe_gu_4abm;
+        case QUMA_4A_EXACT_F16_SOA:   return prefill ? k_.moe_gu_4a_exact_pf : k_.moe_gu_4a_exact;
+        case QUMA_BASE5_F16_G256_SOA: return prefill ? k_.moe_gu_base5_pf    : k_.moe_gu_base5;
+        case QUMA_VQ4D_S8_F16_SOA:    return prefill ? k_.moe_gu_vq4d_s8_pf  : k_.moe_gu_vq4d_s8;
+        case QUMA_VQ4D_S10_F16_SOA:   return prefill ? k_.moe_gu_vq4d_s10_pf : k_.moe_gu_vq4d_s10;
+        case QUMA_W4A16_G64_SOA:      return prefill ? k_.moe_gu_w4g64_pf    : k_.moe_gu_w4g64;
+        default:                      return {};
+    }
+}
+
+KernelHandle QumaEngine::moe_dn_kernel(uint32_t dt, bool prefill) const {
+    switch (dt) {
+        case QUMA_4A_BITMASK_F16_SOA: return prefill ? k_.moe_dn_4abm_pf     : k_.moe_dn_4abm;
+        case QUMA_4A_EXACT_F16_SOA:   return prefill ? k_.moe_dn_4a_exact_pf : k_.moe_dn_4a_exact;
+        case QUMA_BASE5_F16_G256_SOA: return prefill ? k_.moe_dn_base5_pf    : k_.moe_dn_base5;
+        case QUMA_VQ4D_S8_F16_SOA:    return prefill ? k_.moe_dn_vq4d_s8_pf  : k_.moe_dn_vq4d_s8;
+        case QUMA_VQ4D_S10_F16_SOA:   return prefill ? k_.moe_dn_vq4d_s10_pf : k_.moe_dn_vq4d_s10;
+        case QUMA_W4A16_G64_SOA:      return prefill ? k_.moe_dn_w4g64_pf    : k_.moe_dn_w4g64;
+        default:                      return {};
+    }
+}
+
+KernelHandle QumaEngine::lm_head_kernel(int n) const {
+    if (n < 1 || n > MAX_VERIFY_N) return {};
+    return (model_.lm_head.dtype == QUMA_LM4_I8_G32_SOA) ? k_.lm4_g32[n] : k_.dense_w4_g32[n];
+}
+
+float QumaEngine::dflash_bypass_threshold(int draft_len, bool is_tree) const {
+    if (cfg_.dflash_bypass_thresh > 0.0f) return cfg_.dflash_bypass_thresh;
+    // Calibrated from #227 live 5800H silicon breakeven measurements
+    if (!is_tree && draft_len <= 2) return 1.60f;
+    if (draft_len <= 4)             return 1.90f;
+    return 2.25f;
 }
 
 // ============================================================================
@@ -775,14 +979,6 @@ bool QumaEngine::enqueue_moe_and_shexp(GraphHandle g, const QumaLayerRefs & lw, 
     rtk.sk          = r_sk;
     if (!emit(g, k_.router_topk_dedup, 1u, 1u, 1u, 256u, 1u, 1u, rtk)) return false;
 
-    auto moe_vp_for = [&](uint32_t dt, float hdr_vp) -> float {
-        if (model_.hdr.moe_mode != QUMA_MOE_PER_LAYER_MIX) return hdr_vp;
-        if (dt == QUMA_BASE5_F16_G256_SOA) return 1.042f;
-        if (dt == QUMA_4A_EXACT_F16_SOA)   return 1.063f;
-        if (dt == QUMA_4A_BITMASK_F16_SOA) return 1.065f;
-        return 1.0f;
-    };
-
     // 3. MoE Gate+Up input prep (W4G64 direct G64 quant OR FWHT-256 + G256 quant)
     const bool gu_fwht = (lw.moe_gu.dtype != QUMA_W4A16_G64_SOA);
     if (!gu_fwht) {
@@ -795,10 +991,7 @@ bool QumaEngine::enqueue_moe_and_shexp(GraphHandle g, const QumaLayerRefs & lw, 
     }
 
     // 4. Deduplicated MoE Gate+Up + Fused SwiGLU -> d_hmid_ [N*8, 512]
-    KernelHandle kh_gu = k_.moe_gu_w4g64;
-    if (lw.moe_gu.dtype == QUMA_4A_BITMASK_F16_SOA)      kh_gu = k_.moe_gu_4abm;
-    else if (lw.moe_gu.dtype == QUMA_4A_EXACT_F16_SOA)   kh_gu = k_.moe_gu_4a_exact;
-    else if (lw.moe_gu.dtype == QUMA_BASE5_F16_G256_SOA) kh_gu = k_.moe_gu_base5;
+    KernelHandle kh_gu = moe_gu_kernel(lw.moe_gu.dtype, false);
 
     QumaMoeMatmulArgs mgu{};
     mgu.w_base_va    = lw.moe_gu.base_va;
@@ -829,10 +1022,7 @@ bool QumaEngine::enqueue_moe_and_shexp(GraphHandle g, const QumaLayerRefs & lw, 
     }
 
     // 6. Deduplicated MoE Down -> L2-resident d_moe_pairs_ [N*8, 2048] + Deterministic Top-8 Reduction (0 atomicAdd!)
-    KernelHandle kh_dn = k_.moe_dn_w4g64;
-    if (lw.moe_dn.dtype == QUMA_4A_BITMASK_F16_SOA)      kh_dn = k_.moe_dn_4abm;
-    else if (lw.moe_dn.dtype == QUMA_4A_EXACT_F16_SOA)   kh_dn = k_.moe_dn_4a_exact;
-    else if (lw.moe_dn.dtype == QUMA_BASE5_F16_G256_SOA) kh_dn = k_.moe_dn_base5;
+    KernelHandle kh_dn = moe_dn_kernel(lw.moe_dn.dtype, false);
 
     QumaMoeMatmulArgs mdn{};
     mdn.w_base_va    = lw.moe_dn.base_va;
@@ -924,14 +1114,17 @@ bool QumaEngine::enqueue_40L_body(GraphHandle g,
 
             const uint64_t ba_dst   = tree_verify ? d_gdn_ba_save_[gi]   : d_ba_;
             const uint64_t conv_dst = tree_verify ? d_gdn_conv_save_[gi] : d_conv_out_;
-            QumaMatvecF16Args ba{ lw.gdn_ba, d_mixed_, ba_dst, 64u, 2048u, (uint32_t) N, 1u };
-            if (!emit(g, k_.matvec_f16_sk1[N], 64u, 1u, 1u, 64u, 1u, 1u, ba)) return false;
+            // Alg-4 Stage 1: Fused gdn_ba [64,2048] + sigmoid(b) + exp(softplus(a+dt_bias)*gdn_a)
+            QumaGdnBaFusedArgs ba{ lw.gdn_ba, d_mixed_, lw.gdn_a, lw.gdn_dt_bias, ba_dst, 2048u, (uint32_t) N };
+            if (!emit(g, k_.gdn_ba_fused, ((uint32_t) N + 7u) / 8u, 64u, 1u, 64u, 1u, 1u, ba)) return false;
 
+            // Alg-4 Stage 2: 1-WG-per-Head (64,1,1)x(128,1,1) Conv1D + SiLU + In-Place Q/K L2-Norm!
             QumaGdnConvArgs gc{ d_qkvz_, lw.gdn_conv1d, d_gdn_conv_[gi], conv_dst,
                                 tree_verify ? d_gdn_qkv_save_[gi] : 0ULL,
                                 tree_verify ? d_parent_ : 0ULL,
-                                (uint32_t) N, tree_verify ? 0u : 1u };
-            if (!emit(g, k_.gdn_conv, 32u, 1u, 1u, 256u, 1u, 1u, gc)) return false;
+                                (uint32_t) N, tree_verify ? 0u : 1u,
+                                model_.hdr.rms_eps, 0u };
+            if (!emit(g, k_.gdn_conv, 64u, 1u, 1u, 128u, 1u, 1u, gc)) return false;
 
             // Locked #37: Fast-MTP chains (tree_verify && is_chain) route to gdn_rec_seq(commit=0) -> 10w/SIMD!
             const bool use_tree_stack = (tree_verify && !is_chain);
@@ -1024,7 +1217,7 @@ bool QumaEngine::enqueue_40L_body(GraphHandle g,
 
         const uint32_t V = model_.hdr.vocab_size;
         QumaDenseW4Args lm{ model_.lm_head.qs_va, model_.lm_head.sc_va, d_x_f16_, d_x_sc_, d_logits_, V, 2048u, 0u, 1u };
-        if (!emit(g, k_.dense_w4_g32[n_out], V / 64u, 1u, 1u, 64u, 1u, 1u, lm)) return false;
+        if (!emit(g, lm_head_kernel(n_out), V / 64u, 1u, 1u, 64u, 1u, 1u, lm)) return false;
 
         QumaArgmaxArgs am{ d_logits_, d_top1_ + t1_off, d_top1_v_ + t1_off, V, (uint32_t) n_out };
         if (!emit(g, k_.argmax_vocab, (uint32_t) n_out, 1u, 1u, 256u, 1u, 1u, am)) return false;
@@ -1120,10 +1313,296 @@ bool QumaEngine::enqueue_mtp_body(GraphHandle g, int N, bool kv_only, uint32_t v
                          : ((vocab_eval > 0 && vocab_eval <= model_.hdr.vocab_size)
                                 ? vocab_eval : model_.hdr.vocab_size);
     QumaDenseW4Args lm{ lm_qs, lm_sc, d_x_f16_, d_x_sc_, d_logits_, V, 2048u, 0u, 1u };
-    if (!emit(g, k_.dense_w4_g32[N], V / 64u, 1u, 1u, 64u, 1u, 1u, lm)) return false;
+    if (!emit(g, lm_head_kernel(N), V / 64u, 1u, 1u, 64u, 1u, 1u, lm)) return false;
 
     QumaArgmaxArgs am{ d_logits_, d_top1_, d_top1_v_, V, (uint32_t) N };
     return emit(g, k_.argmax_vocab, (uint32_t) N, 1u, 1u, 256u, 1u, 1u, am);
+}
+
+// ============================================================================
+// Alg-5: N <= 64 L2-Tiled Batch Prefill Emitters (+0.0 MiB Net VRAM Aliasing)
+// ============================================================================
+bool QumaEngine::enqueue_hc_mix_pf(GraphHandle g,
+                                   uint64_t res_hc_va,
+                                   uint64_t w_norm_va,
+                                   const QumaW4Ref & w_down,
+                                   const QumaW4Ref & w_up,
+                                   uint64_t w_inj_va,
+                                   int N) {
+    const uint32_t nt_blks = ((uint32_t) N + 7u) / 8u;
+    // 1. HC RMSNorm + hc_inject partial dot + G32 quant (writes Overlay 1 pf_xn_)
+    QumaHcNormQuantArgs a1{ res_hc_va, w_norm_va, w_inj_va, pf_xn_, pf_hc_inj_part_,
+                            pf_x_f16_, pf_x_sc_, model_.hdr.rms_eps, (uint32_t) N };
+    if (!emit(g, k_.hc_norm_quant, 4u, (uint32_t) N, 1u, 512u, 1u, 1u, a1)) return false;
+
+    // 2. hc_down [256, 8192] via L2-tiled Prefill W4 GEMM (sk=1, flags=1u: 16-group hierarchical acc == SK=16 0-ULP!)
+    QumaPrefillDenseArgs a2{ w_down.qs_va, w_down.sc_va, pf_x_f16_, pf_x_sc_, pf_splitk_buf_,
+                             256u, 8192u, (uint32_t) N, 1u };
+    if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 256u / 64u, 1u, 64u, 1u, 1u, a2)) return false;
+
+    // 3. Reuse k_quma_hc_lo_reduce_sk16 with sk=1 + 0.25*scale + SiLU + G32 quant + hc_inject finalize
+    QumaHcLoReduceArgs a3{ pf_splitk_buf_, pf_hc_inj_part_, w_inj_va ? pf_hc_inj_ : 0ULL,
+                           pf_x_f16_, pf_x_sc_, 1u, (uint32_t) N };
+    if (!emit(g, k_.hc_lo_reduce, 1u, (uint32_t) N, 1u, 256u, 1u, 1u, a3)) return false;
+
+    // 4. L2-tiled hc_up [8192, 256] + sigmoid gate + stream mean -> pf_mixed_ [N, 2048]
+    QumaHcUpPreGatedArgs a4{ w_up.qs_va, w_up.sc_va, pf_x_f16_, pf_x_sc_, pf_xn_, pf_mixed_, (uint32_t) N, 0u };
+    return emit(g, k_.hc_up_pre_pf, nt_blks, 32u, 1u, 256u, 1u, 1u, a4);
+}
+
+bool QumaEngine::enqueue_moe_and_shexp_pf(GraphHandle g, const QumaLayerRefs & lw, int N) {
+    const uint32_t nt_blks  = ((uint32_t) N + 7u) / 8u;
+    const uint32_t max_uniq = std::min<uint32_t>((uint32_t) N * 8u, 256u);
+
+    // 1. Router [256, 2048] FP16 Batch Prefill + Zero-Atomic TopK-8 Dedup (N<=64, tot_p<=512)
+    QumaMatvecF16Args rmm{ lw.router, pf_mixed_, pf_router_l_, 256u, 2048u, (uint32_t) N, 1u };
+    if (!emit(g, k_.matvec_f16_pf, nt_blks, 256u, 1u, 64u, 1u, 1u, rmm)) return false;
+
+    QumaRouterTopKArgs rtk{ pf_router_l_, pf_ue_, pf_uo_, pf_uc_, pf_pt_, pf_pw_, pf_tpid_, pf_n_uniq_, (uint32_t) N, 1u };
+    if (!emit(g, k_.router_topk_dedup_pf, 1u, 1u, 1u, 256u, 1u, 1u, rtk)) return false;
+
+    // 2. MoE Gate+Up input prep & outer-loop L2-reused MoE GU -> pf_hmid_ [N*8, 512]
+    if (lw.moe_gu.dtype == QUMA_W4A16_G64_SOA) {
+        QumaQuantF16Args qg{ pf_mixed_, pf_x_f16_, pf_x_sc_, 2048u, 64u, (uint32_t) N, 0u };
+        if (!emit(g, k_.quant_f16_g64, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qg)) return false;
+    } else {
+        const float gu_vp = moe_vp_for(lw.moe_gu.dtype, model_.hdr.moe_gu_vp_scale);
+        QumaFwhtQuantArgs fq{ pf_mixed_, d_signs_in_, pf_x_f16_, pf_x_sc_, gu_vp, 2048u, (uint32_t) N, 0u };
+        if (!emit(g, k_.fwht256_quant, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, fq)) return false;
+    }
+    QumaMoeMatmulArgs mgu{ lw.moe_gu.base_va, pf_n_uniq_, pf_ue_, pf_uo_, pf_uc_, pf_pt_, 0ULL,
+                           pf_x_f16_, pf_x_sc_, pf_hmid_, lw.moe_gu.qs_bytes, lw.moe_gu.stride_bytes, 1024u, 2048u };
+    if (!emit(g, moe_gu_kernel(lw.moe_gu.dtype, true), 1024u / 128u, max_uniq, 1u, 128u, 1u, 1u, mgu)) return false;
+
+    // 3. MoE Down input prep & outer-loop L2-reused MoE DN -> pf_moe_pairs_ [N*8, 2048] + deterministic reduce
+    if (lw.moe_dn.dtype == QUMA_W4A16_G64_SOA) {
+        QumaQuantF16Args qd{ pf_hmid_, pf_x_f16_, pf_x_sc_, 512u, 64u, (uint32_t)(N * 8), 0u };
+        if (!emit(g, k_.quant_f16_g64, 2u, (uint32_t)(N * 8), 1u, 256u, 1u, 1u, qd)) return false;
+    } else {
+        const float dn_vp = moe_vp_for(lw.moe_dn.dtype, model_.hdr.moe_dn_vp_scale);
+        QumaFwhtQuantArgs fd{ pf_hmid_, d_signs_mid_, pf_x_f16_, pf_x_sc_, dn_vp, 512u, (uint32_t)(N * 8), 0u };
+        if (!emit(g, k_.fwht256_quant, 2u, (uint32_t)(N * 8), 1u, 256u, 1u, 1u, fd)) return false;
+    }
+    QumaMoeMatmulArgs mdn{ lw.moe_dn.base_va, pf_n_uniq_, pf_ue_, pf_uo_, pf_uc_, pf_pt_, pf_pw_,
+                           pf_x_f16_, pf_x_sc_, pf_moe_pairs_, lw.moe_dn.qs_bytes, lw.moe_dn.stride_bytes, 2048u, 512u };
+    if (!emit(g, moe_dn_kernel(lw.moe_dn.dtype, true), 2048u / 128u, max_uniq, 1u, 128u, 1u, 1u, mdn)) return false;
+
+    QumaMoeReduceDetArgs mred{ pf_moe_pairs_, pf_tpid_, pf_block_out_, (uint32_t) N, 0u };
+    if (!emit(g, k_.moe_reduce_det, 8u, (uint32_t) N, 1u, 64u, 1u, 1u, mred)) return false;
+
+    // 4. Shared Expert (L2-tiled GU sk=1 -> SwiGLU+Quant -> L2-tiled DN -> Fused Gate + MoE Add + HC Post)
+    QumaQuantF16Args qsh{ pf_mixed_, pf_x_f16_, pf_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
+    if (!emit(g, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qsh)) return false;
+
+    QumaPrefillDenseArgs shgu{ lw.shexp_gu.qs_va, lw.shexp_gu.sc_va, pf_x_f16_, pf_x_sc_, pf_splitk_buf_,
+                               1024u, 2048u, (uint32_t) N, 1u };
+    if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 1024u / 64u, 1u, 64u, 1u, 1u, shgu)) return false;
+
+    QumaShexpReduceArgs shrd{ pf_splitk_buf_, pf_x_f16_, pf_x_sc_, 1u, (uint32_t) N };
+    if (!emit(g, k_.shexp_reduce_sk4, 2u, (uint32_t) N, 1u, 256u, 1u, 1u, shrd)) return false;
+
+    QumaPrefillDenseArgs shdn{ lw.shexp_dn.qs_va, lw.shexp_dn.sc_va, pf_x_f16_, pf_x_sc_, pf_shexp_o_,
+                               2048u, 512u, (uint32_t) N, 0u };
+    if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 2048u / 64u, 1u, 64u, 1u, 1u, shdn)) return false;
+
+    QumaShexpGateHcPostArgs shpost{ pf_mixed_, lw.shexp_gate, pf_shexp_o_, pf_block_out_, pf_hc_inj_, pf_res_hc_, (uint32_t) N, 0u };
+    return emit(g, k_.shexp_gate_hc_post, 1u, (uint32_t) N, 1u, 256u, 1u, 1u, shpost);
+}
+
+bool QumaEngine::enqueue_dflash_dense_pf(GraphHandle g, const QumaDflashMatRef & w,
+                                         uint64_t x_f32_va, uint64_t x_f16_va, uint64_t x_sc_va, uint64_t y_va,
+                                         uint32_t M, uint32_t K, int N, uint32_t flags) {
+    if (N < 1 || N > MAX_PREFILL_N) return false;
+    const uint32_t nt_blks = ((uint32_t) N + 7u) / 8u;
+    if (w.dtype == QUMA_F16) {
+        QumaMatvecF16Args mm{ w.qs_va, x_f32_va, y_va, M, K, (uint32_t) N, 1u };
+        return emit(g, k_.matvec_f16_pf, nt_blks, M, 1u, 64u, 1u, 1u, mm);
+    }
+    KernelHandle kh = (w.dtype == QUMA_W8A16_G32_SOA) ? k_.dense_w8_g32_pf : k_.dense_w4_g32_pf;
+    QumaPrefillDenseArgs a{ w.qs_va, w.sc_va, x_f16_va, x_sc_va, y_va, M, K, (uint32_t) N, flags };
+    return emit(g, kh, nt_blks, (M + 63u) / 64u, 1u, 64u, 1u, 1u, a);
+}
+
+bool QumaEngine::enqueue_prefill_chunk_body(GraphHandle g, int N, bool mirror_dflash) {
+    if (N < 1 || N > MAX_PREFILL_N) return false;
+    const uint32_t nt_blks = ((uint32_t) N + 7u) / 8u;
+
+    // Init 4 HC streams from pf_embd_ (Overlay 0 -> consumed immediately before L0 Overlay 1!)
+    QumaHcInitArgs init_a{ pf_embd_, pf_res_hc_, (uint32_t) N, 0u };
+    if (!emit(g, k_.hc_init, 8u, (uint32_t) N, 1u, 64u, 1u, 1u, init_a)) return false;
+
+    for (int L = 0; L < N_LAYERS; ++L) {
+        const auto & lw = model_.layers[L];
+
+        // Layer-1 PLE / Engram (Overlay 2)
+        if (lw.has_ple) {
+            QumaQuantF16Args qp{ pf_ple_emb_, pf_x_f16_, pf_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
+            if (!emit(g, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qp)) return false;
+
+            QumaPrefillDenseArgs pk{ lw.ple_key.qs_va, lw.ple_key.sc_va, pf_x_f16_, pf_x_sc_, pf_ple_key_, 8192u, 2048u, (uint32_t) N, 0u };
+            if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 8192u / 64u, 1u, 64u, 1u, 1u, pk)) return false;
+
+            QumaPrefillDenseArgs pv{ lw.ple_value.qs_va, lw.ple_value.sc_va, pf_x_f16_, pf_x_sc_, pf_ple_val_, 2048u, 2048u, (uint32_t) N, 0u };
+            if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 2048u / 64u, 1u, 64u, 1u, 1u, pv)) return false;
+
+            QumaPleGateNormArgs pg{ pf_ple_key_, pf_ple_val_, pf_res_hc_, lw.ple_norm_key, lw.ple_norm_query,
+                                    lw.ple_norm_conv, pf_ple_gated_, pf_ple_cin_, model_.hdr.rms_eps, (uint32_t) N };
+            if (!emit(g, k_.ple_gate_norm, 4u, (uint32_t) N, 1u, 256u, 1u, 1u, pg)) return false;
+
+            QumaPleConvArgs pc{ pf_res_hc_, pf_ple_gated_, pf_ple_cin_, lw.ple_conv1d, d_ple_conv_,
+                                0ULL, (uint32_t) N, 0u };
+            if (!emit(g, k_.ple_conv, 32u, 1u, 1u, 256u, 1u, 1u, pc)) return false;
+        }
+
+        // Pre-attention HC-4 mixer (Overlay 1)
+        if (!enqueue_hc_mix_pf(g, pf_res_hc_, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, N)) {
+            return false;
+        }
+        // DFlash2 target feature tap capture (written into persistent pf_tap_feats_)
+        if (mirror_dflash && df2_.loaded() && df2_tap_slot_[L] >= 0) {
+            QumaDf2TapCopyArgs tc{ pf_mixed_, pf_tap_feats_, (uint32_t) df2_tap_slot_[L],
+                                   (uint32_t) N, df2_.hdr.n_target_layers, 0u };
+            if (!emit(g, k_.df2_tap_copy, 8u, (uint32_t) N, 1u, 64u, 1u, 1u, tc)) return false;
+        }
+        QumaQuantF16Args qa{ pf_mixed_, pf_x_f16_, pf_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
+        if (!emit(g, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qa)) return false;
+
+        if (!lw.is_full_attn) {
+            // 30-Layer GDN (Overlay 3 + Alg-4 3-Stage 0-Barrier Fusion: loads SSM state 1x for all N=64 tokens!)
+            const int gi = gdn_idx_[L];
+            QumaPrefillDenseArgs qkvz{ lw.gdn_qkvz.qs_va, lw.gdn_qkvz.sc_va, pf_x_f16_, pf_x_sc_, pf_qkvz_, 12288u, 2048u, (uint32_t) N, 0u };
+            if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 12288u / 64u, 1u, 64u, 1u, 1u, qkvz)) return false;
+
+            QumaGdnBaFusedArgs ba{ lw.gdn_ba, pf_mixed_, lw.gdn_a, lw.gdn_dt_bias, pf_ba_, 2048u, (uint32_t) N };
+            if (!emit(g, k_.gdn_ba_fused, nt_blks, 64u, 1u, 64u, 1u, 1u, ba)) return false;
+
+            QumaGdnConvArgs gc{ pf_qkvz_, lw.gdn_conv1d, d_gdn_conv_[gi], pf_conv_out_, 0ULL, 0ULL,
+                                (uint32_t) N, 1u, model_.hdr.rms_eps, 0u };
+            if (!emit(g, k_.gdn_conv, 64u, 1u, 1u, 128u, 1u, 1u, gc)) return false;
+
+            QumaGdnRecArgs gr{ pf_conv_out_, pf_ba_, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm_[gi], pf_attn_tmp_,
+                               0ULL, 0ULL, model_.hdr.rms_eps, (uint32_t) N, 1u, 0u };
+            if (!emit(g, k_.gdn_rec_seq, 32u, 16u, 1u, 64u, 1u, 1u, gr)) return false;
+
+            QumaGdnNormGatedArgs gn{ pf_attn_tmp_, pf_qkvz_, lw.gdn_norm, pf_attn_o_, model_.hdr.rms_eps, (uint32_t) N };
+            if (!emit(g, k_.gdn_norm_gated, 32u, (uint32_t) N, 1u, 128u, 1u, 1u, gn)) return false;
+
+            QumaQuantF16Args qo{ pf_attn_o_, pf_x_f16_, pf_x_sc_, 4096u, 32u, (uint32_t) N, 0u };
+            if (!emit(g, k_.quant_f16_g32, 16u, (uint32_t) N, 1u, 256u, 1u, 1u, qo)) return false;
+
+            QumaPrefillDenseArgs go{ lw.gdn_out.qs_va, lw.gdn_out.sc_va, pf_x_f16_, pf_x_sc_, pf_block_out_, 2048u, 4096u, (uint32_t) N, 0u };
+            if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 2048u / 64u, 1u, 64u, 1u, 1u, go)) return false;
+        } else {
+            // 10-Layer QSA Full Attention (Overlay 3 + Alg-5 Wave64 4-Wave Shared-kvh FA2!)
+            const int ai = attn_idx_[L];
+            QumaPrefillDenseArgs qkv{ lw.attn_qkv.qs_va, lw.attn_qkv.sc_va, pf_x_f16_, pf_x_sc_, pf_qkvz_, 9216u, 2048u, (uint32_t) N, 0u };
+            if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 9216u / 64u, 1u, 64u, 1u, 1u, qkv)) return false;
+
+            QumaQsaPrepArgs qp{ pf_qkvz_, lw.attn_q_norm, lw.attn_k_norm, pf_pos_, d_kv_len_, pf_attn_tmp_,
+                                d_kv_k_[ai], d_kv_v_[ai], model_.hdr.rms_eps, model_.hdr.rope_theta, (uint32_t) N, 0u };
+            if (!emit(g, k_.qsa_prep_rope_kv, 18u, (uint32_t) N, 1u, 256u, 1u, 1u, qp)) return false;
+
+            QumaQsaGqaArgs gqa{ pf_attn_tmp_, pf_qkvz_, d_kv_k_[ai], d_kv_v_[ai], 0ULL, d_kv_len_, pf_attn_o_, (uint32_t) N, 0u };
+            if (!emit(g, k_.qsa_fa2_pf, ((uint32_t) N + 1u) / 2u, 4u, 1u, 256u, 1u, 1u, gqa)) return false;
+
+            QumaQuantF16Args qo{ pf_attn_o_, pf_x_f16_, pf_x_sc_, 4096u, 32u, (uint32_t) N, 0u };
+            if (!emit(g, k_.quant_f16_g32, 16u, (uint32_t) N, 1u, 256u, 1u, 1u, qo)) return false;
+
+            QumaPrefillDenseArgs ao{ lw.attn_o.qs_va, lw.attn_o.sc_va, pf_x_f16_, pf_x_sc_, pf_block_out_, 2048u, 4096u, (uint32_t) N, 0u };
+            if (!emit(g, k_.dense_w4_g32_pf, nt_blks, 2048u / 64u, 1u, 64u, 1u, 1u, ao)) return false;
+        }
+
+        QumaHcPostArgs hp{ pf_res_hc_, pf_block_out_, pf_hc_inj_, (uint32_t) N, 0u };
+        if (!emit(g, k_.hc_post, 8u, (uint32_t) N, 1u, 64u, 1u, 1u, hp)) return false;
+
+        // Pre-FFN HC-4 mixer (Overlay 1) + MoE & SharedExp (Overlay 4)
+        if (!enqueue_hc_mix_pf(g, pf_res_hc_, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, N)) {
+            return false;
+        }
+        if (!enqueue_moe_and_shexp_pf(g, lw, N)) return false;
+    }
+
+    // Optional inlined N<=64 DFlash2 KV Ring Injection (Overlay 5, kv_imm = -1 -> zero extra sync!)
+    if (mirror_dflash && df2_.loaded()) {
+        if (df2_.fc.dtype != QUMA_F16) {
+            QumaQuantF16Args qf{ pf_tap_feats_, pf_x_f16_, pf_x_sc_, 10240u, 32u, (uint32_t) N, 0u };
+            if (!emit(g, k_.quant_f16_g32, 10240u / 256u, (uint32_t) N, 1u, 256u, 1u, 1u, qf)) return false;
+        }
+        if (!enqueue_dflash_dense_pf(g, df2_.fc, pf_tap_feats_, pf_x_f16_, pf_x_sc_, pf_df2_inj_h_, 2048u, 10240u, N, 0u)) {
+            return false;
+        }
+        bool need_kv_f32 = false, need_kv_q = false;
+        for (int L = 0; L < 5; ++L) {
+            if (df2_.layers[L].attn_kv_slice.dtype == QUMA_F16) need_kv_f32 = true;
+            else need_kv_q = true;
+        }
+        QumaDf2RmsNormQuantArgs rn{ pf_df2_inj_h_, df2_.enc_output_norm,
+                                    need_kv_f32 ? pf_df2_norm_ : 0ULL,
+                                    need_kv_q   ? pf_x_f16_    : 0ULL,
+                                    need_kv_q   ? pf_x_sc_     : 0ULL,
+                                    df2_.hdr.rms_eps, (uint32_t) N };
+        if (!emit(g, k_.df2_rmsnorm_quant, (uint32_t) N, 1u, 1u, 256u, 1u, 1u, rn)) return false;
+
+        for (int L = 0; L < 5; ++L) {
+            const auto & lw = df2_.layers[L];
+            if (!enqueue_dflash_dense_pf(g, lw.attn_kv_slice, pf_df2_norm_, pf_x_f16_, pf_x_sc_,
+                                         pf_df2_qkv_, 512u, 2048u, N, 0u)) {
+                return false;
+            }
+            QumaDf2QkRopeKvArgs qk{};
+            qk.qkv_va     = pf_df2_qkv_;
+            qk.w_qn_va    = 0ULL;
+            qk.w_kn_va    = lw.attn_k_norm;
+            qk.kv_ctx_va  = d_df2_kv_ctx_;
+            qk.q_out_va   = 0ULL;
+            qk.k_cache_va = d_df2_kv_k_[L];
+            qk.v_cache_va = d_df2_kv_v_[L];
+            qk.stride     = 512u;
+            qk.k_off      = 0u;
+            qk.v_off      = 256u;
+            qk.kv_imm     = -1;
+            qk.rms_eps    = df2_.hdr.rms_eps;
+            qk.rope_theta = df2_.hdr.rope_theta;
+            qk.is_inject  = 1u;
+            qk.N          = (uint32_t) N;
+            qk.draft_k_va = 0ULL;
+            qk.draft_v_va = 0ULL;
+            qk.ring_mask  = DF2_RING_MASK;
+            qk._pad2      = 0u;
+            if (!emit(g, k_.df2_qk_rope_kv, 2u, (uint32_t) N, 1u, 128u, 1u, 1u, qk)) return false;
+        }
+    }
+    return true;
+}
+
+bool QumaEngine::run_prefill_last_head(int last_row_idx,
+                                       int32_t & out_first_tok,
+                                       std::vector<float> * out_last_logits) {
+    const uint64_t src_va = pf_res_hc_ + (uint64_t) last_row_idx * 8192ULL * sizeof(float);
+    if (!backend_->copy_d2d(d_res_hc_, src_va, 8192ULL * sizeof(float))) return false;
+
+    const GraphHandle direct{};
+    if (!enqueue_hc_mix(direct, d_res_hc_, model_.head_hc_norm,
+                        model_.head_hc_down, model_.head_hc_up, 0ULL, 1)) {
+        return false;
+    }
+    QumaQuantF16Args ql{ d_mixed_, d_x_f16_, d_x_sc_, 2048u, 32u, 1u, 0u };
+    if (!emit(direct, k_.quant_f16_g32, 8u, 1u, 1u, 256u, 1u, 1u, ql)) return false;
+
+    const uint32_t V = model_.hdr.vocab_size;
+    QumaDenseW4Args lm{ model_.lm_head.qs_va, model_.lm_head.sc_va, d_x_f16_, d_x_sc_, d_logits_, V, 2048u, 0u, 1u };
+    if (!emit(direct, lm_head_kernel(1), V / 64u, 1u, 1u, 64u, 1u, 1u, lm)) return false;
+
+    QumaArgmaxArgs am{ d_logits_, d_top1_, d_top1_v_, V, 1u };
+    if (!emit(direct, k_.argmax_vocab, 1u, 1u, 1u, 256u, 1u, 1u, am)) return false;
+    if (!backend_->sync()) return false;
+
+    if (!backend_->copy_d2h(&out_first_tok, d_top1_, sizeof(int32_t))) return false;
+    if (out_last_logits) {
+        out_last_logits->resize(V);
+        if (!backend_->copy_d2h(out_last_logits->data(), d_logits_, (size_t) V * sizeof(float))) return false;
+    }
+    return true;
 }
 
 // ============================================================================
@@ -1147,7 +1626,7 @@ bool QumaEngine::dflash_inject_features(uint64_t tap_feats_va,
                                         int n_acc,
                                         double * out_inject_ms) {
     if (!initialized_ || !df2_.loaded() || n_acc <= 0) return true;
-    if (n_acc > MAX_VERIFY_N || df2_kv_ctx_ + n_acc > cfg_.max_ctx) return false;
+    if (n_acc > MAX_VERIFY_N) return false;
 
     const auto ti0 = std::chrono::steady_clock::now();
     const GraphHandle direct{};
@@ -1186,7 +1665,7 @@ bool QumaEngine::dflash_inject_features(uint64_t tap_feats_va,
                                 df2_.hdr.rms_eps, (uint32_t) n_acc };
     if (!emit(direct, k_.df2_rmsnorm_quant, (uint32_t) n_acc, 1u, 1u, 256u, 1u, 1u, rn)) return false;
 
-    // 2. Project K+V into all 5 DFlash2 layers using zero-copy [512, 2048] attn_kv_slice
+    // 2. Project K+V into all 5 DFlash2 layers' 2048 circular ring using zero-copy [512, 2048] attn_kv_slice
     const int32_t base_pos = df2_kv_ctx_;
     for (int L = 0; L < 5; ++L) {
         const auto & lw = df2_.layers[L];
@@ -1210,12 +1689,123 @@ bool QumaEngine::dflash_inject_features(uint64_t tap_feats_va,
         qk.rope_theta = df2_.hdr.rope_theta;
         qk.is_inject  = 1u;
         qk.N          = (uint32_t) n_acc;
+        qk.draft_k_va = 0ULL;
+        qk.draft_v_va = 0ULL;
+        qk.ring_mask  = DF2_RING_MASK;
+        qk._pad2      = 0u;
         if (!emit(direct, k_.df2_qk_rope_kv, 2u, (uint32_t) n_acc, 1u, 128u, 1u, 1u, qk)) return false;
     }
 
     if (!backend_->sync()) return false;
     df2_kv_ctx_ += n_acc;
     if (out_inject_ms) *out_inject_ms += elapsed_ms(ti0);
+    return true;
+}
+
+// Alg-6: Inlined N=1 DFlash2 KV injection (kv_imm = -1 -> reads GPU d_df2_kv_ctx_ inside decode1_df2_graph_!)
+bool QumaEngine::enqueue_dflash_inject_n1(GraphHandle g) {
+    if (!df2_.loaded()) return false;
+    if (df2_.fc.dtype != QUMA_F16) {
+        QumaQuantF16Args qf{ d_tap_feats_, d_df2_xf16_, d_df2_xsc_, 10240u, 32u, 1u, 0u };
+        if (!emit(g, k_.quant_f16_g32, 10240u / 256u, 1u, 1u, 256u, 1u, 1u, qf)) return false;
+    }
+    if (!enqueue_dflash_dense(g, df2_.fc, d_tap_feats_, d_df2_xf16_, d_df2_xsc_, d_df2_inj_h_, 2048u, 10240u, 1, 1u)) {
+        return false;
+    }
+    bool need_kv_f32 = false, need_kv_q = false;
+    for (int L = 0; L < 5; ++L) {
+        if (df2_.layers[L].attn_kv_slice.dtype == QUMA_F16) need_kv_f32 = true;
+        else need_kv_q = true;
+    }
+    QumaDf2RmsNormQuantArgs rn{ d_df2_inj_h_, df2_.enc_output_norm,
+                                need_kv_f32 ? d_df2_norm_ : 0ULL,
+                                need_kv_q   ? d_df2_xf16_ : 0ULL,
+                                need_kv_q   ? d_df2_xsc_  : 0ULL,
+                                df2_.hdr.rms_eps, 1u };
+    if (!emit(g, k_.df2_rmsnorm_quant, 1u, 1u, 1u, 256u, 1u, 1u, rn)) return false;
+
+    for (int L = 0; L < 5; ++L) {
+        const auto & lw = df2_.layers[L];
+        if (!enqueue_dflash_dense(g, lw.attn_kv_slice, d_df2_norm_, d_df2_xf16_, d_df2_xsc_,
+                                  d_df2_qkv_, 512u, 2048u, 1, 0u)) {
+            return false;
+        }
+        QumaDf2QkRopeKvArgs qk{};
+        qk.qkv_va     = d_df2_qkv_;
+        qk.w_qn_va    = 0ULL;
+        qk.w_kn_va    = lw.attn_k_norm;
+        qk.kv_ctx_va  = d_df2_kv_ctx_;
+        qk.q_out_va   = 0ULL;
+        qk.k_cache_va = d_df2_kv_k_[L];
+        qk.v_cache_va = d_df2_kv_v_[L];
+        qk.stride     = 512u;
+        qk.k_off      = 0u;
+        qk.v_off      = 256u;
+        qk.kv_imm     = -1;
+        qk.rms_eps    = df2_.hdr.rms_eps;
+        qk.rope_theta = df2_.hdr.rope_theta;
+        qk.is_inject  = 1u;
+        qk.N          = 1u;
+        qk.draft_k_va = 0ULL;
+        qk.draft_v_va = 0ULL;
+        qk.ring_mask  = DF2_RING_MASK;
+        qk._pad2      = 0u;
+        if (!emit(g, k_.df2_qk_rope_kv, 2u, 1u, 1u, 128u, 1u, 1u, qk)) return false;
+    }
+    return true;
+}
+
+// Alg-6: Single-doorbell N=1 decode + 0-hole DFlash2 KV ring maintenance (1,166 AQL pkts << 4096 ring!)
+bool QumaEngine::forward_step_dflash_n1(int32_t tok,
+                                        int32_t & out_next_tok,
+                                        double * out_io_ms,
+                                        double * out_gpu_ms) {
+    if (!initialized_ || !df2_.loaded() || kv_len_ + 1 > cfg_.max_ctx) return false;
+
+    const auto tio0 = std::chrono::steady_clock::now();
+    h_pos_[0] = kv_len_;
+    model_.read_tok_embd(tok, h_embd_.data());
+    ple_.read_batch_ple(model_.hdr, &tok, 1, last_tok_[0], last_tok_[1], h_ple_.data(), nullptr);
+    last_tok_[0] = last_tok_[1];
+    last_tok_[1] = tok;
+    if (out_io_ms) *out_io_ms += elapsed_ms(tio0);
+
+    const auto tg0 = std::chrono::steady_clock::now();
+    const int32_t cur_kv     = kv_len_;
+    const int32_t cur_df2_kv = df2_kv_ctx_;
+    if (!backend_->copy_h2d_async(d_embd_,       h_embd_.data(), 2048 * sizeof(float)) ||
+        !backend_->copy_h2d_async(d_ple_emb_,    h_ple_.data(),  2048 * sizeof(float)) ||
+        !backend_->copy_h2d_async(d_pos_,        h_pos_.data(),  sizeof(int32_t)) ||
+        !backend_->copy_h2d_async(d_kv_len_,     &cur_kv,        sizeof(int32_t)) ||
+        !backend_->copy_h2d_async(d_df2_kv_ctx_, &cur_df2_kv,    sizeof(int32_t))) {
+        return false;
+    }
+
+    if (cfg_.use_graph) {
+        if (!decode1_df2_graph_.valid()) {
+            GraphHandle g = backend_->graph_begin();
+            if (!g.valid()) return false;
+            if (!enqueue_40L_body(g, 1, true, false, false) ||
+                !enqueue_dflash_inject_n1(g) ||
+                !backend_->graph_end(g)) {
+                backend_->graph_destroy(g);
+                return false;
+            }
+            decode1_df2_graph_ = g;
+        }
+        if (!backend_->graph_submit_sync(decode1_df2_graph_)) return false;
+    } else {
+        if (!enqueue_40L_body(GraphHandle{}, 1, true, false, false) ||
+            !enqueue_dflash_inject_n1(GraphHandle{}) ||
+            !backend_->sync()) {
+            return false;
+        }
+    }
+
+    kv_len_     += 1;
+    df2_kv_ctx_ += 1;
+    if (!backend_->copy_d2h(&out_next_tok, d_top1_, sizeof(int32_t))) return false;
+    if (out_gpu_ms) *out_gpu_ms += elapsed_ms(tg0);
     return true;
 }
 
@@ -1260,10 +1850,15 @@ bool QumaEngine::enqueue_dflash_block(GraphHandle g, int A) {
         qk.rope_theta = df2_.hdr.rope_theta;
         qk.is_inject  = 0u;
         qk.N          = (uint32_t) B_run;
+        qk.draft_k_va = d_df2_draft_k_[L];
+        qk.draft_v_va = d_df2_draft_v_[L];
+        qk.ring_mask  = DF2_RING_MASK;
+        qk._pad2      = 0u;
         if (!emit(g, k_.df2_qk_rope_kv, 18u, (uint32_t) B_run, 1u, 128u, 1u, 1u, qk)) return false;
 
         QumaDf2GqaArgs gqa{ d_df2_q_rope_, d_df2_kv_k_[L], d_df2_kv_v_[L], d_df2_kv_ctx_, d_df2_attn_o_,
-                            (uint32_t) B_run, df2_.hdr.sliding_window, df2_.hdr.causal, 0u };
+                            (uint32_t) B_run, df2_.hdr.sliding_window, df2_.hdr.causal, 0u,
+                            d_df2_draft_k_[L], d_df2_draft_v_[L], DF2_RING_MASK, 0u };
         if (!emit(g, k_.df2_gqa_attn, 4u, (uint32_t) B_run, 1u, 256u, 1u, 1u, gqa)) return false;
 
         const bool o_f16 = (lw.attn_o.dtype == QUMA_F16);
@@ -1322,7 +1917,7 @@ bool QumaEngine::enqueue_dflash_block(GraphHandle g, int A) {
                          : ((cfg_.draft_vocab > 0 && (uint32_t) cfg_.draft_vocab <= model_.hdr.vocab_size)
                                 ? (uint32_t) cfg_.draft_vocab : model_.hdr.vocab_size);
     QumaDenseW4Args lm{ lm_qs, lm_sc, d_df2_xf16_, d_df2_xsc_, d_logits_, V, 2048u, 0u, 1u };
-    if (!emit(g, k_.dense_w4_g32[A], V / 64u, 1u, 1u, 64u, 1u, 1u, lm)) return false;
+    if (!emit(g, lm_head_kernel(A), V / 64u, 1u, 1u, 64u, 1u, 1u, lm)) return false;
 
     QumaDf2TopK16S1Args tk1{ d_logits_, d_df2_part_ids_, d_df2_part_vals_, V, (uint32_t) A };
     if (!emit(g, k_.df2_topk16_s1, 16u, (uint32_t) A, 1u, 256u, 1u, 1u, tk1)) return false;
@@ -1339,8 +1934,7 @@ bool QumaEngine::dflash_draft_block(int32_t anchor_tok,
                                     QumaDraftTree & out_tree,
                                     double * out_draft_ms) {
     int32_t tok0 = anchor_tok;
-    if (!initialized_ || !df2_.loaded() || draft_len <= 0 ||
-        df2_kv_ctx_ + (int) df2_.hdr.block_size >= cfg_.max_ctx) {
+    if (!initialized_ || !df2_.loaded() || draft_len <= 0) {
         out_tree = QumaDraftTree::make_chain(&tok0, 1);
         return true;
     }
@@ -1664,6 +2258,146 @@ bool QumaEngine::prefill(const std::vector<int32_t> & prompt,
     const bool mirror_mtp    = mirror_draft && (!mirror_dflash && model_.mtp.present && cfg_.mtp_max_depth > 0);
     if (out_last_logits) out_last_logits->resize(model_.hdr.vocab_size);
 
+    // Alg-5: N=64 L2-Tiled Batch Prefill + Reusable Static Chunk Graph + CPU Double-Buffered Async Prefetch!
+    //   Cleanly falls back to N<=8 path for --prefill-chunk 8 A/B, blk.40 MTP mirror, or prompts <= 8 tokens.
+    const bool df2_pf_ok = (!mirror_dflash || !df2_.uses_w8() || k_.dense_w8_g32_pf.id != 0);
+    if (prefill_64_active() && !mirror_mtp && df2_pf_ok && prompt.size() > (size_t) MAX_VERIFY_N) {
+        std::vector<float>   h_emb[2];
+        std::vector<float>   h_ple[2];
+        std::vector<int32_t> h_pos[2];
+        h_emb[0].resize((size_t) MAX_PREFILL_N * 2048);
+        h_emb[1].resize((size_t) MAX_PREFILL_N * 2048);
+        h_ple[0].resize((size_t) MAX_PREFILL_N * 2048);
+        h_ple[1].resize((size_t) MAX_PREFILL_N * 2048);
+        h_pos[0].resize(MAX_PREFILL_N);
+        h_pos[1].resize(MAX_PREFILL_N);
+
+        auto prep_chunk = [&](int slot, size_t off, int n) {
+            const int32_t prev2 = (off >= 2) ? prompt[off - 2] : -1;
+            const int32_t prev1 = (off >= 1) ? prompt[off - 1] : -1;
+            for (int t = 0; t < n; ++t) {
+                h_pos[slot][t] = (int32_t)(off + (size_t) t);
+                model_.read_tok_embd(prompt[off + (size_t) t], h_emb[slot].data() + (size_t) t * 2048);
+            }
+            ple_.read_batch_ple(model_.hdr, prompt.data() + off, n, prev2, prev1, h_ple[slot].data(), nullptr);
+        };
+
+        // Pre-build reusable static N=64 chunk graph once if any full 64-tok chunk exists
+        if (cfg_.use_graph && prompt.size() >= (size_t) MAX_PREFILL_N) {
+            if (!prefill_chunk_graph_.valid() || prefill_chunk_graph_df2_ != mirror_dflash) {
+                destroy_prefill_graph();
+                GraphHandle g = backend_->graph_begin();
+                if (!g.valid()) return false;
+                if (!enqueue_prefill_chunk_body(g, MAX_PREFILL_N, mirror_dflash) || !backend_->graph_end(g)) {
+                    backend_->graph_destroy(g);
+                    return false;
+                }
+                prefill_chunk_graph_     = g;
+                prefill_chunk_graph_df2_ = mirror_dflash;
+            }
+        }
+
+        size_t off = 0;
+        int cur_slot = 0;
+        int cur_n = (int) std::min<size_t>(MAX_PREFILL_N, prompt.size());
+        {
+            const auto tio0 = std::chrono::steady_clock::now();
+            prep_chunk(cur_slot, 0, cur_n);
+            if (out_io_ms) *out_io_ms += elapsed_ms(tio0);
+        }
+
+        while (off < prompt.size()) {
+            const int n = cur_n;
+            const size_t next_off = off + (size_t) n;
+            const bool is_last = (next_off == prompt.size());
+            const int next_n = (next_off < prompt.size())
+                                   ? (int) std::min<size_t>(MAX_PREFILL_N, prompt.size() - next_off) : 0;
+
+            if (n <= MAX_VERIFY_N) {
+                // Short tail (1..8 tokens) -> use already-prepared host staging via direct N<=8 path
+                const int32_t cur_kv = kv_len_;
+                if (!backend_->copy_h2d_async(d_embd_,    h_emb[cur_slot].data(), (size_t) n * 2048 * sizeof(float)) ||
+                    !backend_->copy_h2d_async(d_ple_emb_, h_ple[cur_slot].data(), (size_t) n * 2048 * sizeof(float)) ||
+                    !backend_->copy_h2d_async(d_pos_,     h_pos[cur_slot].data(), (size_t) n * sizeof(int32_t)) ||
+                    !backend_->copy_h2d_async(d_kv_len_,  &cur_kv,                sizeof(int32_t))) {
+                    return false;
+                }
+                const bool last_only = (is_last && n > 1);
+                if (!enqueue_40L_body(GraphHandle{}, n, is_last, last_only, false) || !backend_->sync()) return false;
+                kv_len_ += n;
+                for (int t = 0; t < n; ++t) {
+                    last_tok_[0] = last_tok_[1];
+                    last_tok_[1] = prompt[off + (size_t) t];
+                }
+                if (is_last) {
+                    int32_t top1[MAX_VERIFY_N] = {};
+                    if (!backend_->copy_d2h(top1, d_top1_, (size_t) n * sizeof(int32_t))) return false;
+                    out_first_tok = top1[n - 1];
+                    if (out_last_logits) {
+                        const uint64_t loff = last_only ? 0ULL : ((uint64_t)(n - 1) * model_.hdr.vocab_size * sizeof(float));
+                        if (!backend_->copy_d2h(out_last_logits->data(), d_logits_ + loff,
+                                                (size_t) model_.hdr.vocab_size * sizeof(float))) return false;
+                    }
+                }
+                if (mirror_dflash) {
+                    if (!dflash_inject_features(d_tap_feats_, nullptr, n)) return false;
+                }
+                off = next_off;
+                break;
+            }
+
+            // Upload current chunk (9..64 tokens) into aliased pf_* scratch region
+            const int32_t cur_kv     = kv_len_;
+            const int32_t cur_df2_kv = df2_kv_ctx_;
+            if (!backend_->copy_h2d_async(pf_embd_,    h_emb[cur_slot].data(), (size_t) n * 2048 * sizeof(float)) ||
+                !backend_->copy_h2d_async(pf_ple_emb_, h_ple[cur_slot].data(), (size_t) n * 2048 * sizeof(float)) ||
+                !backend_->copy_h2d_async(pf_pos_,     h_pos[cur_slot].data(), (size_t) n * sizeof(int32_t)) ||
+                !backend_->copy_h2d_async(d_kv_len_,   &cur_kv,                sizeof(int32_t))) {
+                return false;
+            }
+            if (mirror_dflash) {
+                if (!backend_->copy_h2d_async(d_df2_kv_ctx_, &cur_df2_kv, sizeof(int32_t))) return false;
+            }
+
+            // Overlap CPU tok_embd + PLE prefetch of next chunk behind GPU chunk execution!
+            const int next_slot = 1 - cur_slot;
+            std::thread prefetch_thr;
+            if (next_n > 0) {
+                prefetch_thr = std::thread([&]() { prep_chunk(next_slot, next_off, next_n); });
+            }
+
+            bool gpu_ok = false;
+            if (cfg_.use_graph && n == MAX_PREFILL_N && prefill_chunk_graph_.valid()) {
+                gpu_ok = backend_->graph_submit_sync(prefill_chunk_graph_);
+            } else {
+                gpu_ok = enqueue_prefill_chunk_body(GraphHandle{}, n, mirror_dflash) && backend_->sync();
+            }
+
+            if (prefetch_thr.joinable()) {
+                const auto tw0 = std::chrono::steady_clock::now();
+                prefetch_thr.join();
+                if (out_io_ms) *out_io_ms += elapsed_ms(tw0);
+            }
+            if (!gpu_ok) return false;
+
+            kv_len_ += n;
+            if (mirror_dflash) df2_kv_ctx_ += n;
+            for (int t = 0; t < n; ++t) {
+                last_tok_[0] = last_tok_[1];
+                last_tok_[1] = prompt[off + (size_t) t];
+            }
+
+            if (is_last) {
+                if (!run_prefill_last_head(n - 1, out_first_tok, out_last_logits)) return false;
+            }
+
+            off      = next_off;
+            cur_slot = next_slot;
+            cur_n    = next_n;
+        }
+        return true;
+    }
+
     // Direct immediate-dispatch prefill in chunks <= 8 (ZERO graph capture -> ZERO graph leak!)
     size_t off = 0;
     while (off < prompt.size()) {
@@ -1984,17 +2718,31 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
     const auto t_dec0 = std::chrono::steady_clock::now();
     if (use_dflash) {
         // Native DFlash2 Parallel Block (Chain K=1..7 OR Tree N=2..8) Speculative Decoding
+        // + Alg-6: 2048 Circular KV Ring + Unbiased EMA Adaptive 0-Hole Batch=1 Bypass (decode1_df2_graph_)
         // Guaranteed 100% lossless bit-exact parity vs pure Batch=1 (target always verifies full 248K!)
+        const float bypass_thresh = dflash_bypass_threshold(cfg_.dflash_len, cfg_.dflash_tree);
+        float bypass_ema         = 0.0f;
+        int   bypass_rounds_seen = 0;
+        int   bypass_b1_rem      = 0;
+        int   bypass_reprobe_rem = 0;
+        int   reprobe_sum        = 0;
+
         while ((int) out_tokens.size() < max_new_tokens && kv_len_ + 1 < cfg_.max_ctx) {
             if (is_eog(anchor_tok)) break;
 
-            const int rem = max_new_tokens - (int) out_tokens.size();
+            const int rem   = max_new_tokens - (int) out_tokens.size();
             const int max_k = std::min(cfg_.dflash_len, std::min(rem - 1, cfg_.max_ctx - kv_len_ - 1));
-            if (max_k <= 0 || df2_kv_ctx_ + (int) df2_.hdr.block_size >= cfg_.max_ctx) {
+            const bool in_bypass = (cfg_.dflash_bypass && bypass_b1_rem > 0);
+            if (max_k <= 0 || in_bypass) {
                 int32_t next_tok = 0;
-                if (!forward_step(&anchor_tok, 1, true, &next_tok, nullptr, &st.ple_io_ms, true)) return false;
-                if (df2_kv_ctx_ + 1 < cfg_.max_ctx) {
-                    if (!dflash_inject_features(d_tap_feats_, nullptr, 1, &st.dflash_inject_ms)) return false;
+                if (!forward_step_dflash_n1(anchor_tok, next_tok, &st.ple_io_ms, &st.verify_ms)) return false;
+                if (in_bypass) {
+                    ++st.spec_b1_bypasses;
+                    --bypass_b1_rem;
+                    if (bypass_b1_rem == 0) {
+                        bypass_reprobe_rem = 2;
+                        reprobe_sum        = 0;
+                    }
                 }
                 out_tokens.push_back(next_tok);
                 anchor_tok = next_tok;
@@ -2042,7 +2790,7 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
             // D. Commit accepted path in Target (2-launch 30L GDN commit + PLE + optional QSA compact)
             if (!commit_verify_path(tree, path, valid_acc, &st.commit_ms)) return false;
 
-            // E. Inject ONLY accepted target tap features into DFlash2 KV (df2_kv_ctx_ == kv_len_!)
+            // E. Inject ONLY accepted target tap features into DFlash2 2048 KV ring (df2_kv_ctx_ == kv_len_!)
             if (!dflash_inject_features(d_tap_feats_, path, valid_acc, &st.dflash_inject_ms)) return false;
 
             const int n_draft_acc = valid_acc - 1;
@@ -2050,7 +2798,7 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
             st.spec_drafted  += (tree.N - 1);
             st.spec_accepted += n_draft_acc;
 
-            // Update DFlash2 adaptive trackers
+            // Update DFlash2 adaptive trackers & Alg-6 unbiased bypass EMA
             df2_ema_acc_ = df2_ema_acc_ * 0.80f + (float) valid_acc * 0.20f;
             if (df2_adapt_last_d_ > 0) {
                 const int acc_d = std::min(n_draft_acc, df2_adapt_last_d_);
@@ -2059,10 +2807,30 @@ bool QumaEngine::generate(const std::vector<int32_t> & prompt,
                 df2_adapt_try_ = df2_adapt_try_ * 0.88f + (float) std::max(1, try_d);
                 df2_adapt_last_d_ = 0;
             }
+
+            ++bypass_rounds_seen;
+            if (bypass_rounds_seen == 1) {
+                bypass_ema = (float) valid_acc; // Unbiased init (zero optimistic prior!)
+            } else {
+                bypass_ema = bypass_ema * 0.75f + (float) valid_acc * 0.25f;
+            }
+            if (cfg_.dflash_bypass) {
+                if (bypass_reprobe_rem > 0) {
+                    reprobe_sum += valid_acc;
+                    --bypass_reprobe_rem;
+                    if (bypass_reprobe_rem == 0) {
+                        bypass_ema = 0.5f * (float) reprobe_sum;
+                        if (bypass_ema < bypass_thresh) bypass_b1_rem = 16;
+                    }
+                } else if (bypass_rounds_seen >= 4 && bypass_ema < bypass_thresh) {
+                    bypass_b1_rem = 16;
+                }
+            }
+
             anchor_tok = bonus_tok;
             if (stopped_eog) break;
         }
-        st.final_ema_acc = (double) df2_ema_acc_;
+        st.final_ema_acc = (bypass_rounds_seen > 0) ? (double) bypass_ema : (double) df2_ema_acc_;
     } else if (!use_spec) {
         // Pure Batch=1 sequential decode
         while ((int) out_tokens.size() < max_new_tokens && kv_len_ + 1 < cfg_.max_ctx) {
@@ -2304,18 +3072,20 @@ bool QumaEngine::profile_xray(int N, QumaXrayStats & s, bool detail) {
             const int gi = gdn_idx_[L];
             QumaQuantF16Args qa{ d_mixed_, d_x_f16_, d_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
             QumaDenseW4Args  qkvz{ lw.gdn_qkvz.qs_va, lw.gdn_qkvz.sc_va, d_x_f16_, d_x_sc_, d_qkvz_, 12288u, 2048u, 0u, 1u };
-            QumaMatvecF16Args ba{ lw.gdn_ba, d_mixed_, d_ba_, 64u, 2048u, (uint32_t) N, 1u };
-            QumaGdnConvArgs gc{ d_qkvz_, lw.gdn_conv1d, d_gdn_conv_[gi], d_conv_out_, 0ULL, 0ULL, (uint32_t) N, 0u };
+            QumaGdnBaFusedArgs ba{ lw.gdn_ba, d_mixed_, lw.gdn_a, lw.gdn_dt_bias, d_ba_, 2048u, (uint32_t) N };
+            QumaGdnConvArgs gc{ d_qkvz_, lw.gdn_conv1d, d_gdn_conv_[gi], d_conv_out_, 0ULL, 0ULL,
+                                (uint32_t) N, 0u, model_.hdr.rms_eps, 0u };
             QumaGdnRecArgs  gr{ d_conv_out_, d_ba_, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm_[gi], d_attn_tmp_,
                                 0ULL, 0ULL, model_.hdr.rms_eps, (uint32_t) N, 0u, 0u };
             QumaGdnNormGatedArgs gn{ d_attn_tmp_, d_qkvz_, lw.gdn_norm, d_attn_o_, model_.hdr.rms_eps, (uint32_t) N };
             QumaQuantF16Args qo{ d_attn_o_, d_x_f16_, d_x_sc_, 4096u, 32u, (uint32_t) N, 0u };
             QumaDenseW4Args  go{ lw.gdn_out.qs_va, lw.gdn_out.sc_va, d_x_f16_, d_x_sc_, d_block_out_, 2048u, 4096u, 0u, 1u };
+            const uint32_t ba_gx = ((uint32_t) N + 7u) / 8u;
             if (detail) {
                 if (!measure([&] { return emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qa); }, s.gdn_quant_in_ms)) return false;
                 if (!measure([&] { return emit(direct, k_.dense_w4_g32[N], 192u, 1u, 1u, 64u, 1u, 1u, qkvz); }, s.gdn_qkvz_ms)) return false;
-                if (!measure([&] { return emit(direct, k_.matvec_f16_sk1[N], 64u, 1u, 1u, 64u, 1u, 1u, ba); }, s.gdn_ba_ms)) return false;
-                if (!measure([&] { return emit(direct, k_.gdn_conv, 32u, 1u, 1u, 256u, 1u, 1u, gc); }, s.gdn_conv_ms)) return false;
+                if (!measure([&] { return emit(direct, k_.gdn_ba_fused, ba_gx, 64u, 1u, 64u, 1u, 1u, ba); }, s.gdn_ba_ms)) return false;
+                if (!measure([&] { return emit(direct, k_.gdn_conv, 64u, 1u, 1u, 128u, 1u, 1u, gc); }, s.gdn_conv_ms)) return false;
                 if (!measure([&] { return emit(direct, k_.gdn_rec_seq, 32u, 16u, 1u, 64u, 1u, 1u, gr); }, s.gdn_rec_only_ms)) return false;
                 if (!measure([&] { return emit(direct, k_.gdn_norm_gated, 32u, (uint32_t) N, 1u, 128u, 1u, 1u, gn); }, s.gdn_norm_ms)) return false;
                 if (!measure([&] { return emit(direct, k_.quant_f16_g32, 16u, (uint32_t) N, 1u, 256u, 1u, 1u, qo); }, s.gdn_quant_o_ms)) return false;
@@ -2324,10 +3094,10 @@ bool QumaEngine::profile_xray(int N, QumaXrayStats & s, bool detail) {
                 if (!measure([&] {
                     return emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qa) &&
                            emit(direct, k_.dense_w4_g32[N], 192u, 1u, 1u, 64u, 1u, 1u, qkvz) &&
-                           emit(direct, k_.matvec_f16_sk1[N], 64u, 1u, 1u, 64u, 1u, 1u, ba);
+                           emit(direct, k_.gdn_ba_fused, ba_gx, 64u, 1u, 64u, 1u, 1u, ba);
                 }, s.gdn_mm_ms)) return false;
                 if (!measure([&] {
-                    return emit(direct, k_.gdn_conv, 32u, 1u, 1u, 256u, 1u, 1u, gc) &&
+                    return emit(direct, k_.gdn_conv, 64u, 1u, 1u, 128u, 1u, 1u, gc) &&
                            emit(direct, k_.gdn_rec_seq, 32u, 16u, 1u, 64u, 1u, 1u, gr) &&
                            emit(direct, k_.gdn_norm_gated, 32u, (uint32_t) N, 1u, 128u, 1u, 1u, gn);
                 }, s.gdn_rec_ms)) return false;
@@ -2397,9 +3167,7 @@ bool QumaEngine::profile_xray(int N, QumaXrayStats & s, bool detail) {
                     QumaQuantF16Args qg{ d_mixed_, d_x_f16_, d_x_sc_, 2048u, 64u, (uint32_t) N, 0u };
                     return emit(direct, k_.quant_f16_g64, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qg);
                 }
-                const float gu_vp = (model_.hdr.moe_mode == QUMA_MOE_PER_LAYER_MIX)
-                    ? ((lw.moe_gu.dtype == QUMA_BASE5_F16_G256_SOA) ? 1.042f : (lw.moe_gu.dtype == QUMA_4A_EXACT_F16_SOA ? 1.063f : 1.065f))
-                    : model_.hdr.moe_gu_vp_scale;
+                const float gu_vp = moe_vp_for(lw.moe_gu.dtype, model_.hdr.moe_gu_vp_scale);
                 QumaFwhtQuantArgs fq{ d_mixed_, d_signs_in_, d_x_f16_, d_x_sc_, gu_vp, 2048u, (uint32_t) N, 0u };
                 return emit(direct, k_.fwht256_quant, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, fq);
             }, s.moe_quant_gu_ms)) return false;
@@ -2412,22 +3180,16 @@ bool QumaEngine::profile_xray(int N, QumaXrayStats & s, bool detail) {
                     QumaQuantF16Args qg{ d_mixed_, d_x_f16_, d_x_sc_, 2048u, 64u, (uint32_t) N, 0u };
                     return emit(direct, k_.quant_f16_g64, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qg);
                 }
-                const float gu_vp = (model_.hdr.moe_mode == QUMA_MOE_PER_LAYER_MIX)
-                    ? ((lw.moe_gu.dtype == QUMA_BASE5_F16_G256_SOA) ? 1.042f : (lw.moe_gu.dtype == QUMA_4A_EXACT_F16_SOA ? 1.063f : 1.065f))
-                    : model_.hdr.moe_gu_vp_scale;
+                const float gu_vp = moe_vp_for(lw.moe_gu.dtype, model_.hdr.moe_gu_vp_scale);
                 QumaFwhtQuantArgs fq{ d_mixed_, d_signs_in_, d_x_f16_, d_x_sc_, gu_vp, 2048u, (uint32_t) N, 0u };
                 return emit(direct, k_.fwht256_quant, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, fq);
             }, s.router_ms)) return false;
         }
 
         if (!measure([&] {
-            KernelHandle kh_gu = k_.moe_gu_w4g64;
-            if (lw.moe_gu.dtype == QUMA_4A_BITMASK_F16_SOA)      kh_gu = k_.moe_gu_4abm;
-            else if (lw.moe_gu.dtype == QUMA_4A_EXACT_F16_SOA)   kh_gu = k_.moe_gu_4a_exact;
-            else if (lw.moe_gu.dtype == QUMA_BASE5_F16_G256_SOA) kh_gu = k_.moe_gu_base5;
             QumaMoeMatmulArgs mgu{ lw.moe_gu.base_va, d_n_uniq_, d_ue_, d_uo_, d_uc_, d_pt_, 0ULL,
                                    d_x_f16_, d_x_sc_, d_hmid_, lw.moe_gu.qs_bytes, lw.moe_gu.stride_bytes, 1024u, 2048u };
-            return emit(direct, kh_gu, 8u, (uint32_t)(N * 8), 1u, 128u, 1u, 1u, mgu);
+            return emit(direct, moe_gu_kernel(lw.moe_gu.dtype, false), 8u, (uint32_t)(N * 8), 1u, 128u, 1u, 1u, mgu);
         }, s.moe_gu_ms)) return false;
 
         if (!measure([&] {
@@ -2435,17 +3197,12 @@ bool QumaEngine::profile_xray(int N, QumaXrayStats & s, bool detail) {
                 QumaQuantF16Args qd{ d_hmid_, d_x_f16_, d_x_sc_, 512u, 64u, (uint32_t)(N * 8), 0u };
                 return emit(direct, k_.quant_f16_g64, 2u, (uint32_t)(N * 8), 1u, 256u, 1u, 1u, qd);
             }
-            const float dn_vp = (model_.hdr.moe_mode == QUMA_MOE_PER_LAYER_MIX)
-                ? ((lw.moe_dn.dtype == QUMA_BASE5_F16_G256_SOA) ? 1.042f : (lw.moe_dn.dtype == QUMA_4A_EXACT_F16_SOA ? 1.063f : 1.065f))
-                : model_.hdr.moe_dn_vp_scale;
+            const float dn_vp = moe_vp_for(lw.moe_dn.dtype, model_.hdr.moe_dn_vp_scale);
             QumaFwhtQuantArgs fd{ d_hmid_, d_signs_mid_, d_x_f16_, d_x_sc_, dn_vp, 512u, (uint32_t)(N * 8), 0u };
             return emit(direct, k_.fwht256_quant, 2u, (uint32_t)(N * 8), 1u, 256u, 1u, 1u, fd);
         }, detail ? s.moe_quant_dn_ms : s.moe_mid_ms)) return false;
 
-        KernelHandle kh_dn = k_.moe_dn_w4g64;
-        if (lw.moe_dn.dtype == QUMA_4A_BITMASK_F16_SOA)      kh_dn = k_.moe_dn_4abm;
-        else if (lw.moe_dn.dtype == QUMA_4A_EXACT_F16_SOA)   kh_dn = k_.moe_dn_4a_exact;
-        else if (lw.moe_dn.dtype == QUMA_BASE5_F16_G256_SOA) kh_dn = k_.moe_dn_base5;
+        KernelHandle kh_dn = moe_dn_kernel(lw.moe_dn.dtype, false);
         QumaMoeMatmulArgs mdn{ lw.moe_dn.base_va, d_n_uniq_, d_ue_, d_uo_, d_uc_, d_pt_, d_pw_,
                                d_x_f16_, d_x_sc_, d_moe_pairs_, lw.moe_dn.qs_bytes, lw.moe_dn.stride_bytes, 2048u, 512u };
         QumaMoeReduceDetArgs mred{ d_moe_pairs_, d_tpid_, d_block_out_, (uint32_t) N, 0u };
@@ -2491,7 +3248,7 @@ bool QumaEngine::profile_xray(int N, QumaXrayStats & s, bool detail) {
                                    h_n, h_d, h_r, h_u)) return false;
         s.head_hc_ms = h_n + h_d + h_r + h_u;
         if (!measure([&] { return emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, ql); }, s.head_quant_ms)) return false;
-        if (!measure([&] { return emit(direct, k_.dense_w4_g32[N], V / 64u, 1u, 1u, 64u, 1u, 1u, lm); }, s.lm_head_ms)) return false;
+        if (!measure([&] { return emit(direct, lm_head_kernel(N), V / 64u, 1u, 1u, 64u, 1u, 1u, lm); }, s.lm_head_ms)) return false;
         if (!measure([&] { return emit(direct, k_.argmax_vocab, (uint32_t) N, 1u, 1u, 256u, 1u, 1u, am); }, s.argmax_ms)) return false;
 
         // Roll fine-grained timings up into the exact 12 coarse buckets for apples-to-apples comparison
@@ -2512,7 +3269,7 @@ bool QumaEngine::profile_xray(int N, QumaXrayStats & s, bool detail) {
         if (!measure([&] {
             return enqueue_hc_mix(direct, d_res_hc_, model_.head_hc_norm, model_.head_hc_down, model_.head_hc_up, 0ULL, N) &&
                    emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, ql) &&
-                   emit(direct, k_.dense_w4_g32[N], V / 64u, 1u, 1u, 64u, 1u, 1u, lm) &&
+                   emit(direct, lm_head_kernel(N), V / 64u, 1u, 1u, 64u, 1u, 1u, lm) &&
                    emit(direct, k_.argmax_vocab, (uint32_t) N, 1u, 1u, 256u, 1u, 1u, am);
         }, s.head_ms)) return false;
     }
@@ -2574,6 +3331,633 @@ bool QumaEngine::verify_determinism(const std::vector<int32_t> & prompt,
     cfg_.mtp_max_depth = saved_mtp;
     cfg_.dflash_len    = saved_df2;
     return (out_first_diff == -1) && (t_batch == t_seq) && (out_batch_seq_max_diff <= 1e-4f);
+}
+
+bool QumaEngine::debug_bisect_pf64(const std::vector<int32_t> & prompt) {
+    if (!initialized_ || prompt.empty() || !has_prefill_kernels_) {
+        std::fprintf(stderr, "[PF64-BISECT] Engine not initialized or PF64 kernels missing.\n");
+        return false;
+    }
+
+    const int N_full = std::min<int>((int) prompt.size(), MAX_PREFILL_N);
+    const GraphHandle direct{};
+
+    auto max_diff_vec = [](const float * a, const float * b, size_t cnt, size_t * bad_idx = nullptr) -> float {
+        float mx = 0.0f;
+        size_t bi = 0;
+        for (size_t i = 0; i < cnt; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > mx || std::isnan(d)) { mx = d; bi = i; if (std::isnan(d)) break; }
+        }
+        if (bad_idx) *bad_idx = bi;
+        return mx;
+    };
+
+    auto prep_inputs = [&](int N, std::vector<float> & emb, std::vector<float> & ple, std::vector<int32_t> & pos) {
+        emb.assign((size_t) N * 2048, 0.0f);
+        ple.assign((size_t) N * 2048, 0.0f);
+        pos.resize((size_t) N);
+        for (int t = 0; t < N; ++t) {
+            pos[t] = t;
+            model_.read_tok_embd(prompt[t], emb.data() + (size_t) t * 2048);
+        }
+        ple_.read_batch_ple(model_.hdr, prompt.data(), N, -1, -1, ple.data(), nullptr);
+    };
+
+    // Helper: run one layer L sequentially for a single token t (kv_pos = t) on d_res_hc_
+    auto run_seq_layer_tok = [&](int L, int t, const float * ple_t) -> bool {
+        const auto & lw = model_.layers[L];
+        const int32_t cur_kv = t;
+        if (!backend_->copy_h2d(d_ple_emb_, ple_t, 2048 * sizeof(float)) ||
+            !backend_->copy_h2d(d_pos_,     &t,    sizeof(int32_t)) ||
+            !backend_->copy_h2d(d_kv_len_,  &cur_kv, sizeof(int32_t))) return false;
+        if (lw.has_ple) {
+            QumaQuantF16Args qp{ d_ple_emb_, d_x_f16_, d_x_sc_, 2048u, 32u, 1u, 0u };
+            QumaDenseW4Args  pk{ lw.ple_key.qs_va, lw.ple_key.sc_va, d_x_f16_, d_x_sc_, d_ple_key_, 8192u, 2048u, 0u, 0u };
+            QumaDenseW4Args  pv{ lw.ple_value.qs_va, lw.ple_value.sc_va, d_x_f16_, d_x_sc_, d_ple_val_, 2048u, 2048u, 0u, 0u };
+            QumaPleGateNormArgs pg{ d_ple_key_, d_ple_val_, d_res_hc_, lw.ple_norm_key, lw.ple_norm_query,
+                                    lw.ple_norm_conv, d_ple_gated_, d_ple_cin_, model_.hdr.rms_eps, 1u };
+            QumaPleConvArgs pc{ d_res_hc_, d_ple_gated_, d_ple_cin_, lw.ple_conv1d, d_ple_conv_, 0ULL, 1u, 0u };
+            if (!emit(direct, k_.quant_f16_g32, 8u, 1u, 1u, 256u, 1u, 1u, qp) ||
+                !emit(direct, k_.dense_w4_g32[1], 128u, 1u, 1u, 64u, 1u, 1u, pk) ||
+                !emit(direct, k_.dense_w4_g32[1], 32u, 1u, 1u, 64u, 1u, 1u, pv) ||
+                !emit(direct, k_.ple_gate_norm, 4u, 1u, 1u, 256u, 1u, 1u, pg) ||
+                !emit(direct, k_.ple_conv, 32u, 1u, 1u, 256u, 1u, 1u, pc)) return false;
+        }
+        if (!enqueue_hc_mix(direct, d_res_hc_, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, 1)) return false;
+        QumaQuantF16Args qa{ d_mixed_, d_x_f16_, d_x_sc_, 2048u, 32u, 1u, 0u };
+        if (!emit(direct, k_.quant_f16_g32, 8u, 1u, 1u, 256u, 1u, 1u, qa)) return false;
+        if (!lw.is_full_attn) {
+            const int gi = gdn_idx_[L];
+            QumaDenseW4Args qkvz{ lw.gdn_qkvz.qs_va, lw.gdn_qkvz.sc_va, d_x_f16_, d_x_sc_, d_qkvz_, 12288u, 2048u, 0u, 1u };
+            QumaGdnBaFusedArgs ba{ lw.gdn_ba, d_mixed_, lw.gdn_a, lw.gdn_dt_bias, d_ba_, 2048u, 1u };
+            QumaGdnConvArgs gc{ d_qkvz_, lw.gdn_conv1d, d_gdn_conv_[gi], d_conv_out_, 0ULL, 0ULL, 1u, 1u, model_.hdr.rms_eps, 0u };
+            QumaGdnRecArgs  gr{ d_conv_out_, d_ba_, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm_[gi], d_attn_tmp_, 0ULL, 0ULL, model_.hdr.rms_eps, 1u, 1u, 0u };
+            QumaGdnNormGatedArgs gn{ d_attn_tmp_, d_qkvz_, lw.gdn_norm, d_attn_o_, model_.hdr.rms_eps, 1u };
+            QumaQuantF16Args qo{ d_attn_o_, d_x_f16_, d_x_sc_, 4096u, 32u, 1u, 0u };
+            QumaDenseW4Args  go{ lw.gdn_out.qs_va, lw.gdn_out.sc_va, d_x_f16_, d_x_sc_, d_block_out_, 2048u, 4096u, 0u, 1u };
+            if (!emit(direct, k_.dense_w4_g32[1], 192u, 1u, 1u, 64u, 1u, 1u, qkvz) ||
+                !emit(direct, k_.gdn_ba_fused, 1u, 64u, 1u, 64u, 1u, 1u, ba) ||
+                !emit(direct, k_.gdn_conv, 64u, 1u, 1u, 128u, 1u, 1u, gc) ||
+                !emit(direct, k_.gdn_rec_seq, 32u, 16u, 1u, 64u, 1u, 1u, gr) ||
+                !emit(direct, k_.gdn_norm_gated, 32u, 1u, 1u, 128u, 1u, 1u, gn) ||
+                !emit(direct, k_.quant_f16_g32, 16u, 1u, 1u, 256u, 1u, 1u, qo) ||
+                !emit(direct, k_.dense_w4_g32[1], 32u, 1u, 1u, 64u, 1u, 1u, go)) return false;
+        } else {
+            const int ai = attn_idx_[L];
+            QumaDenseW4Args qkv{ lw.attn_qkv.qs_va, lw.attn_qkv.sc_va, d_x_f16_, d_x_sc_, d_qkvz_, 9216u, 2048u, 0u, 1u };
+            QumaQsaPrepArgs qp{ d_qkvz_, lw.attn_q_norm, lw.attn_k_norm, d_pos_, d_kv_len_, d_attn_tmp_,
+                                d_kv_k_[ai], d_kv_v_[ai], model_.hdr.rms_eps, model_.hdr.rope_theta, 1u, 0u };
+            QumaQsaGqaArgs  gqa{ d_attn_tmp_, d_qkvz_, d_kv_k_[ai], d_kv_v_[ai], 0ULL, d_kv_len_, d_attn_o_, 1u, 0u };
+            QumaQuantF16Args qo{ d_attn_o_, d_x_f16_, d_x_sc_, 4096u, 32u, 1u, 0u };
+            QumaDenseW4Args  ao{ lw.attn_o.qs_va, lw.attn_o.sc_va, d_x_f16_, d_x_sc_, d_block_out_, 2048u, 4096u, 0u, 1u };
+            if (!emit(direct, k_.dense_w4_g32[1], 144u, 1u, 1u, 64u, 1u, 1u, qkv) ||
+                !emit(direct, k_.qsa_prep_rope_kv, 18u, 1u, 1u, 256u, 1u, 1u, qp) ||
+                !emit(direct, k_.qsa_gqa_gated, 4u, 1u, 1u, 256u, 1u, 1u, gqa) ||
+                !emit(direct, k_.quant_f16_g32, 16u, 1u, 1u, 256u, 1u, 1u, qo) ||
+                !emit(direct, k_.dense_w4_g32[1], 32u, 1u, 1u, 64u, 1u, 1u, ao)) return false;
+        }
+        QumaHcPostArgs hp{ d_res_hc_, d_block_out_, d_hc_inj_, 1u, 0u };
+        if (!emit(direct, k_.hc_post, 8u, 1u, 1u, 64u, 1u, 1u, hp)) return false;
+        if (!enqueue_hc_mix(direct, d_res_hc_, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, 1)) return false;
+        if (!enqueue_moe_and_shexp(direct, lw, 1)) return false;
+        return backend_->sync();
+    };
+
+    // Helper: run one layer L in PF64 mode for N tokens on pf_res_hc_
+    auto run_pf_layer = [&](int L, int N) -> bool {
+        const auto & lw = model_.layers[L];
+        const uint32_t nt_blks = ((uint32_t) N + 7u) / 8u;
+        if (lw.has_ple) {
+            QumaQuantF16Args qp{ pf_ple_emb_, pf_x_f16_, pf_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
+            QumaPrefillDenseArgs pk{ lw.ple_key.qs_va, lw.ple_key.sc_va, pf_x_f16_, pf_x_sc_, pf_ple_key_, 8192u, 2048u, (uint32_t) N, 0u };
+            QumaPrefillDenseArgs pv{ lw.ple_value.qs_va, lw.ple_value.sc_va, pf_x_f16_, pf_x_sc_, pf_ple_val_, 2048u, 2048u, (uint32_t) N, 0u };
+            QumaPleGateNormArgs pg{ pf_ple_key_, pf_ple_val_, pf_res_hc_, lw.ple_norm_key, lw.ple_norm_query,
+                                    lw.ple_norm_conv, pf_ple_gated_, pf_ple_cin_, model_.hdr.rms_eps, (uint32_t) N };
+            QumaPleConvArgs pc{ pf_res_hc_, pf_ple_gated_, pf_ple_cin_, lw.ple_conv1d, d_ple_conv_, 0ULL, (uint32_t) N, 0u };
+            if (!emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qp) ||
+                !emit(direct, k_.dense_w4_g32_pf, nt_blks, 128u, 1u, 64u, 1u, 1u, pk) ||
+                !emit(direct, k_.dense_w4_g32_pf, nt_blks, 32u, 1u, 64u, 1u, 1u, pv) ||
+                !emit(direct, k_.ple_gate_norm, 4u, (uint32_t) N, 1u, 256u, 1u, 1u, pg) ||
+                !emit(direct, k_.ple_conv, 32u, 1u, 1u, 256u, 1u, 1u, pc)) return false;
+        }
+        if (!enqueue_hc_mix_pf(direct, pf_res_hc_, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, N)) return false;
+        QumaQuantF16Args qa{ pf_mixed_, pf_x_f16_, pf_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
+        if (!emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qa)) return false;
+        if (!lw.is_full_attn) {
+            const int gi = gdn_idx_[L];
+            QumaPrefillDenseArgs qkvz{ lw.gdn_qkvz.qs_va, lw.gdn_qkvz.sc_va, pf_x_f16_, pf_x_sc_, pf_qkvz_, 12288u, 2048u, (uint32_t) N, 0u };
+            QumaGdnBaFusedArgs ba{ lw.gdn_ba, pf_mixed_, lw.gdn_a, lw.gdn_dt_bias, pf_ba_, 2048u, (uint32_t) N };
+            QumaGdnConvArgs gc{ pf_qkvz_, lw.gdn_conv1d, d_gdn_conv_[gi], pf_conv_out_, 0ULL, 0ULL, (uint32_t) N, 1u, model_.hdr.rms_eps, 0u };
+            QumaGdnRecArgs  gr{ pf_conv_out_, pf_ba_, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm_[gi], pf_attn_tmp_, 0ULL, 0ULL, model_.hdr.rms_eps, (uint32_t) N, 1u, 0u };
+            QumaGdnNormGatedArgs gn{ pf_attn_tmp_, pf_qkvz_, lw.gdn_norm, pf_attn_o_, model_.hdr.rms_eps, (uint32_t) N };
+            QumaQuantF16Args qo{ pf_attn_o_, pf_x_f16_, pf_x_sc_, 4096u, 32u, (uint32_t) N, 0u };
+            QumaPrefillDenseArgs go{ lw.gdn_out.qs_va, lw.gdn_out.sc_va, pf_x_f16_, pf_x_sc_, pf_block_out_, 2048u, 4096u, (uint32_t) N, 0u };
+            if (!emit(direct, k_.dense_w4_g32_pf, nt_blks, 192u, 1u, 64u, 1u, 1u, qkvz) ||
+                !emit(direct, k_.gdn_ba_fused, nt_blks, 64u, 1u, 64u, 1u, 1u, ba) ||
+                !emit(direct, k_.gdn_conv, 64u, 1u, 1u, 128u, 1u, 1u, gc) ||
+                !emit(direct, k_.gdn_rec_seq, 32u, 16u, 1u, 64u, 1u, 1u, gr) ||
+                !emit(direct, k_.gdn_norm_gated, 32u, (uint32_t) N, 1u, 128u, 1u, 1u, gn) ||
+                !emit(direct, k_.quant_f16_g32, 16u, (uint32_t) N, 1u, 256u, 1u, 1u, qo) ||
+                !emit(direct, k_.dense_w4_g32_pf, nt_blks, 32u, 1u, 64u, 1u, 1u, go)) return false;
+        } else {
+            const int ai = attn_idx_[L];
+            QumaPrefillDenseArgs qkv{ lw.attn_qkv.qs_va, lw.attn_qkv.sc_va, pf_x_f16_, pf_x_sc_, pf_qkvz_, 9216u, 2048u, (uint32_t) N, 0u };
+            QumaQsaPrepArgs qp{ pf_qkvz_, lw.attn_q_norm, lw.attn_k_norm, pf_pos_, d_kv_len_, pf_attn_tmp_,
+                                d_kv_k_[ai], d_kv_v_[ai], model_.hdr.rms_eps, model_.hdr.rope_theta, (uint32_t) N, 0u };
+            QumaQsaGqaArgs  gqa{ pf_attn_tmp_, pf_qkvz_, d_kv_k_[ai], d_kv_v_[ai], 0ULL, d_kv_len_, pf_attn_o_, (uint32_t) N, 0u };
+            QumaQuantF16Args qo{ pf_attn_o_, pf_x_f16_, pf_x_sc_, 4096u, 32u, (uint32_t) N, 0u };
+            QumaPrefillDenseArgs ao{ lw.attn_o.qs_va, lw.attn_o.sc_va, pf_x_f16_, pf_x_sc_, pf_block_out_, 2048u, 4096u, (uint32_t) N, 0u };
+            if (!emit(direct, k_.dense_w4_g32_pf, nt_blks, 144u, 1u, 64u, 1u, 1u, qkv) ||
+                !emit(direct, k_.qsa_prep_rope_kv, 18u, (uint32_t) N, 1u, 256u, 1u, 1u, qp) ||
+                !emit(direct, k_.qsa_fa2_pf, ((uint32_t) N + 1u) / 2u, 4u, 1u, 256u, 1u, 1u, gqa) ||
+                !emit(direct, k_.quant_f16_g32, 16u, (uint32_t) N, 1u, 256u, 1u, 1u, qo) ||
+                !emit(direct, k_.dense_w4_g32_pf, nt_blks, 32u, 1u, 64u, 1u, 1u, ao)) return false;
+        }
+        QumaHcPostArgs hp{ pf_res_hc_, pf_block_out_, pf_hc_inj_, (uint32_t) N, 0u };
+        if (!emit(direct, k_.hc_post, 8u, (uint32_t) N, 1u, 64u, 1u, 1u, hp)) return false;
+        if (!enqueue_hc_mix_pf(direct, pf_res_hc_, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, N)) return false;
+        if (!enqueue_moe_and_shexp_pf(direct, lw, N)) return false;
+        return backend_->sync();
+    };
+
+    std::printf("\n=== [PF64-BISECT] Starting Surgical PF64 vs SEQ(N=1) Bisection (prompt=%zu, N_test=%d) ===\n",
+                prompt.size(), N_full);
+
+    // ------------------------------------------------------------------------
+    // TEST 0: Does enqueue_prefill_chunk_body(N=8) match SEQ(N=1 x 8)?
+    //         (Never tested before because prefill() fell back for prompt<=8!)
+    // ------------------------------------------------------------------------
+    if (N_full >= 8) {
+        const int N8 = 8;
+        std::vector<float> emb8, ple8; std::vector<int32_t> pos8;
+        prep_inputs(N8, emb8, ple8, pos8);
+        std::vector<float> seq_hc8((size_t) N8 * 8192), pf_hc8((size_t) N8 * 8192);
+        if (!reset_state()) return false;
+        for (int t = 0; t < N8; ++t) {
+            if (!forward_step(&prompt[t], 1, false, nullptr, nullptr, nullptr, false)) return false;
+            if (!backend_->copy_d2h(seq_hc8.data() + (size_t) t * 8192, d_res_hc_, 8192 * sizeof(float))) return false;
+        }
+        if (!reset_state()) return false;
+        const int32_t zero_kv = 0;
+        if (!backend_->copy_h2d(pf_embd_,    emb8.data(), (size_t) N8 * 2048 * sizeof(float)) ||
+            !backend_->copy_h2d(pf_ple_emb_, ple8.data(), (size_t) N8 * 2048 * sizeof(float)) ||
+            !backend_->copy_h2d(pf_pos_,     pos8.data(), (size_t) N8 * sizeof(int32_t)) ||
+            !backend_->copy_h2d(d_kv_len_,   &zero_kv,    sizeof(int32_t)) ||
+            !enqueue_prefill_chunk_body(direct, N8, false) || !backend_->sync() ||
+            !backend_->copy_d2h(pf_hc8.data(), pf_res_hc_, (size_t) N8 * 8192 * sizeof(float))) return false;
+        float mx8 = 0.0f;
+        std::printf("[PF64-BISECT] TEST 0: PF64(N=8, nt_blks=1) vs SEQ(N=1x8) final res_hc per-token max_diff:");
+        for (int t = 0; t < N8; ++t) {
+            const float d = max_diff_vec(seq_hc8.data() + (size_t) t * 8192, pf_hc8.data() + (size_t) t * 8192, 8192);
+            if (d > mx8) mx8 = d;
+            std::printf(" t%d=%.2e", t, d);
+        }
+        std::printf(" -> %s\n", (mx8 <= 1e-4f) ? "PASS (nt_blks=1 CLEAN!)" : "FAIL (EVEN N=8 DIVERGES!)");
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 1: Layer-by-Layer Bisect at N = min(N_full, 16) (captures L_bad!)
+    // ------------------------------------------------------------------------
+    const int N = std::min(N_full, 16);
+    std::vector<float> emb, ple; std::vector<int32_t> pos;
+    prep_inputs(N, emb, ple, pos);
+
+    // Run SEQ layer-by-layer and store res_hc[N, 8192] after every layer L=0..39
+    std::vector<float> cur_seq_hc((size_t) N * 8192);
+    for (int t = 0; t < N; ++t) {
+        for (int s = 0; s < 4; ++s) {
+            std::memcpy(cur_seq_hc.data() + ((size_t) t * 4 + s) * 2048,
+                        emb.data() + (size_t) t * 2048, 2048 * sizeof(float));
+        }
+    }
+    std::vector<std::vector<float>> seq_after_L(N_LAYERS);
+    if (!reset_state()) return false;
+    for (int L = 0; L < N_LAYERS; ++L) {
+        for (int t = 0; t < N; ++t) {
+            if (!backend_->copy_h2d(d_res_hc_, cur_seq_hc.data() + (size_t) t * 8192, 8192 * sizeof(float))) return false;
+            if (!run_seq_layer_tok(L, t, ple.data() + (size_t) t * 2048)) return false;
+            if (!backend_->copy_d2h(cur_seq_hc.data() + (size_t) t * 8192, d_res_hc_, 8192 * sizeof(float))) return false;
+        }
+        seq_after_L[L] = cur_seq_hc;
+    }
+
+    // Now run PF64 layer-by-layer from clean state and find FIRST diverging layer L_bad!
+    if (!reset_state()) return false;
+    const int32_t zero_kv = 0;
+    if (!backend_->copy_h2d(pf_embd_,    emb.data(), (size_t) N * 2048 * sizeof(float)) ||
+        !backend_->copy_h2d(pf_ple_emb_, ple.data(), (size_t) N * 2048 * sizeof(float)) ||
+        !backend_->copy_h2d(pf_pos_,     pos.data(), (size_t) N * sizeof(int32_t)) ||
+        !backend_->copy_h2d(d_kv_len_,   &zero_kv,   sizeof(int32_t))) return false;
+    QumaHcInitArgs init_a{ pf_embd_, pf_res_hc_, (uint32_t) N, 0u };
+    if (!emit(direct, k_.hc_init, 8u, (uint32_t) N, 1u, 64u, 1u, 1u, init_a) || !backend_->sync()) return false;
+
+    std::vector<float> pf_hc((size_t) N * 8192);
+    int L_bad = -1;
+    for (int L = 0; L < N_LAYERS; ++L) {
+        if (!run_pf_layer(L, N)) return false;
+        if (!backend_->copy_d2h(pf_hc.data(), pf_res_hc_, (size_t) N * 8192 * sizeof(float))) return false;
+        float mx_all = 0.0f;
+        int   bad_t  = -1;
+        for (int t = 0; t < N; ++t) {
+            const float d = max_diff_vec(seq_after_L[L].data() + (size_t) t * 8192,
+                                         pf_hc.data() + (size_t) t * 8192, 8192);
+            if (d > mx_all || std::isnan(d)) { mx_all = d; bad_t = t; }
+        }
+        const float d0 = max_diff_vec(seq_after_L[L].data(), pf_hc.data(), 8192);
+        const float d7 = max_diff_vec(seq_after_L[L].data() + (size_t) std::min(7, N - 1) * 8192,
+                                      pf_hc.data() + (size_t) std::min(7, N - 1) * 8192, 8192);
+        const float d8 = max_diff_vec(seq_after_L[L].data() + (size_t) std::min(8, N - 1) * 8192,
+                                      pf_hc.data() + (size_t) std::min(8, N - 1) * 8192, 8192);
+        const float dn = max_diff_vec(seq_after_L[L].data() + (size_t)(N - 1) * 8192,
+                                      pf_hc.data() + (size_t)(N - 1) * 8192, 8192);
+        if (mx_all > 1e-4f || std::isnan(mx_all) || L < 4) {
+            std::printf("[PF64-BISECT] L%02d (%s%s, gu=%u dn=%u): max=%.3e(t=%d) | t0=%.2e t7=%.2e t8=%.2e t%d=%.2e\n",
+                        L, model_.layers[L].is_full_attn ? "QSA" : "GDN",
+                        model_.layers[L].has_ple ? "+PLE" : "",
+                        model_.layers[L].moe_gu.dtype, model_.layers[L].moe_dn.dtype,
+                        mx_all, bad_t, d0, d7, d8, N - 1, dn);
+        }
+        if (L_bad < 0 && (mx_all > 1e-4f || std::isnan(mx_all))) {
+            L_bad = L;
+            break;
+        }
+    }
+    if (L_bad < 0) {
+        std::printf("[PF64-BISECT] All 40 layers matched (<=1e-4) at N=%d! Checking run_prefill_last_head...\n", N);
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 2: Surgical Sub-Op Bisect inside FIRST diverging layer L_bad!
+    //         Both SEQ and PF64 start from identical clean entry res_hc & layer state.
+    // ------------------------------------------------------------------------
+    std::printf("[PF64-BISECT] === Sub-Op Surgical Bisect inside L%02d (N=%d) ===\n", L_bad, N);
+    const auto & lw = model_.layers[L_bad];
+    std::vector<float> entry_hc((size_t) N * 8192);
+    if (L_bad == 0) {
+        for (int t = 0; t < N; ++t)
+            for (int s = 0; s < 4; ++s)
+                std::memcpy(entry_hc.data() + ((size_t) t * 4 + s) * 2048,
+                            emb.data() + (size_t) t * 2048, 2048 * sizeof(float));
+    } else {
+        entry_hc = seq_after_L[L_bad - 1];
+    }
+
+    auto report_cmp = [&](const char * tag, const std::vector<float> & ref, const std::vector<float> & got, int cols) {
+        float mx = 0.0f; int bt = 0; size_t bc = 0;
+        for (int t = 0; t < N; ++t) {
+            size_t c = 0;
+            const float d = max_diff_vec(ref.data() + (size_t) t * cols, got.data() + (size_t) t * cols, (size_t) cols, &c);
+            if (d > mx || std::isnan(d)) { mx = d; bt = t; bc = c; }
+        }
+        const float d0 = max_diff_vec(ref.data(), got.data(), (size_t) cols);
+        const float d7 = max_diff_vec(ref.data() + (size_t) std::min(7, N - 1) * cols,
+                                      got.data() + (size_t) std::min(7, N - 1) * cols, (size_t) cols);
+        const float d8 = max_diff_vec(ref.data() + (size_t) std::min(8, N - 1) * cols,
+                                      got.data() + (size_t) std::min(8, N - 1) * cols, (size_t) cols);
+        const float dn = max_diff_vec(ref.data() + (size_t)(N - 1) * cols,
+                                      got.data() + (size_t)(N - 1) * cols, (size_t) cols);
+        std::printf("  %-22s: max=%.3e (t=%2d c=%4zu seq=%+.5f pf=%+.5f) | t0=%.2e t7=%.2e t8=%.2e t%d=%.2e%s\n",
+                    tag, mx, bt, bc,
+                    ref[(size_t) bt * cols + bc], got[(size_t) bt * cols + bc],
+                    d0, d7, d8, N - 1, dn, (mx > 1e-4f || std::isnan(mx)) ? "  <-- DIVERGED!" : "");
+    };
+
+    // Capture all SEQ intermediates for L_bad from zeroed L_bad state (entry_hc already matches exact prefix!)
+    if (!reset_state()) return false;
+    std::vector<float> s_ple_key((size_t) N * 8192), s_ple_val((size_t) N * 2048), s_hc_ple((size_t) N * 8192);
+    std::vector<float> s_axn((size_t) N * 8192), s_adown((size_t) N * 256), s_ainj((size_t) N * 4), s_amix((size_t) N * 2048);
+    std::vector<float> s_qkvz((size_t) N * (lw.is_full_attn ? 9216 : 12288));
+    std::vector<float> s_ba((size_t) N * 64), s_conv((size_t) N * 8192);
+    std::vector<float> s_atmp((size_t) N * 4096), s_ao((size_t) N * 4096), s_bo1((size_t) N * 2048), s_hc_mid((size_t) N * 8192);
+    std::vector<float> s_fxn((size_t) N * 8192), s_fdown((size_t) N * 256), s_finj((size_t) N * 4), s_fmix((size_t) N * 2048);
+    std::vector<float> s_rlog((size_t) N * 256);
+    std::vector<int32_t> s_top_e((size_t) N * 8);
+    std::vector<float> s_top_w((size_t) N * 8);
+    std::vector<float> s_hmid((size_t) N * 8 * 512), s_mpair((size_t) N * 8 * 2048), s_bo2((size_t) N * 2048);
+    std::vector<float> s_shgu((size_t) N * 1024), s_sho((size_t) N * 2048), s_hc_end((size_t) N * 8192);
+    std::vector<float> tmp_sk(16 * 1024);
+
+    for (int t = 0; t < N; ++t) {
+        const int32_t cur_kv = t;
+        if (!backend_->copy_h2d(d_res_hc_,  entry_hc.data() + (size_t) t * 8192, 8192 * sizeof(float)) ||
+            !backend_->copy_h2d(d_ple_emb_, ple.data() + (size_t) t * 2048,      2048 * sizeof(float)) ||
+            !backend_->copy_h2d(d_pos_,     &t,                                  sizeof(int32_t)) ||
+            !backend_->copy_h2d(d_kv_len_,  &cur_kv,                             sizeof(int32_t))) return false;
+        if (lw.has_ple) {
+            QumaQuantF16Args qp{ d_ple_emb_, d_x_f16_, d_x_sc_, 2048u, 32u, 1u, 0u };
+            QumaDenseW4Args  pk{ lw.ple_key.qs_va, lw.ple_key.sc_va, d_x_f16_, d_x_sc_, d_ple_key_, 8192u, 2048u, 0u, 0u };
+            QumaDenseW4Args  pv{ lw.ple_value.qs_va, lw.ple_value.sc_va, d_x_f16_, d_x_sc_, d_ple_val_, 2048u, 2048u, 0u, 0u };
+            QumaPleGateNormArgs pg{ d_ple_key_, d_ple_val_, d_res_hc_, lw.ple_norm_key, lw.ple_norm_query,
+                                    lw.ple_norm_conv, d_ple_gated_, d_ple_cin_, model_.hdr.rms_eps, 1u };
+            QumaPleConvArgs pc{ d_res_hc_, d_ple_gated_, d_ple_cin_, lw.ple_conv1d, d_ple_conv_, 0ULL, 1u, 0u };
+            if (!emit(direct, k_.quant_f16_g32, 8u, 1u, 1u, 256u, 1u, 1u, qp) ||
+                !emit(direct, k_.dense_w4_g32[1], 128u, 1u, 1u, 64u, 1u, 1u, pk) ||
+                !emit(direct, k_.dense_w4_g32[1], 32u, 1u, 1u, 64u, 1u, 1u, pv) ||
+                !emit(direct, k_.ple_gate_norm, 4u, 1u, 1u, 256u, 1u, 1u, pg) ||
+                !emit(direct, k_.ple_conv, 32u, 1u, 1u, 256u, 1u, 1u, pc) || !backend_->sync()) return false;
+            backend_->copy_d2h(s_ple_key.data() + (size_t) t * 8192, d_ple_key_, 8192 * sizeof(float));
+            backend_->copy_d2h(s_ple_val.data() + (size_t) t * 2048, d_ple_val_, 2048 * sizeof(float));
+            backend_->copy_d2h(s_hc_ple.data()  + (size_t) t * 8192, d_res_hc_,  8192 * sizeof(float));
+        }
+        // Attn HC
+        if (!enqueue_hc_mix(direct, d_res_hc_, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, 1) || !backend_->sync()) return false;
+        backend_->copy_d2h(s_axn.data()  + (size_t) t * 8192, d_xn_,     8192 * sizeof(float));
+        backend_->copy_d2h(s_ainj.data() + (size_t) t * 4,    d_hc_inj_, 4    * sizeof(float));
+        backend_->copy_d2h(s_amix.data() + (size_t) t * 2048, d_mixed_,  2048 * sizeof(float));
+        backend_->copy_d2h(tmp_sk.data(), d_splitk_buf_, 16 * 256 * sizeof(float));
+        for (int c = 0; c < 256; ++c) { float sm = 0.0f; for (int sk = 0; sk < 16; ++sk) sm += tmp_sk[sk * 256 + c]; s_adown[(size_t) t * 256 + c] = sm; }
+
+        QumaQuantF16Args qa{ d_mixed_, d_x_f16_, d_x_sc_, 2048u, 32u, 1u, 0u };
+        if (!emit(direct, k_.quant_f16_g32, 8u, 1u, 1u, 256u, 1u, 1u, qa)) return false;
+        if (!lw.is_full_attn) {
+            const int gi = gdn_idx_[L_bad];
+            QumaDenseW4Args qkvz{ lw.gdn_qkvz.qs_va, lw.gdn_qkvz.sc_va, d_x_f16_, d_x_sc_, d_qkvz_, 12288u, 2048u, 0u, 1u };
+            QumaGdnBaFusedArgs ba{ lw.gdn_ba, d_mixed_, lw.gdn_a, lw.gdn_dt_bias, d_ba_, 2048u, 1u };
+            QumaGdnConvArgs gc{ d_qkvz_, lw.gdn_conv1d, d_gdn_conv_[gi], d_conv_out_, 0ULL, 0ULL, 1u, 1u, model_.hdr.rms_eps, 0u };
+            QumaGdnRecArgs  gr{ d_conv_out_, d_ba_, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm_[gi], d_attn_tmp_, 0ULL, 0ULL, model_.hdr.rms_eps, 1u, 1u, 0u };
+            QumaGdnNormGatedArgs gn{ d_attn_tmp_, d_qkvz_, lw.gdn_norm, d_attn_o_, model_.hdr.rms_eps, 1u };
+            QumaQuantF16Args qo{ d_attn_o_, d_x_f16_, d_x_sc_, 4096u, 32u, 1u, 0u };
+            QumaDenseW4Args  go{ lw.gdn_out.qs_va, lw.gdn_out.sc_va, d_x_f16_, d_x_sc_, d_block_out_, 2048u, 4096u, 0u, 1u };
+            if (!emit(direct, k_.dense_w4_g32[1], 192u, 1u, 1u, 64u, 1u, 1u, qkvz) ||
+                !emit(direct, k_.gdn_ba_fused, 1u, 64u, 1u, 64u, 1u, 1u, ba) ||
+                !emit(direct, k_.gdn_conv, 64u, 1u, 1u, 128u, 1u, 1u, gc) ||
+                !emit(direct, k_.gdn_rec_seq, 32u, 16u, 1u, 64u, 1u, 1u, gr) ||
+                !emit(direct, k_.gdn_norm_gated, 32u, 1u, 1u, 128u, 1u, 1u, gn) ||
+                !emit(direct, k_.quant_f16_g32, 16u, 1u, 1u, 256u, 1u, 1u, qo) ||
+                !emit(direct, k_.dense_w4_g32[1], 32u, 1u, 1u, 64u, 1u, 1u, go) || !backend_->sync()) return false;
+            backend_->copy_d2h(s_qkvz.data() + (size_t) t * 12288, d_qkvz_,     12288 * sizeof(float));
+            backend_->copy_d2h(s_ba.data()   + (size_t) t * 64,    d_ba_,       64    * sizeof(float));
+            backend_->copy_d2h(s_conv.data() + (size_t) t * 8192,  d_conv_out_, 8192  * sizeof(float));
+            backend_->copy_d2h(s_atmp.data() + (size_t) t * 4096,  d_attn_tmp_, 4096  * sizeof(float));
+            backend_->copy_d2h(s_ao.data()   + (size_t) t * 4096,  d_attn_o_,   4096  * sizeof(float));
+            backend_->copy_d2h(s_bo1.data()  + (size_t) t * 2048,  d_block_out_,2048  * sizeof(float));
+        } else {
+            const int ai = attn_idx_[L_bad];
+            QumaDenseW4Args qkv{ lw.attn_qkv.qs_va, lw.attn_qkv.sc_va, d_x_f16_, d_x_sc_, d_qkvz_, 9216u, 2048u, 0u, 1u };
+            QumaQsaPrepArgs qp{ d_qkvz_, lw.attn_q_norm, lw.attn_k_norm, d_pos_, d_kv_len_, d_attn_tmp_,
+                                d_kv_k_[ai], d_kv_v_[ai], model_.hdr.rms_eps, model_.hdr.rope_theta, 1u, 0u };
+            QumaQsaGqaArgs  gqa{ d_attn_tmp_, d_qkvz_, d_kv_k_[ai], d_kv_v_[ai], 0ULL, d_kv_len_, d_attn_o_, 1u, 0u };
+            QumaQuantF16Args qo{ d_attn_o_, d_x_f16_, d_x_sc_, 4096u, 32u, 1u, 0u };
+            QumaDenseW4Args  ao{ lw.attn_o.qs_va, lw.attn_o.sc_va, d_x_f16_, d_x_sc_, d_block_out_, 2048u, 4096u, 0u, 1u };
+            if (!emit(direct, k_.dense_w4_g32[1], 144u, 1u, 1u, 64u, 1u, 1u, qkv) ||
+                !emit(direct, k_.qsa_prep_rope_kv, 18u, 1u, 1u, 256u, 1u, 1u, qp) ||
+                !emit(direct, k_.qsa_gqa_gated, 4u, 1u, 1u, 256u, 1u, 1u, gqa) ||
+                !emit(direct, k_.quant_f16_g32, 16u, 1u, 1u, 256u, 1u, 1u, qo) ||
+                !emit(direct, k_.dense_w4_g32[1], 32u, 1u, 1u, 64u, 1u, 1u, ao) || !backend_->sync()) return false;
+            backend_->copy_d2h(s_qkvz.data() + (size_t) t * 9216, d_qkvz_,     9216 * sizeof(float));
+            backend_->copy_d2h(s_atmp.data() + (size_t) t * 4096, d_attn_tmp_, 4096 * sizeof(float));
+            backend_->copy_d2h(s_ao.data()   + (size_t) t * 4096, d_attn_o_,   4096 * sizeof(float));
+            backend_->copy_d2h(s_bo1.data()  + (size_t) t * 2048, d_block_out_,2048 * sizeof(float));
+        }
+        QumaHcPostArgs hp{ d_res_hc_, d_block_out_, d_hc_inj_, 1u, 0u };
+        if (!emit(direct, k_.hc_post, 8u, 1u, 1u, 64u, 1u, 1u, hp) || !backend_->sync()) return false;
+        backend_->copy_d2h(s_hc_mid.data() + (size_t) t * 8192, d_res_hc_, 8192 * sizeof(float));
+
+        // FFN HC
+        if (!enqueue_hc_mix(direct, d_res_hc_, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, 1) || !backend_->sync()) return false;
+        backend_->copy_d2h(s_fxn.data()  + (size_t) t * 8192, d_xn_,     8192 * sizeof(float));
+        backend_->copy_d2h(s_finj.data() + (size_t) t * 4,    d_hc_inj_, 4    * sizeof(float));
+        backend_->copy_d2h(s_fmix.data() + (size_t) t * 2048, d_mixed_,  2048 * sizeof(float));
+        backend_->copy_d2h(tmp_sk.data(), d_splitk_buf_, 16 * 256 * sizeof(float));
+        for (int c = 0; c < 256; ++c) { float sm = 0.0f; for (int sk = 0; sk < 16; ++sk) sm += tmp_sk[sk * 256 + c]; s_fdown[(size_t) t * 256 + c] = sm; }
+
+        // Router + MoE + ShExp
+        if (!enqueue_moe_and_shexp(direct, lw, 1) || !backend_->sync()) return false;
+        backend_->copy_d2h(s_rlog.data()  + (size_t) t * 256,       d_router_l_,   256       * sizeof(float));
+        backend_->copy_d2h(s_top_e.data() + (size_t) t * 8,         d_ue_,         8         * sizeof(int32_t));
+        backend_->copy_d2h(s_top_w.data() + (size_t) t * 8,         d_pw_,         8         * sizeof(float));
+        backend_->copy_d2h(s_hmid.data()  + (size_t) t * 8 * 512,   d_hmid_,       8 * 512   * sizeof(float));
+        backend_->copy_d2h(s_mpair.data() + (size_t) t * 8 * 2048,  d_moe_pairs_,  8 * 2048  * sizeof(float));
+        backend_->copy_d2h(s_bo2.data()   + (size_t) t * 2048,      d_block_out_,  2048      * sizeof(float));
+        backend_->copy_d2h(tmp_sk.data(), d_splitk_buf_, 4 * 1024 * sizeof(float));
+        for (int c = 0; c < 1024; ++c) { float sm = 0.0f; for (int sk = 0; sk < 4; ++sk) sm += tmp_sk[sk * 1024 + c]; s_shgu[(size_t) t * 1024 + c] = sm; }
+        backend_->copy_d2h(s_sho.data()   + (size_t) t * 2048,      d_shexp_o_,    2048      * sizeof(float));
+        backend_->copy_d2h(s_hc_end.data()+ (size_t) t * 8192,      d_res_hc_,     8192      * sizeof(float));
+    }
+
+    // Now run L_bad in PF64 mode from identical zeroed state + entry_hc, checking EVERY SINGLE SUB-OP!
+    if (!reset_state()) return false;
+    if (!backend_->copy_h2d(pf_res_hc_,  entry_hc.data(), (size_t) N * 8192 * sizeof(float)) ||
+        !backend_->copy_h2d(pf_ple_emb_, ple.data(),      (size_t) N * 2048 * sizeof(float)) ||
+        !backend_->copy_h2d(pf_pos_,     pos.data(),      (size_t) N * sizeof(int32_t)) ||
+        !backend_->copy_h2d(d_kv_len_,   &zero_kv,        sizeof(int32_t))) return false;
+
+    const uint32_t nt_blks  = ((uint32_t) N + 7u) / 8u;
+    const uint32_t max_uniq = std::min<uint32_t>((uint32_t) N * 8u, 256u);
+    auto read_pf = [&](uint64_t va, size_t cnt) -> std::vector<float> {
+        std::vector<float> v(cnt);
+        backend_->copy_d2h(v.data(), va, cnt * sizeof(float));
+        return v;
+    };
+
+    if (lw.has_ple) {
+        QumaQuantF16Args qp{ pf_ple_emb_, pf_x_f16_, pf_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
+        QumaPrefillDenseArgs pk{ lw.ple_key.qs_va, lw.ple_key.sc_va, pf_x_f16_, pf_x_sc_, pf_ple_key_, 8192u, 2048u, (uint32_t) N, 0u };
+        QumaPrefillDenseArgs pv{ lw.ple_value.qs_va, lw.ple_value.sc_va, pf_x_f16_, pf_x_sc_, pf_ple_val_, 2048u, 2048u, (uint32_t) N, 0u };
+        QumaPleGateNormArgs pg{ pf_ple_key_, pf_ple_val_, pf_res_hc_, lw.ple_norm_key, lw.ple_norm_query,
+                                lw.ple_norm_conv, pf_ple_gated_, pf_ple_cin_, model_.hdr.rms_eps, (uint32_t) N };
+        QumaPleConvArgs pc{ pf_res_hc_, pf_ple_gated_, pf_ple_cin_, lw.ple_conv1d, d_ple_conv_, 0ULL, (uint32_t) N, 0u };
+        if (!emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qp) ||
+            !emit(direct, k_.dense_w4_g32_pf, nt_blks, 128u, 1u, 64u, 1u, 1u, pk) ||
+            !emit(direct, k_.dense_w4_g32_pf, nt_blks, 32u, 1u, 64u, 1u, 1u, pv) ||
+            !emit(direct, k_.ple_gate_norm, 4u, (uint32_t) N, 1u, 256u, 1u, 1u, pg) ||
+            !emit(direct, k_.ple_conv, 32u, 1u, 1u, 256u, 1u, 1u, pc) || !backend_->sync()) return false;
+        report_cmp("ple_key (dense_pf)", s_ple_key, read_pf(pf_ple_key_, (size_t) N * 8192), 8192);
+        report_cmp("ple_val (dense_pf)", s_ple_val, read_pf(pf_ple_val_, (size_t) N * 2048), 2048);
+        report_cmp("ple_conv (res_hc)",  s_hc_ple,  read_pf(pf_res_hc_,  (size_t) N * 8192), 8192);
+    }
+
+    // Attn HC
+    if (!enqueue_hc_mix_pf(direct, pf_res_hc_, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, N) || !backend_->sync()) return false;
+    report_cmp("attn.hc_norm (xn)",    s_axn,   read_pf(pf_xn_,         (size_t) N * 8192), 8192);
+    report_cmp("attn.hc_down (pf)",    s_adown, read_pf(pf_splitk_buf_, (size_t) N * 256),  256);
+    report_cmp("attn.hc_lo_red (inj)", s_ainj,  read_pf(pf_hc_inj_,     (size_t) N * 4),    4);
+    report_cmp("attn.hc_up (mixed)",   s_amix,  read_pf(pf_mixed_,      (size_t) N * 2048), 2048);
+
+    QumaQuantF16Args qa{ pf_mixed_, pf_x_f16_, pf_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
+    if (!emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qa)) return false;
+    if (!lw.is_full_attn) {
+        const int gi = gdn_idx_[L_bad];
+        QumaPrefillDenseArgs qkvz{ lw.gdn_qkvz.qs_va, lw.gdn_qkvz.sc_va, pf_x_f16_, pf_x_sc_, pf_qkvz_, 12288u, 2048u, (uint32_t) N, 0u };
+        QumaGdnBaFusedArgs ba{ lw.gdn_ba, pf_mixed_, lw.gdn_a, lw.gdn_dt_bias, pf_ba_, 2048u, (uint32_t) N };
+        QumaGdnConvArgs gc{ pf_qkvz_, lw.gdn_conv1d, d_gdn_conv_[gi], pf_conv_out_, 0ULL, 0ULL, (uint32_t) N, 1u, model_.hdr.rms_eps, 0u };
+        QumaGdnRecArgs  gr{ pf_conv_out_, pf_ba_, lw.gdn_a, lw.gdn_dt_bias, d_gdn_ssm_[gi], pf_attn_tmp_, 0ULL, 0ULL, model_.hdr.rms_eps, (uint32_t) N, 1u, 0u };
+        QumaGdnNormGatedArgs gn{ pf_attn_tmp_, pf_qkvz_, lw.gdn_norm, pf_attn_o_, model_.hdr.rms_eps, (uint32_t) N };
+        QumaQuantF16Args qo{ pf_attn_o_, pf_x_f16_, pf_x_sc_, 4096u, 32u, (uint32_t) N, 0u };
+        QumaPrefillDenseArgs go{ lw.gdn_out.qs_va, lw.gdn_out.sc_va, pf_x_f16_, pf_x_sc_, pf_block_out_, 2048u, 4096u, (uint32_t) N, 0u };
+        if (!emit(direct, k_.dense_w4_g32_pf, nt_blks, 192u, 1u, 64u, 1u, 1u, qkvz) ||
+            !emit(direct, k_.gdn_ba_fused, nt_blks, 64u, 1u, 64u, 1u, 1u, ba) ||
+            !emit(direct, k_.gdn_conv, 64u, 1u, 1u, 128u, 1u, 1u, gc) ||
+            !emit(direct, k_.gdn_rec_seq, 32u, 16u, 1u, 64u, 1u, 1u, gr) ||
+            !emit(direct, k_.gdn_norm_gated, 32u, (uint32_t) N, 1u, 128u, 1u, 1u, gn) ||
+            !emit(direct, k_.quant_f16_g32, 16u, (uint32_t) N, 1u, 256u, 1u, 1u, qo) ||
+            !emit(direct, k_.dense_w4_g32_pf, nt_blks, 32u, 1u, 64u, 1u, 1u, go) || !backend_->sync()) return false;
+        report_cmp("gdn.qkvz (dense_pf)",  s_qkvz, read_pf(pf_qkvz_,     (size_t) N * 12288), 12288);
+        report_cmp("gdn.ba (ba_fused)",    s_ba,   read_pf(pf_ba_,       (size_t) N * 64),    64);
+        report_cmp("gdn.conv_silu",        s_conv, read_pf(pf_conv_out_, (size_t) N * 8192),  8192);
+        report_cmp("gdn.rec_seq",          s_atmp, read_pf(pf_attn_tmp_, (size_t) N * 4096),  4096);
+        report_cmp("gdn.norm_gated",       s_ao,   read_pf(pf_attn_o_,   (size_t) N * 4096),  4096);
+        report_cmp("gdn.out (dense_pf)",   s_bo1,  read_pf(pf_block_out_,(size_t) N * 2048),  2048);
+    } else {
+        const int ai = attn_idx_[L_bad];
+        QumaPrefillDenseArgs qkv{ lw.attn_qkv.qs_va, lw.attn_qkv.sc_va, pf_x_f16_, pf_x_sc_, pf_qkvz_, 9216u, 2048u, (uint32_t) N, 0u };
+        QumaQsaPrepArgs qp{ pf_qkvz_, lw.attn_q_norm, lw.attn_k_norm, pf_pos_, d_kv_len_, pf_attn_tmp_,
+                            d_kv_k_[ai], d_kv_v_[ai], model_.hdr.rms_eps, model_.hdr.rope_theta, (uint32_t) N, 0u };
+        QumaQsaGqaArgs  gqa{ pf_attn_tmp_, pf_qkvz_, d_kv_k_[ai], d_kv_v_[ai], 0ULL, d_kv_len_, pf_attn_o_, (uint32_t) N, 0u };
+        QumaQuantF16Args qo{ pf_attn_o_, pf_x_f16_, pf_x_sc_, 4096u, 32u, (uint32_t) N, 0u };
+        QumaPrefillDenseArgs ao{ lw.attn_o.qs_va, lw.attn_o.sc_va, pf_x_f16_, pf_x_sc_, pf_block_out_, 2048u, 4096u, (uint32_t) N, 0u };
+        if (!emit(direct, k_.dense_w4_g32_pf, nt_blks, 144u, 1u, 64u, 1u, 1u, qkv) ||
+            !emit(direct, k_.qsa_prep_rope_kv, 18u, (uint32_t) N, 1u, 256u, 1u, 1u, qp) ||
+            !emit(direct, k_.qsa_fa2_pf, ((uint32_t) N + 1u) / 2u, 4u, 1u, 256u, 1u, 1u, gqa) ||
+            !emit(direct, k_.quant_f16_g32, 16u, (uint32_t) N, 1u, 256u, 1u, 1u, qo) ||
+            !emit(direct, k_.dense_w4_g32_pf, nt_blks, 32u, 1u, 64u, 1u, 1u, ao) || !backend_->sync()) return false;
+        report_cmp("qsa.qkv (dense_pf)",   s_qkvz, read_pf(pf_qkvz_,     (size_t) N * 9216), 9216);
+        report_cmp("qsa.prep_rope (q)",    s_atmp, read_pf(pf_attn_tmp_, (size_t) N * 4096), 4096);
+        report_cmp("qsa.fa2_pf (attn_o)",  s_ao,   read_pf(pf_attn_o_,   (size_t) N * 4096), 4096);
+        report_cmp("qsa.out (dense_pf)",   s_bo1,  read_pf(pf_block_out_,(size_t) N * 2048), 2048);
+    }
+
+    QumaHcPostArgs hp{ pf_res_hc_, pf_block_out_, pf_hc_inj_, (uint32_t) N, 0u };
+    if (!emit(direct, k_.hc_post, 8u, (uint32_t) N, 1u, 64u, 1u, 1u, hp) || !backend_->sync()) return false;
+    report_cmp("post_attn hc_post", s_hc_mid, read_pf(pf_res_hc_, (size_t) N * 8192), 8192);
+
+    // FFN HC
+    if (!enqueue_hc_mix_pf(direct, pf_res_hc_, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, N) || !backend_->sync()) return false;
+    report_cmp("ffn.hc_norm (xn)",    s_fxn,   read_pf(pf_xn_,         (size_t) N * 8192), 8192);
+    report_cmp("ffn.hc_down (pf)",    s_fdown, read_pf(pf_splitk_buf_, (size_t) N * 256),  256);
+    report_cmp("ffn.hc_lo_red (inj)", s_finj,  read_pf(pf_hc_inj_,     (size_t) N * 4),    4);
+    report_cmp("ffn.hc_up (mixed)",   s_fmix,  read_pf(pf_mixed_,      (size_t) N * 2048), 2048);
+
+    // Router + MoE + ShExp (step-by-step so Overlay 4 buffers are captured cleanly!)
+    QumaMatvecF16Args rmm{ lw.router, pf_mixed_, pf_router_l_, 256u, 2048u, (uint32_t) N, 1u };
+    QumaRouterTopKArgs rtk{ pf_router_l_, pf_ue_, pf_uo_, pf_uc_, pf_pt_, pf_pw_, pf_tpid_, pf_n_uniq_, (uint32_t) N, 1u };
+    if (!emit(direct, k_.matvec_f16_pf, nt_blks, 256u, 1u, 64u, 1u, 1u, rmm) ||
+        !emit(direct, k_.router_topk_dedup_pf, 1u, 1u, 1u, 256u, 1u, 1u, rtk) || !backend_->sync()) return false;
+    report_cmp("router (matvec_pf)", s_rlog, read_pf(pf_router_l_, (size_t) N * 256), 256);
+
+    int32_t n_uniq = 0;
+    std::vector<int32_t> ue(256), uo(256), uc(256), pt((size_t) N * 8), tpid((size_t) N * 8);
+    std::vector<float> pw((size_t) N * 8);
+    backend_->copy_d2h(&n_uniq, pf_n_uniq_, sizeof(int32_t));
+    backend_->copy_d2h(ue.data(), pf_ue_, 256 * sizeof(int32_t));
+    backend_->copy_d2h(uo.data(), pf_uo_, 256 * sizeof(int32_t));
+    backend_->copy_d2h(uc.data(), pf_uc_, 256 * sizeof(int32_t));
+    backend_->copy_d2h(pt.data(), pf_pt_, (size_t) N * 8 * sizeof(int32_t));
+    backend_->copy_d2h(tpid.data(), pf_tpid_, (size_t) N * 8 * sizeof(int32_t));
+    backend_->copy_d2h(pw.data(), pf_pw_, (size_t) N * 8 * sizeof(float));
+
+    int max_pcnt = 0, topk_id_mism = 0;
+    float topk_w_mx = 0.0f;
+    std::vector<int32_t> pid_exp((size_t) N * 8, -1), pid_poff((size_t) N * 8, -1), pid_pcnt((size_t) N * 8, -1);
+    for (int u = 0; u < std::min(n_uniq, 256); ++u) {
+        if (uc[u] > max_pcnt) max_pcnt = uc[u];
+        for (int p = 0; p < uc[u]; ++p) {
+            const int pid = uo[u] + p;
+            if (pid >= 0 && pid < N * 8) { pid_exp[pid] = ue[u]; pid_poff[pid] = uo[u]; pid_pcnt[pid] = uc[u]; }
+        }
+    }
+    for (int i = 0; i < N * 8; ++i) {
+        const int pid = tpid[i];
+        const int got_e = (pid >= 0 && pid < N * 8) ? pid_exp[pid] : -2;
+        const float got_w = (pid >= 0 && pid < N * 8) ? pw[pid] : -99.0f;
+        if (got_e != s_top_e[i]) ++topk_id_mism;
+        const float dw = std::fabs(got_w - s_top_w[i]);
+        if (dw > topk_w_mx) topk_w_mx = dw;
+    }
+    std::printf("  %-22s: n_uniq=%d max_pcnt=%d id_mismatches=%d w_max_diff=%.3e%s\n",
+                "router_topk_dedup_pf", n_uniq, max_pcnt, topk_id_mism, topk_w_mx,
+                (topk_id_mism > 0 || topk_w_mx > 1e-4f) ? "  <-- DIVERGED!" : "");
+
+    // MoE GU
+    if (lw.moe_gu.dtype == QUMA_W4A16_G64_SOA) {
+        QumaQuantF16Args qg{ pf_mixed_, pf_x_f16_, pf_x_sc_, 2048u, 64u, (uint32_t) N, 0u };
+        if (!emit(direct, k_.quant_f16_g64, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qg)) return false;
+    } else {
+        QumaFwhtQuantArgs fq{ pf_mixed_, d_signs_in_, pf_x_f16_, pf_x_sc_,
+                              moe_vp_for(lw.moe_gu.dtype, model_.hdr.moe_gu_vp_scale), 2048u, (uint32_t) N, 0u };
+        if (!emit(direct, k_.fwht256_quant, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, fq)) return false;
+    }
+    QumaMoeMatmulArgs mgu{ lw.moe_gu.base_va, pf_n_uniq_, pf_ue_, pf_uo_, pf_uc_, pf_pt_, 0ULL,
+                           pf_x_f16_, pf_x_sc_, pf_hmid_, lw.moe_gu.qs_bytes, lw.moe_gu.stride_bytes, 1024u, 2048u };
+    if (!emit(direct, moe_gu_kernel(lw.moe_gu.dtype, true), 8u, max_uniq, 1u, 128u, 1u, 1u, mgu) || !backend_->sync()) return false;
+    {
+        auto pf_hmid_raw = read_pf(pf_hmid_, (size_t) N * 8 * 512);
+        std::vector<float> pf_hmid_ord((size_t) N * 8 * 512, 0.0f);
+        float gu_mx = 0.0f; int gu_bt = 0, gu_bk = 0, gu_bpid = 0;
+        for (int t = 0; t < N; ++t) {
+            for (int k = 0; k < 8; ++k) {
+                const int pid = tpid[t * 8 + k];
+                if (pid >= 0 && pid < N * 8) {
+                    const float * src = pf_hmid_raw.data() + (size_t) pid * 512;
+                    std::memcpy(pf_hmid_ord.data() + ((size_t) t * 8 + k) * 512, src, 512 * sizeof(float));
+                    const float d = max_diff_vec(s_hmid.data() + ((size_t) t * 8 + k) * 512, src, 512);
+                    if (d > gu_mx || std::isnan(d)) { gu_mx = d; gu_bt = t; gu_bk = k; gu_bpid = pid; }
+                }
+            }
+        }
+        report_cmp("moe_gu_pf (hmid)", s_hmid, pf_hmid_ord, 8 * 512);
+        if (gu_mx > 1e-4f || std::isnan(gu_mx)) {
+            std::printf("    -> moe_gu_pf worst pair: t=%d k=%d pid=%d exp=%d poff=%d pcnt=%d slot_in_exp=%d dt=%u\n",
+                        gu_bt, gu_bk, gu_bpid, pid_exp[gu_bpid], pid_poff[gu_bpid], pid_pcnt[gu_bpid],
+                        gu_bpid - pid_poff[gu_bpid], lw.moe_gu.dtype);
+        }
+    }
+
+    // MoE DN
+    if (lw.moe_dn.dtype == QUMA_W4A16_G64_SOA) {
+        QumaQuantF16Args qd{ pf_hmid_, pf_x_f16_, pf_x_sc_, 512u, 64u, (uint32_t)(N * 8), 0u };
+        if (!emit(direct, k_.quant_f16_g64, 2u, (uint32_t)(N * 8), 1u, 256u, 1u, 1u, qd)) return false;
+    } else {
+        QumaFwhtQuantArgs fd{ pf_hmid_, d_signs_mid_, pf_x_f16_, pf_x_sc_,
+                              moe_vp_for(lw.moe_dn.dtype, model_.hdr.moe_dn_vp_scale), 512u, (uint32_t)(N * 8), 0u };
+        if (!emit(direct, k_.fwht256_quant, 2u, (uint32_t)(N * 8), 1u, 256u, 1u, 1u, fd)) return false;
+    }
+    QumaMoeMatmulArgs mdn{ lw.moe_dn.base_va, pf_n_uniq_, pf_ue_, pf_uo_, pf_uc_, pf_pt_, pf_pw_,
+                           pf_x_f16_, pf_x_sc_, pf_moe_pairs_, lw.moe_dn.qs_bytes, lw.moe_dn.stride_bytes, 2048u, 512u };
+    QumaMoeReduceDetArgs mred{ pf_moe_pairs_, pf_tpid_, pf_block_out_, (uint32_t) N, 0u };
+    if (!emit(direct, moe_dn_kernel(lw.moe_dn.dtype, true), 16u, max_uniq, 1u, 128u, 1u, 1u, mdn) ||
+        !emit(direct, k_.moe_reduce_det, 8u, (uint32_t) N, 1u, 64u, 1u, 1u, mred) || !backend_->sync()) return false;
+    {
+        auto pf_mp_raw = read_pf(pf_moe_pairs_, (size_t) N * 8 * 2048);
+        std::vector<float> pf_mp_ord((size_t) N * 8 * 2048, 0.0f);
+        float dn_mx = 0.0f; int dn_bt = 0, dn_bk = 0, dn_bpid = 0;
+        for (int t = 0; t < N; ++t) {
+            for (int k = 0; k < 8; ++k) {
+                const int pid = tpid[t * 8 + k];
+                if (pid >= 0 && pid < N * 8) {
+                    const float * src = pf_mp_raw.data() + (size_t) pid * 2048;
+                    std::memcpy(pf_mp_ord.data() + ((size_t) t * 8 + k) * 2048, src, 2048 * sizeof(float));
+                    const float d = max_diff_vec(s_mpair.data() + ((size_t) t * 8 + k) * 2048, src, 2048);
+                    if (d > dn_mx || std::isnan(d)) { dn_mx = d; dn_bt = t; dn_bk = k; dn_bpid = pid; }
+                }
+            }
+        }
+        report_cmp("moe_dn_pf (pairs)", s_mpair, pf_mp_ord, 8 * 2048);
+        if (dn_mx > 1e-4f || std::isnan(dn_mx)) {
+            std::printf("    -> moe_dn_pf worst pair: t=%d k=%d pid=%d exp=%d poff=%d pcnt=%d slot_in_exp=%d dt=%u\n",
+                        dn_bt, dn_bk, dn_bpid, pid_exp[dn_bpid], pid_poff[dn_bpid], pid_pcnt[dn_bpid],
+                        dn_bpid - pid_poff[dn_bpid], lw.moe_dn.dtype);
+        }
+    }
+    report_cmp("moe_reduce_det", s_bo2, read_pf(pf_block_out_, (size_t) N * 2048), 2048);
+
+    // SharedExp
+    QumaQuantF16Args qsh{ pf_mixed_, pf_x_f16_, pf_x_sc_, 2048u, 32u, (uint32_t) N, 0u };
+    QumaPrefillDenseArgs shgu{ lw.shexp_gu.qs_va, lw.shexp_gu.sc_va, pf_x_f16_, pf_x_sc_, pf_splitk_buf_, 1024u, 2048u, (uint32_t) N, 1u };
+    QumaShexpReduceArgs shrd{ pf_splitk_buf_, pf_x_f16_, pf_x_sc_, 1u, (uint32_t) N };
+    QumaPrefillDenseArgs shdn{ lw.shexp_dn.qs_va, lw.shexp_dn.sc_va, pf_x_f16_, pf_x_sc_, pf_shexp_o_, 2048u, 512u, (uint32_t) N, 0u };
+    QumaShexpGateHcPostArgs shpost{ pf_mixed_, lw.shexp_gate, pf_shexp_o_, pf_block_out_, pf_hc_inj_, pf_res_hc_, (uint32_t) N, 0u };
+    if (!emit(direct, k_.quant_f16_g32, 8u, (uint32_t) N, 1u, 256u, 1u, 1u, qsh) ||
+        !emit(direct, k_.dense_w4_g32_pf, nt_blks, 16u, 1u, 64u, 1u, 1u, shgu) ||
+        !emit(direct, k_.shexp_reduce_sk4, 2u, (uint32_t) N, 1u, 256u, 1u, 1u, shrd) ||
+        !emit(direct, k_.dense_w4_g32_pf, nt_blks, 32u, 1u, 64u, 1u, 1u, shdn) ||
+        !emit(direct, k_.shexp_gate_hc_post, 1u, (uint32_t) N, 1u, 256u, 1u, 1u, shpost) || !backend_->sync()) return false;
+    report_cmp("shexp.gu (dense_pf)", s_shgu,   read_pf(pf_splitk_buf_, (size_t) N * 1024), 1024);
+    report_cmp("shexp.dn (dense_pf)", s_sho,    read_pf(pf_shexp_o_,    (size_t) N * 2048), 2048);
+    report_cmp("shexp.gate_hc_post",  s_hc_end, read_pf(pf_res_hc_,     (size_t) N * 8192), 8192);
+    return true;
 }
 
 bool QumaEngine::verify_speculative_parity(const std::vector<int32_t> & prompt,

@@ -199,7 +199,7 @@ private:
     bool     last_step_is_mtp_ = false;
     int32_t  last_kv_pos_  = 0;
     uint32_t last_batch_n_ = 1;
-    int32_t  last_positions_[16]{};
+    int32_t  last_positions_[64]{};
     int32_t  last_df2_kv_pos_ = 0;
     uint32_t last_df2_v_      = 0;
     uint32_t last_df2_a_      = 0;
@@ -274,7 +274,7 @@ private:
             if (uint8_t * kp = resolve_va(a.kv_len_va, sizeof(int32_t))) {
                 std::memcpy(&last_kv_pos_, kp, sizeof(int32_t));
             }
-            last_batch_n_ = (a.N >= 1 && a.N <= 16) ? a.N : 1u;
+            last_batch_n_ = (a.N >= 1 && a.N <= 64) ? a.N : 1u;
             if (uint8_t * pp = resolve_va(a.pos_va, (size_t) last_batch_n_ * sizeof(int32_t))) {
                 std::memcpy(last_positions_, pp, (size_t) last_batch_n_ * sizeof(int32_t));
             } else {

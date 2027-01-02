@@ -47,6 +47,21 @@ typedef struct {
     uint32_t flags;      // bit 0: use SLC nontemporal weight load
 } QumaDenseW4Args;
 
+// Batch Prefill L2-Tiled W4A16_G32 / W8A16_G32 MatMul (N <= 64, no SLC, L2-reused weights!)
+//   Grid: ((N + 7) / 8, M / 64, 1), Block: (64, 1, 1)
+//   CP schedules blockIdx.x (t_blk = 8 toks) fastest -> all (N+7)/8 token tiles hit 1 MiB L2 on same m_blk!
+typedef struct {
+    uint64_t w_qs_va;    // [M/64][K/32][64] uvec4 (W4) or [M/64][K/32][2][64] uvec4 (W8)
+    uint64_t w_sc_va;    // [M/64][K/32][64] float16
+    uint64_t x_f16_va;   // [N, K] float16 (group-normalized)
+    uint64_t x_sc_va;    // [N, K/32] float32
+    uint64_t y_f32_va;   // [N, M] float32 output
+    uint32_t M;
+    uint32_t K;
+    uint32_t N;          // 1..64 (t0 = blockIdx.x * 8, handles full 8-tok tiles & partial tail)
+    uint32_t flags;      // bit 0: 16-group hierarchical FP32 acc (0-ULP parity w/ SK=16 hc_down & SK=4 shexp_gu)
+} QumaPrefillDenseArgs;
+
 // Narrow-M Split-K W4A16_G32_SOA (hc_down [256,8192] SK=16; shexp_gu [1024,2048] SK=4)
 //   Grid: (M / 64, SK, 1), Block: (64, 1, 1) for N=1 or (128, 1, 1) for N>=4
 //   Writes deterministic partial sums to part_va [SK, N, M] (reduced deterministically in Stage-2!)
@@ -163,25 +178,46 @@ typedef struct {
 // ============================================================================
 // 5. 30-Layer Gated DeltaNet (GDN) Linear Attention (Canonical HF [16,2] Order)
 // ============================================================================
+// Alg-4 Stage 1: Fused GDN beta/alpha [64, 2048] FP16 MatVec + sigmoid(b) + exp(softplus(a + dt_bias) * gdn_a)
+//   Writes ready-to-use ba_out[t, 0..31] = beta, ba_out[t, 32..63] = g_val (eliminates 15,360x downstream recompute!)
+//   Supports BOTH Decode/Verify (N=1..8) AND Batch Prefill (N<=64) with one kernel!
+//   Grid: ((N + 7) / 8, 64, 1), Block: (64, 1, 1) [blockIdx.x = t_blk, blockIdx.y = row 0..63]
+typedef struct {
+    uint64_t w_f16_va;       // [64, K] float16 row-major (rows 0..31 = b, 32..63 = a)
+    uint64_t x_f32_va;       // [N, K] float32 input (d_mixed)
+    uint64_t gdn_a_va;       // [32] float32 (-exp(A_log))
+    uint64_t dt_bias_va;     // [32] float32
+    uint64_t ba_out_va;      // [N, 64] float32 output ([0..31]=beta, [32..63]=g_val)
+    uint32_t K;              // 2048
+    uint32_t N;              // 1..64
+} QumaGdnBaFusedArgs;
+
+// Alg-4 Stage 2: 1-WG-per-Head Conv1D + SiLU + In-Place Q/K L2-Norm
+//   Grid: (64, 1, 1), Block: (128, 1, 1) [blockIdx.x = head 0..63, threadIdx.x = dim 0..127]
+//   head < 32 (Q 0..15, K 16..31): 8 B LDS + 1 barrier -> rsqrtf(sum_sq + 128.0f * rms_eps) in-place!
+//   head >= 32 (V 32..63): 0-Barrier direct SiLU write! Supports N=1..64 (parent_va==0) and tree verify (N<=8).
 typedef struct {
     uint64_t qkvz_va;        // [N, 12288]
     uint64_t conv_w_va;      // [8192, 4]
     uint64_t conv_state_va;  // [3, 8192]
-    uint64_t conv_out_va;    // [N, 8192] SiLU output
+    uint64_t conv_out_va;    // [N, 8192] SiLU output (Q[0..2047] & K[2048..4095] pre-L2-normalized!)
     uint64_t qkv_save_va;    // [N, 8192] raw pre-conv save (tree mode only, else 0)
     uint64_t parent_va;      // [N] int32 (0 for sequential)
     uint32_t N;
     uint32_t commit_state;   // 1 in sequential mode, 0 in tree verify
+    float    rms_eps;        // 1e-6f for in-place Q/K L2-norm
+    uint32_t _pad;
 } QumaGdnConvArgs;
 
-// Sequential OR Heavy-Light DFS Tree GDN Recurrence (kh = vh >> 1, 128B coalesced float4!)
-//   Grid: (32 V-heads, 16 col-blocks, 1), Block: (64, 1, 1) [1 Wave64] or (128, 1, 1)
-//   LDS (512B-aligned): 1.5 KiB (seq), 5.0 KiB (tree MAX_SLOTS=1, N<=6), 9.0 KiB (tree MAX_SLOTS=2, N=7..8)
+// Alg-4 Stage 3: 0-Barrier / 0-LDS Sequential OR Heavy-Light DFS Tree GDN Recurrence (kh = vh >> 1)
+//   Consumes pre-L2-normalized Q/K from conv_out_va and pre-activated (beta, g_val) from ba_va!
+//   Grid: (32 V-heads, 16 col-blocks, 1), Block: (64, 1, 1) [1 Wave64]
+//   LDS (512B-aligned): 0 B (seq, 0 barriers, works for N=1..64!), 4.0 KiB (tree s1, N<=6), 8.0 KiB (tree s2, N=7..8 -> 8w/SIMD!)
 typedef struct {
-    uint64_t conv_out_va;    // [N, 8192]
-    uint64_t ba_va;          // [N, 64]
-    uint64_t gdn_a_va;       // [32] (-exp(A_log))
-    uint64_t dt_bias_va;     // [32]
+    uint64_t conv_out_va;    // [N, 8192] (Q/K pre-L2-normalized by gdn_conv_silu!)
+    uint64_t ba_va;          // [N, 64]   (pre-activated [0..31]=beta, [32..63]=g_val from gdn_ba_fused!)
+    uint64_t gdn_a_va;       // [32] (unused when pre-activated; retained for ABI compatibility)
+    uint64_t dt_bias_va;     // [32] (unused when pre-activated; retained for ABI compatibility)
     uint64_t ssm_state_va;   // [32, 128, 128] FP32
     uint64_t out_va;         // [N, 4096]
     uint64_t dfs_ops_va;     // [32] int32 (0 in sequential mode)
@@ -415,38 +451,52 @@ typedef struct {
     uint32_t _pad;
 } QumaDf2ConvOutAddArgs;
 
-// Fused DFlash2 QK-Norm + 128-dim RoPE + KV cache write (draft mode OR inject mode)
+// Fused DFlash2 QK-Norm + 128-dim RoPE + Circular Ring / Transient Draft KV Write (Alg-6!)
 //   Grid: (is_inject ? 2 : 18, N, 1), Block: (128, 1, 1) [2 Wave64s]
+//   p = ((kv_imm >= 0) ? kv_imm : d_kv_ctx[0]) + tok (RoPE ALWAYS uses true absolute position p!)
+//   - is_inject == 0 && draft_k_va != 0: writes KV into transient draft_k/v[tok] (0 ring pollution!)
+//   - is_inject == 1 (or legacy draft_k_va == 0): writes KV into k_cache/v_cache[ring_mask ? (p & ring_mask) : p]
+//   - kv_imm == -1 works for BOTH draft graph AND single-doorbell decode1_df2 / prefill_chunk inject!
 typedef struct {
     uint64_t qkv_va;         // [N, stride] float32 (stride=2560 draft, 512 inject)
     uint64_t w_qn_va;        // [128] float32 (0 in inject mode)
     uint64_t w_kn_va;        // [128] float32
     uint64_t kv_ctx_va;      // [1] int32 GPU-resident cursor (used when kv_imm < 0)
     uint64_t q_out_va;       // [N, 16, 128] float32 (0 in inject mode)
-    uint64_t k_cache_va;     // [max_ctx, 2, 128] float16
-    uint64_t v_cache_va;     // [max_ctx, 2, 128] float16
+    uint64_t k_cache_va;     // [ring_size, 2, 128] float16 (2048 circular ring when ring_mask == 2047u)
+    uint64_t v_cache_va;     // [ring_size, 2, 128] float16
     uint32_t stride;         // 2560 or 512
     uint32_t k_off;          // 2048 or 0
     uint32_t v_off;          // 2304 or 256
-    int32_t  kv_imm;         // >= 0 in inject mode, -1 in draft graph mode
+    int32_t  kv_imm;         // >= 0 immediate cursor, -1 read GPU d_kv_ctx[0]
     float    rms_eps;
     float    rope_theta;
     uint32_t is_inject;      // 1 = KV-only inject, 0 = Q+KV draft
     uint32_t N;
+    uint64_t draft_k_va;     // [B, 2, 128] float16 transient draft K (0 = legacy linear in k_cache)
+    uint64_t draft_v_va;     // [B, 2, 128] float16 transient draft V (0 = legacy linear in v_cache)
+    uint32_t ring_mask;      // 2047u for 2048-slot circular ring (0u = legacy linear)
+    uint32_t _pad2;
 } QumaDf2QkRopeKvArgs;
 
 // Zero-LDS Wave64 DFlash2 Online-Softmax GQA Attention (16 Q / 2 KV, head_dim=128, 2 elems/lane)
 //   Grid: (4, B, 1), Block: (256, 1, 1) [4 Wave64s = 4 Q heads/WG]
+//   Reads context [kp_start .. kv_ctx) from k_cache/v_cache[ring_mask ? (kp & ring_mask) : kp]
+//   and draft block [kv_ctx .. kp_end) from draft_k/v[kp - kv_ctx] when draft_k_va != 0!
 typedef struct {
     uint64_t q_in_va;        // [B, 16, 128] float32
-    uint64_t k_cache_va;     // [max_ctx, 2, 128] float16
-    uint64_t v_cache_va;     // [max_ctx, 2, 128] float16
+    uint64_t k_cache_va;     // [ring_size, 2, 128] float16
+    uint64_t v_cache_va;     // [ring_size, 2, 128] float16
     uint64_t kv_ctx_va;      // [1] int32
     uint64_t out_va;         // [B, 2048] float32
     uint32_t B;
-    uint32_t swa;            // 2048 (0 = full)
+    uint32_t swa;            // 2048 (0 = full; clamped to ring_mask+1 when ring_mask != 0)
     uint32_t causal;         // 1 = causal, 0 = bidirectional block
     uint32_t _pad;
+    uint64_t draft_k_va;     // [B, 2, 128] float16 transient draft K (0 = legacy linear)
+    uint64_t draft_v_va;     // [B, 2, 128] float16 transient draft V (0 = legacy linear)
+    uint32_t ring_mask;      // 2047u for 2048-slot circular ring (0u = legacy linear)
+    uint32_t _pad2;
 } QumaDf2GqaArgs;
 
 // Fused DFlash2 SwiGLU over fused [B, 12288] gate+up -> optional FP32 out & optional G=32 FP16 quant [B, 6144]
@@ -481,6 +531,7 @@ typedef struct {
 #ifdef __cplusplus
 static_assert(sizeof(QumaQuantF16Args)        <= 128 && sizeof(QumaQuantF16Args)        % 8 == 0);
 static_assert(sizeof(QumaDenseW4Args)         <= 128 && sizeof(QumaDenseW4Args)         % 8 == 0);
+static_assert(sizeof(QumaPrefillDenseArgs)    <= 128 && sizeof(QumaPrefillDenseArgs)    % 8 == 0);
 static_assert(sizeof(QumaDenseSplitKArgs)     <= 128 && sizeof(QumaDenseSplitKArgs)     % 8 == 0);
 static_assert(sizeof(QumaMatvecF16Args)       <= 128 && sizeof(QumaMatvecF16Args)       % 8 == 0);
 static_assert(sizeof(QumaHcInitArgs)          <= 128 && sizeof(QumaHcInitArgs)          % 8 == 0);
@@ -490,6 +541,7 @@ static_assert(sizeof(QumaHcUpPreGatedArgs)    <= 128 && sizeof(QumaHcUpPreGatedA
 static_assert(sizeof(QumaHcPostArgs)          <= 128 && sizeof(QumaHcPostArgs)          % 8 == 0);
 static_assert(sizeof(QumaPleGateNormArgs)     <= 128 && sizeof(QumaPleGateNormArgs)     % 8 == 0);
 static_assert(sizeof(QumaPleConvArgs)         <= 128 && sizeof(QumaPleConvArgs)         % 8 == 0);
+static_assert(sizeof(QumaGdnBaFusedArgs)      <= 128 && sizeof(QumaGdnBaFusedArgs)      % 8 == 0);
 static_assert(sizeof(QumaGdnConvArgs)         <= 128 && sizeof(QumaGdnConvArgs)         % 8 == 0);
 static_assert(sizeof(QumaGdnRecArgs)          <= 128 && sizeof(QumaGdnRecArgs)          % 8 == 0);
 static_assert(sizeof(QumaGdnNormGatedArgs)    <= 128 && sizeof(QumaGdnNormGatedArgs)    % 8 == 0);
@@ -522,6 +574,7 @@ static_assert(sizeof(QumaDf2TopK16MergeArgs)  <= 128 && sizeof(QumaDf2TopK16Merg
 #define QUMA_K_QUANT_F16_G64          "k_quma_quant_f16_g64"
 #define QUMA_K_DENSE_W4_G32_FMT       "k_quma_dense_w4_g32_nt%d"   // nt1..nt8 (incl. nt3!)
 #define QUMA_K_DENSE_W8_G32_FMT       "k_quma_dense_w8_g32_nt%d"   // nt1..nt8 (DFlash2 W8A16_G32_SOA!)
+#define QUMA_K_LM4_G32_FMT            "k_quma_lm4_g32_nt%d"        // nt1..nt8 (Alg-3 LM4_i8 1 KiB half2 LDS!)
 #define QUMA_K_DENSE_W4_SPLITK_FMT    "k_quma_dense_w4_sk%d_nt%d"  // sk4/sk16
 #define QUMA_K_MATVEC_F16_SPLITK_FMT  "k_quma_matvec_f16_sk%d_nt%d"
 #define QUMA_K_HC_INIT                "k_quma_hc_init"
@@ -531,13 +584,14 @@ static_assert(sizeof(QumaDf2TopK16MergeArgs)  <= 128 && sizeof(QumaDf2TopK16Merg
 #define QUMA_K_HC_POST                "k_quma_hc_post"
 #define QUMA_K_PLE_GATE_NORM          "k_quma_ple_gate_norm"
 #define QUMA_K_PLE_CONV               "k_quma_ple_conv"
-#define QUMA_K_GDN_CONV               "k_quma_gdn_conv_silu"
-#define QUMA_K_GDN_REC_SEQ            "k_quma_gdn_rec_seq"
-#define QUMA_K_GDN_REC_TREE1          "k_quma_gdn_rec_tree_s1"
-#define QUMA_K_GDN_REC_TREE2          "k_quma_gdn_rec_tree_s2"
+#define QUMA_K_GDN_BA_FUSED           "k_quma_gdn_ba_fused"        // Alg-4 Stage 1 (N=1..64!)
+#define QUMA_K_GDN_CONV               "k_quma_gdn_conv_silu"       // Alg-4 Stage 2 (64,1,1)x(128,1,1) 1-WG/Head!
+#define QUMA_K_GDN_REC_SEQ            "k_quma_gdn_rec_seq"         // Alg-4 Stage 3 (0-Barrier, 0 B LDS, N=1..64!)
+#define QUMA_K_GDN_REC_TREE1          "k_quma_gdn_rec_tree_s1"     // Alg-4 Stage 3 (4 KiB LDS, N<=6)
+#define QUMA_K_GDN_REC_TREE2          "k_quma_gdn_rec_tree_s2"     // Alg-4 Stage 3 (8 KiB LDS, 8w/SIMD, N=7..8)
 #define QUMA_K_GDN_NORM_GATED         "k_quma_gdn_norm_gated"
 #define QUMA_K_GDN_CONV_COMMIT30      "k_quma_gdn_conv_commit_all30"
-#define QUMA_K_GDN_REC_COMMIT30       "k_quma_gdn_rec_commit_all30"
+#define QUMA_K_GDN_REC_COMMIT30       "k_quma_gdn_rec_commit_all30" // Alg-4 Stage 3 (0-Barrier, 0 B LDS!)
 #define QUMA_K_QSA_PREP_ROPE_KV       "k_quma_qsa_prep_rope_kv"
 #define QUMA_K_QSA_GQA_GATED          "k_quma_qsa_gqa_gated"
 #define QUMA_K_QSA_KV_COMPACT         "k_quma_qsa_kv_compact"
@@ -551,6 +605,10 @@ static_assert(sizeof(QumaDf2TopK16MergeArgs)  <= 128 && sizeof(QumaDf2TopK16Merg
 #define QUMA_K_MOE_DN_4A_EXACT        "k_quma_moe_dn_4a_exact_dedup"
 #define QUMA_K_MOE_GU_BASE5           "k_quma_moe_gu_base5_dedup"
 #define QUMA_K_MOE_DN_BASE5           "k_quma_moe_dn_base5_dedup"
+#define QUMA_K_MOE_GU_VQ4D_S8         "k_quma_moe_gu_vq4d_s8_dedup"   // Alg-1: Pos(128B) pcnt<=4 / Full(2KiB) pcnt>4
+#define QUMA_K_MOE_DN_VQ4D_S8         "k_quma_moe_dn_vq4d_s8_dedup"   // Alg-1: Pos(128B) pcnt<=4 / Full(2KiB) pcnt>4
+#define QUMA_K_MOE_GU_VQ4D_S10        "k_quma_moe_gu_vq4d_s10_dedup"  // Alg-1: Full(8KiB) all pcnt
+#define QUMA_K_MOE_DN_VQ4D_S10        "k_quma_moe_dn_vq4d_s10_dedup"  // Alg-1: Full(8KiB) pcnt<=4 / Pos(512B) pcnt>4
 #define QUMA_K_MOE_REDUCE_DET         "k_quma_moe_reduce_det"
 #define QUMA_K_SHEXP_REDUCE_SK4       "k_quma_shexp_reduce_sk4"
 #define QUMA_K_SHEXP_GATE_HC_POST     "k_quma_shexp_gate_hc_post"
@@ -566,6 +624,26 @@ static_assert(sizeof(QumaDf2TopK16MergeArgs)  <= 128 && sizeof(QumaDf2TopK16Merg
 #define QUMA_K_DF2_SWIGLU_QUANT_G32   "k_quma_df2_swiglu_quant_g32"
 #define QUMA_K_DF2_TOPK16_STAGE1      "k_quma_df2_topk16_stage1"
 #define QUMA_K_DF2_TOPK16_MERGE       "k_quma_df2_topk16_merge"
+
+// Alg-5: N <= 64 Batch Prefill 0-Spill Kernel Suite (L2-Tiled GEMM + Wave64 FA2 + Outer-Loop MoE)
+#define QUMA_K_DENSE_W4_G32_PREFILL     "k_quma_dense_w4_g32_prefill"      // QumaPrefillDenseArgs, Grid((N+7)/8, M/64, 1), Block(64,1,1)
+#define QUMA_K_DENSE_W8_G32_PREFILL     "k_quma_dense_w8_g32_prefill"      // QumaPrefillDenseArgs, Grid((N+7)/8, M/64, 1), Block(64,1,1)
+#define QUMA_K_MATVEC_F16_PREFILL       "k_quma_matvec_f16_prefill"        // QumaMatvecF16Args,    Grid((N+7)/8, M, 1),    Block(64,1,1)
+#define QUMA_K_HC_UP_PRE_PREFILL        "k_quma_hc_up_pre_prefill"         // QumaHcUpPreGatedArgs, Grid((N+7)/8, 32, 1),   Block(256,1,1)
+#define QUMA_K_ROUTER_TOPK_DEDUP_PREFILL "k_quma_router_topk_dedup_prefill"// QumaRouterTopKArgs,   Grid(1, 1, 1),          Block(256,1,1), N<=64
+#define QUMA_K_QSA_FA2_PREFILL          "k_quma_qsa_fa2_prefill"           // QumaQsaGqaArgs,       Grid((N+1)/2, 4, 1),    Block(256,1,1), causal
+#define QUMA_K_MOE_GU_W4G64_PREFILL     "k_quma_moe_gu_w4g64_prefill"      // QumaMoeMatmulArgs,    Grid(M/128, min(N*8,256), 1), Block(128,1,1)
+#define QUMA_K_MOE_DN_W4G64_PREFILL     "k_quma_moe_dn_w4g64_prefill"
+#define QUMA_K_MOE_GU_4ABM_PREFILL      "k_quma_moe_gu_4abm_prefill"
+#define QUMA_K_MOE_DN_4ABM_PREFILL      "k_quma_moe_dn_4abm_prefill"
+#define QUMA_K_MOE_GU_4A_EXACT_PREFILL  "k_quma_moe_gu_4a_exact_prefill"
+#define QUMA_K_MOE_DN_4A_EXACT_PREFILL  "k_quma_moe_dn_4a_exact_prefill"
+#define QUMA_K_MOE_GU_BASE5_PREFILL     "k_quma_moe_gu_base5_prefill"
+#define QUMA_K_MOE_DN_BASE5_PREFILL     "k_quma_moe_dn_base5_prefill"
+#define QUMA_K_MOE_GU_VQ4D_S8_PREFILL   "k_quma_moe_gu_vq4d_s8_prefill"
+#define QUMA_K_MOE_DN_VQ4D_S8_PREFILL   "k_quma_moe_dn_vq4d_s8_prefill"
+#define QUMA_K_MOE_GU_VQ4D_S10_PREFILL  "k_quma_moe_gu_vq4d_s10_prefill"
+#define QUMA_K_MOE_DN_VQ4D_S10_PREFILL  "k_quma_moe_dn_vq4d_s10_prefill"
 
 #ifdef __cplusplus
 }
