@@ -121,7 +121,7 @@ typedef enum QumaFinishReason {
 #define QUMA_CAP_PENALTIES      (1ULL << 8)
 
 /* Special QumaEngineConfig.device_id value: auto-select first AMD RDNA 3/3.5 (gfx11*)
- * HIP device (falling back to device 0 if none match). */
+ * or RDNA 2 Radeon 610M (gfx1036) HIP device (falling back to device 0 if none match). */
 #define QUMA_DEVICE_AUTO (-1)
 
 /* Engine creation flags (QumaEngineConfig.flags) */

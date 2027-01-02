@@ -38,6 +38,25 @@ struct Residual {
     }
 };
 
+// Multi-token HC post-combine residual store for M = 2048 output projections (gdn_out, attn_o).
+// Matches k_quma_hc_post_combine bit-for-bit and eliminates 40 launches + DRAM round-trips at N >= 2.
+struct ResidualNT {
+    float * streams;
+    const float * inject;
+
+    __device__ __forceinline__ void operator()(float *, size_t i, float x) const {
+        const size_t tok = i >> 11;
+        const size_t d   = i & 2047u;
+        float * rp       = streams + (tok << 13);
+        const float * ip = inject  + (tok << 2);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float w = 2.0f * quma_sigmoid(ip[c] * 0.25f);
+            rp[c * 2048 + d] += x * w;
+        }
+    }
+};
+
 // Both producers map one complete group of 32 consecutive values to one
 // wave. Only the HC result is also needed in float by the gates and router.
 template<bool KeepFloat>
@@ -49,6 +68,26 @@ struct PackG32 {
     __device__ __forceinline__ void operator()(float * dst, size_t i, float x) const {
         if constexpr (KeepFloat) dst[i] = x;
         quma_wave_quant_split4_g32(x, lo, hi, scales, i / 32, i % 32);
+    }
+};
+
+// Multi-token GroupMajor [Groups][gm_n] split-4 G32 packer fused into hc_up (Groups=64)
+// and gdn_norm_gated (Groups=128) on RDNA 2. Power-of-2 Groups avoids 64-bit division.
+template<bool KeepFloat, int Groups>
+struct PackG32GM {
+    static_assert((Groups & (Groups - 1)) == 0, "Groups must be a power of 2");
+    uint4  * lo;
+    uint4  * hi;
+    float2 * scales;
+    int      gm_n;
+
+    __device__ __forceinline__ void operator()(float * dst, size_t i, float x) const {
+        if constexpr (KeepFloat) dst[i] = x;
+        const size_t flat_g = i >> 5;
+        const size_t tok    = flat_g / Groups;
+        const size_t g      = flat_g % Groups;
+        const size_t dst_g  = g * (size_t) gm_n + tok;
+        quma_wave_quant_split4_g32(x, lo, hi, scales, dst_g, (int)(i & 31));
     }
 };
 
