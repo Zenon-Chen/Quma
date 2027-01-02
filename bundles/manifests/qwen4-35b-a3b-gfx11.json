@@ -8,6 +8,7 @@
   "target_hardware": {
     "vendor_id": "0x1002",
     "gfx_arches": [
+      "gfx1036",
       "gfx1103",
       "gfx1150",
       "gfx1151",
@@ -60,6 +61,7 @@
           "filename": "quma_engine.dll",
           "source_artifact": "engine/quma_engine.dll",
           "offload_arches": [
+            "gfx1036",
             "gfx1103",
             "gfx1150",
             "gfx1151",
@@ -200,6 +202,7 @@
       "moe_mode": "QUMA_MOE_MIXED_4A_VQ4DS10",
       "arch_specific": true,
       "arch_scope": [
+        "gfx1036",
         "gfx1103",
         "gfx1150",
         "gfx1151",

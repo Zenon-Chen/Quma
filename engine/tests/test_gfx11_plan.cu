@@ -264,7 +264,24 @@ static void check_wmma_n64(QumaGfx11Plan phoenix, QumaGfx11Plan high_cu, int m, 
 
 int main() {
     check_codes();
+    hipDeviceProp_t dp{};
+    check(hipGetDeviceProperties(&dp, 0));
+    const bool running_on_rdna2 = std::strncmp(dp.gcnArchName, "gfx103", 6) == 0;
+
     const auto base = QumaGfx11Plan::for_device("gfx1199");
+    const auto r610m = QumaGfx11Plan::for_device("gfx1036:xnack-");
+    assert(r610m.rdna2_610m && r610m.tuned_gfx11() && !r610m.use_wmma() && !r610m.high_cu && !base.rdna2_610m);
+    assert(QumaGfx11Plan::for_device("gfx1036").rdna2_610m);
+    assert(!QumaGfx11Plan::for_device("gfx10360").rdna2_610m);
+    assert(r610m.cache_forward(16, false) && r610m.cache_forward(64, false) && !r610m.cache_forward(16, true));
+    assert(!r610m.cache_forward(15, false) && r610m.fuse_decode(1, false) && !r610m.fuse_decode(1, true));
+    check_projection(base, r610m, 12288, 2048);
+    check_projection(base, r610m, 9216, 2048);
+    check_projection(base, r610m, 2048, 4096);
+    check_projection(base, r610m, 8192, 256);
+    check_gates(base, r610m);
+    check_moe_down(base, r610m);
+
     const auto phoenix = QumaGfx11Plan::for_device("gfx1103:xnack-");
     const auto halo = QumaGfx11Plan::for_device("gfx1151:xnack-");
     const auto krackan = QumaGfx11Plan::for_device("gfx1152");
@@ -282,8 +299,13 @@ int main() {
     check_projection(base, phoenix, 12288, 2048);
     check_projection(base, phoenix, 9216, 2048);
     check_projection(base, phoenix, 2048, 4096);
-    check_wmma_n64(phoenix, navi31, 2048, 4096);
-    check_wmma_n64(phoenix, navi31, 9216, 2048);
+    if (!running_on_rdna2) {
+        check_wmma_n64(phoenix, navi31, 2048, 4096);
+        check_wmma_n64(phoenix, navi31, 9216, 2048);
+    } else {
+        check_wmma_n64(r610m, r610m, 2048, 4096);
+        check_wmma_n64(r610m, r610m, 9216, 2048);
+    }
     check_moe_down(base, phoenix);
     const auto tuned = QumaGfx11Plan::for_device("gfx1150:xnack-");
     assert(tuned.strix_point && tuned.high_cu && !base.strix_point);
@@ -316,7 +338,7 @@ int main() {
         }
         check(hipMemcpy(logits, data.data(), data.size() * sizeof(float), hipMemcpyHostToDevice));
         for (int n : {1, 2, 5, 6, 8}) {
-            for (auto plan : {base, tuned, phoenix}) {
+            for (auto plan : {base, tuned, phoenix, r610m}) {
                 plan.argmax(nullptr, logits, v, n, ids, scores, scratch);
                 int32_t result[8];
                 float values[8];

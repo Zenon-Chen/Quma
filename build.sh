@@ -5,7 +5,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 rocm_path="${ROCM_PATH:-/opt/rocm}"
 output_dir="${1:-$root/engine/build-linux}"
-read -r -a architectures <<< "${QUMA_GPU_ARCHS:-gfx1103 gfx1150 gfx1151 gfx1152}"
+read -r -a architectures <<< "${QUMA_GPU_ARCHS:-gfx1036 gfx1103 gfx1150 gfx1151 gfx1152}"
 
 if [[ -n "${HIPCXX:-}" ]]; then
     compiler="$HIPCXX"

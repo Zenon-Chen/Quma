@@ -101,7 +101,7 @@ mod platform {
                         RemoveDllDirectory(cookie);
                     }
                     bail!(
-                    "LoadLibraryExW('{}') failed (Win32 error {}). Ensure AMD Adrenalin HIP 7 runtime is installed in System32 or pass --runtime-dir.",
+                    "LoadLibraryExW('{}') failed (Win32 error {}). Ensure matching AMD Adrenalin HIP 6/7 runtime is installed in System32 or pass --runtime-dir.",
                     clean_dll.display(),
                     err
                 );

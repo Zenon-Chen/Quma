@@ -1,7 +1,7 @@
 #pragma once
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Quma — Bare-Metal Static HIP Inference Format (.quma) for Qwen4-35B-A3B
-// Targets: AMD RDNA 3 / RDNA 3.5 APUs (gfx1103 / gfx1150 / gfx1151 / gfx1152)
+// Targets: AMD RDNA 2 / RDNA 3 / RDNA 3.5 APUs (gfx1036 / gfx1103 / gfx1150 / gfx1151 / gfx1152)
 #include <stdint.h>
 
 static constexpr uint64_t QUMA_MAGIC   = 0x003156344E455A51ULL; // "QZEN4V1\0" (kept for binary compatibility with published .quma weights)

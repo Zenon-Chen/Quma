@@ -54,10 +54,10 @@ struct QumaPleReader {
     std::atomic<bool> io_failed{false};
 
     // Non-blocking background prefetch state (reuses worker pool without spawning extra threads)
-    bool    prefetch_in_flight = false;
-    int     prefetch_n_miss    = 0;
-    MissReq prefetch_reqs[16];
-    uint8_t prefetch_bufs[16 * Q8_BYTES];
+    bool                 prefetch_in_flight = false;
+    int                  prefetch_n_miss    = 0;
+    std::vector<MissReq> prefetch_reqs;
+    std::vector<uint8_t> prefetch_bufs;
 
     QumaPleReader() {
         for (int i = 0; i < N_IO; ++i) h_io[i] = QUMA_INVALID_READ_HANDLE;
@@ -263,6 +263,8 @@ struct QumaPleReader {
         cache.resize(CACHE_SIZE * row_bytes);
         miss_reqs.resize(MAX_REQS);
         miss_bufs.resize((size_t) MAX_REQS * Q8_BYTES);
+        prefetch_reqs.resize(MAX_REQS);
+        prefetch_bufs.resize((size_t) MAX_REQS * Q8_BYTES);
         stop_pool = false;
         job_gen = 0;
         for (int i = 0; i < N_IO - 1; ++i) {
@@ -288,6 +290,8 @@ struct QumaPleReader {
         tags.clear();
         miss_reqs.clear();
         miss_bufs.clear();
+        prefetch_reqs.clear();
+        prefetch_bufs.clear();
         n_rows = 0;
         data_start = 0;
         file_size = 0;
@@ -299,16 +303,7 @@ struct QumaPleReader {
     }
 
     static inline void dequant_iq4nl_128(const uint8_t * blk_buf, float * dst) {
-        for (int b = 0; b < 4; ++b) {
-            const uint8_t * bp = blk_buf + b * 18;
-            uint16_t dh = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
-            float d = fp16_bits_to_f32(dh);
-            const uint8_t * qs = bp + 2;
-            for (int j = 0; j < 16; ++j) {
-                dst[b * 32 + j]      = d * (float) KVALUES_IQ4NL[qs[j] & 0x0F];
-                dst[b * 32 + 16 + j] = d * (float) KVALUES_IQ4NL[qs[j] >> 4];
-            }
-        }
+        quma_dequant_iq4nl_128(blk_buf, dst, KVALUES_IQ4NL);
     }
 
     inline void unpack(const uint8_t * src, float * dst) const {
@@ -332,7 +327,7 @@ struct QumaPleReader {
         prefetch_in_flight = false;
         if (!io_failed.load(std::memory_order_relaxed)) {
             for (int m = 0; m < prefetch_n_miss; ++m) {
-                const uint8_t * row_ptr = prefetch_bufs + (size_t) m * Q8_BYTES;
+                const uint8_t * row_ptr = prefetch_bufs.data() + (size_t) m * Q8_BYTES;
                 const size_t slot = slot_of(prefetch_reqs[m].row_id);
                 tags[slot] = prefetch_reqs[m].row_id;
                 std::memcpy(cache.data() + slot * row_bytes, row_ptr, row_bytes);
@@ -341,25 +336,33 @@ struct QumaPleReader {
         prefetch_n_miss = 0;
     }
 
-    // Launch anchor-token PLE misses asynchronously on the existing I/O worker pool
-    // so NVMe reads overlap both GPU draft execution and CPU selector evaluation.
-    void prefetch_one_async(const QumaHeader & hdr, int32_t tok, int32_t p2, int32_t p1) {
-        if (h_io[0] == QUMA_INVALID_READ_HANDLE) return;
+    // Launch sequential-batch PLE misses asynchronously on the existing I/O worker pool
+    // so NVMe reads overlap GPU execution (prefill chunk k+1 behind chunk k, or anchor behind draft).
+    void prefetch_batch_async(const QumaHeader & hdr, const int32_t * tokens, int N, int32_t p2, int32_t p1) {
+        if (h_io[0] == QUMA_INVALID_READ_HANDLE || !tokens || N <= 0) return;
+        if (N > MAX_BATCH_N) N = MAX_BATCH_N;
         wait_prefetch();
+        if ((int) prefetch_reqs.size() < MAX_REQS) return;
         const int64_t eos = (int64_t) hdr.ple_eos_id;
-        int32_t prev[2] = { p2, p1 };
-        uint64_t mixed = (uint64_t)(int64_t) tok * hdr.ple_multipliers[0];
-        bool cut = false;
+        int32_t seq_p2 = p2, seq_p1 = p1;
         int n_miss = 0;
-        for (int s = 1; s < 3; ++s) {
-            int32_t pt = cut ? -1 : prev[2 - s];
-            cut = cut || (pt < 0) || (pt == (int32_t) eos);
-            mixed ^= (uint64_t)(cut ? eos : (int64_t) pt) * hdr.ple_multipliers[s];
-            int base = (s - 1) * 8;
-            for (int g = 0; g < 8; ++g) {
-                uint64_t r = (uint64_t)(mixed % hdr.ple_vocab_sizes[base + g] + hdr.ple_offsets[base + g]);
-                if (tags[slot_of(r)] != r) {
-                    prefetch_reqs[n_miss++] = { base + g, r };
+        for (int t = 0; t < N; ++t) {
+            const int32_t tok = tokens[t];
+            const int32_t prev[2] = { seq_p2, seq_p1 };
+            seq_p2 = seq_p1;
+            seq_p1 = tok;
+            uint64_t mixed = (uint64_t)(int64_t) tok * hdr.ple_multipliers[0];
+            bool cut = false;
+            for (int s = 1; s < 3; ++s) {
+                int32_t pt = cut ? -1 : prev[2 - s];
+                cut = cut || (pt < 0) || (pt == (int32_t) eos);
+                mixed ^= (uint64_t)(cut ? eos : (int64_t) pt) * hdr.ple_multipliers[s];
+                const int base = (s - 1) * 8;
+                for (int g = 0; g < 8; ++g) {
+                    const uint64_t r = (uint64_t)(mixed % hdr.ple_vocab_sizes[base + g] + hdr.ple_offsets[base + g]);
+                    if (tags[slot_of(r)] != r) {
+                        prefetch_reqs[n_miss++] = { t * 16 + base + g, r };
+                    }
                 }
             }
         }
@@ -367,8 +370,8 @@ struct QumaPleReader {
         io_failed.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(mtx);
-            cur_misses = prefetch_reqs;
-            cur_bufs   = prefetch_bufs;
+            cur_misses = prefetch_reqs.data();
+            cur_bufs   = prefetch_bufs.data();
             cur_n_miss = n_miss;
             cur_next.store(0, std::memory_order_relaxed);
             active_workers = N_IO - 1;
@@ -377,6 +380,12 @@ struct QumaPleReader {
         prefetch_n_miss    = n_miss;
         prefetch_in_flight = true;
         cv_start.notify_all();
+    }
+
+    // Launch anchor-token PLE misses asynchronously on the existing I/O worker pool
+    // so NVMe reads overlap both GPU draft execution and CPU selector evaluation.
+    void prefetch_one_async(const QumaHeader & hdr, int32_t tok, int32_t p2, int32_t p1) {
+        prefetch_batch_async(hdr, &tok, 1, p2, p1);
     }
 
     void prefetch_one(const QumaHeader & hdr, int32_t tok, int32_t p2, int32_t p1) {

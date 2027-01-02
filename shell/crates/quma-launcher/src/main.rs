@@ -729,6 +729,21 @@ fn has_extracted_rocm_runtime(dir: &Path) -> bool {
         && dir.join("amd_comgr.dll").is_file()
 }
 
+/// Checks whether a locally built `quma_engine.dll` links against HIP 6 (`amdhip64_6.dll`)
+/// rather than HIP 7 (`amdhip64_7.dll`), allowing direct System32 loading on drivers that
+/// ship WHQL `amdhip64_6.dll` (e.g. Adrenalin 25.9.x on Windows 10/11).
+fn engine_imports_hip6_only(engine_path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(engine_path) else {
+        return false;
+    };
+    let contains_ascii_ci = |haystack: &[u8], needle: &[u8]| {
+        haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    contains_ascii_ci(&bytes, b"amdhip64_6.dll") && !contains_ascii_ci(&bytes, b"amdhip64_7.dll")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_install(
     catalog_path: &Path,
@@ -1268,10 +1283,16 @@ async fn cmd_serve(
         bail!("tokenizer file not found: {}", tokenizer_path.display());
     }
 
-    // P0-1: Auto-resolve extracted isolated runtime dir when System32 WHQL HIP 7 is unavailable
+    // P0-1: Auto-resolve extracted isolated runtime dir when System32 WHQL HIP 7 is unavailable.
+    // If the caller supplied a locally compiled HIP 6 engine DLL (`amdhip64_6.dll`) and System32
+    // provides `amdhip64_6.dll`, allow the System32 fast path directly.
+    let use_system32_hip6 =
+        report.system_runtime.amdhip64_6_dll.present && engine_imports_hip6_only(&engine_path);
     let resolved_runtime_dir: Option<PathBuf> = if let Some(rt) = runtime_dir_opt {
         Some(rt.to_path_buf())
-    } else if !report.system_runtime.system_hip7_ready {
+    } else if report.system_runtime.system_hip7_ready || use_system32_hip6 {
+        None
+    } else {
         let candidate = saved_cfg
             .as_ref()
             .and_then(|c| c.runtime_dir.clone())
@@ -1289,13 +1310,11 @@ async fn cmd_serve(
                     );
                 }
                 bail!(
-                    "System32 HIP 7 runtime is not available and no extracted fallback runtime was found under '{}'. Run `quma install`, pass --runtime-dir, or update AMD Adrenalin drivers.",
+                    "System32 HIP 7 runtime is not available and no extracted fallback runtime was found under '{}'. Run `quma install`, pass --runtime-dir, build a HIP 6 engine DLL against System32\\amdhip64_6.dll, or update AMD Adrenalin drivers.",
                     data_root.join("runtimes").display()
                 );
             }
         }
-    } else {
-        None
     };
 
     let server_exe = locate_server_bin(server_bin)?;
@@ -1800,6 +1819,16 @@ mod tests {
         let (_, _, _, diag5) =
             resolve_manifest_from_catalog(&catalog_path, &catalog, &r5, None).unwrap();
         assert_eq!(diag5.as_deref(), Some("GPU_UNSUPPORTED_PLANNED"));
+
+        // 6. Radeon 610M (0x1002:0x164E, gfx1036, 32G / 512M UMA = 16.06 GiB) -> resolves supported
+        let r6 = make_report(0x1002, 0x164E, "AMD Radeon(TM) 610M", 0.50, 15.56, 32.0, 31.22);
+        assert_eq!(r6.preflight.status, "READY");
+        let (prof6, bundle6, mpath6, diag6) =
+            resolve_manifest_from_catalog(&catalog_path, &catalog, &r6, None).unwrap();
+        assert_eq!(prof6.as_deref(), Some("amd-rdna3-35-apu-16g-combined"));
+        assert_eq!(bundle6.as_deref(), Some("qwen4-35b-a3b-gfx11-q8df2"));
+        assert!(mpath6.as_deref().map(|p| p.is_file()).unwrap_or(false));
+        assert!(diag6.is_none());
     }
 
     #[test]

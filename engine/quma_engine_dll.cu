@@ -221,6 +221,7 @@ struct QumaEngineCore {
     hipGraphExec_t graph_exec[17] = {};
     hipGraphExec_t prefill64_graph_exec = nullptr;
     hipGraphExec_t tree_graph_exec[17] = {};
+    hipGraphExec_t tree_graph_exec_s2[9] = {};
 
     float    * h_embd_pin       = nullptr;
     float    * h_ple_pin        = nullptr;
@@ -263,14 +264,21 @@ struct QumaEngineCore {
         int chosen_dev = requested_device_id;
         if (chosen_dev == QUMA_DEVICE_AUTO) {
             chosen_dev = 0;
+            int rdna2_dev = -1;
             for (int d = 0; d < dev_cnt; ++d) {
                 hipDeviceProp_t dp{};
-                if (hipGetDeviceProperties(&dp, d) == hipSuccess &&
-                    std::strncmp(dp.gcnArchName, "gfx11", 5) == 0) {
-                    chosen_dev = d;
-                    break;
+                if (hipGetDeviceProperties(&dp, d) == hipSuccess) {
+                    if (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0) {
+                        chosen_dev = d;
+                        rdna2_dev = -1;
+                        break;
+                    }
+                    if (rdna2_dev < 0 && std::strncmp(dp.gcnArchName, "gfx1036", 7) == 0) {
+                        rdna2_dev = d;
+                    }
                 }
             }
+            if (rdna2_dev >= 0) chosen_dev = rdna2_dev;
         } else if (chosen_dev < 0 || chosen_dev >= dev_cnt) {
             err_out = "Invalid HIP device_id";
             return QUMA_ERR_INVALID_ARG;
@@ -734,7 +742,7 @@ struct QumaEngineCore {
         }
         if (tok_embd_mmap) {
             const uint16_t * row_f16 = tok_embd_mmap + (size_t) tok * 2048ULL;
-            for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
+            quma_unpack_f16_to_f32(row_f16, dst_2048, 2048);
         } else if (fp_model) {
             uint16_t row_f16[2048];
             quma_file_seek(fp_model, (int64_t)(tok_embd_file_off + (uint64_t) tok * 2048ULL * 2ULL), SEEK_SET);
@@ -742,10 +750,26 @@ struct QumaEngineCore {
                 std::memset(dst_2048, 0, 2048 * sizeof(float));
                 return;
             }
-            for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
+            quma_unpack_f16_to_f32(row_f16, dst_2048, 2048);
         } else {
             std::memset(dst_2048, 0, 2048 * sizeof(float));
         }
+    }
+
+    inline void prefetch_tok_embd_rows(const int32_t * tokens, int N) const {
+        if (!tok_embd_mmap || !tokens || N <= 0) return;
+        QumaVMemRange vmem[64];
+        size_t nv = 0;
+        const int n = (N < 64) ? N : 64;
+        for (int t = 0; t < n; ++t) {
+            const int32_t tok = tokens[t];
+            if (tok >= 0 && (uint32_t) tok < hdr.vocab_size) {
+                vmem[nv].addr = const_cast<uint16_t *>(tok_embd_mmap + (size_t) tok * 2048ULL);
+                vmem[nv].len  = 2048ULL * sizeof(uint16_t);
+                ++nv;
+            }
+        }
+        quma_prefetch_vmem(vmem, nv);
     }
 
     QumaStatus verify_tree(const QumaDraftTree & tree, int32_t * out_top1, std::string & err_out) {
@@ -753,14 +777,15 @@ struct QumaEngineCore {
         if (N < 1 || N > 8) { err_out = "verify_tree: N out of [1..8]"; return QUMA_ERR_INTERNAL; }
         if (kv_len + N > max_ctx) { err_out = "verify_tree: KV overflow"; return QUMA_ERR_CONTEXT_OVERFLOW; }
 
+        prefetch_tok_embd_rows(tree.tokens, N);
+        if (!ple_reader.read_batch_ple(hdr, tree.tokens, N, last_tok[0], last_tok[1], h_ple_pin, tree.parent)) {
+            err_out = "PLE: row read failed"; return QUMA_ERR_IO;
+        }
         for (int t = 0; t < N; ++t) {
             h_pos_pin[t]   = kv_len + tree.depth[t];
             h_par_pin[t]   = tree.parent[t];
             h_tmask_pin[t] = tree.mask[t];
             read_tok_embd_row(tree.tokens[t], h_embd_pin + (size_t) t * 2048);
-        }
-        if (!ple_reader.read_batch_ple(hdr, tree.tokens, N, last_tok[0], last_tok[1], h_ple_pin, tree.parent)) {
-            err_out = "PLE: row read failed"; return QUMA_ERR_IO;
         }
 
         h_kv_pin[0] = kv_len;
@@ -777,19 +802,27 @@ struct QumaEngineCore {
         if ((e = hipMemcpyAsync(d_dfs_n_ops, h_dfs_pin + 32, 4,                  hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify dfsn", err_out);
         if ((e = hipMemcpyAsync(d_kv_len,    h_kv_pin,    4,                     hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify kvlen", err_out);
 
+        const bool two_slot = (tree.max_stack_used >= 2);
+        const bool need_full_logits = (out_top1 == nullptr);
+        const bool split_tree_graph = use_graph && plan.rdna2_610m;
         if (use_graph) {
-            if (tree_graph_exec[N] == nullptr) {
+            hipGraphExec_t & tg = two_slot ? tree_graph_exec_s2[N] : tree_graph_exec[N];
+            if (tg == nullptr) {
                 hipGraph_t g = nullptr;
                 if ((e = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal)) != hipSuccess) return quma_hip_err(e, "begin cap tree", err_out);
-                quma_gfx11::enqueue_40L_body(*this, N, true, true);
+                if (split_tree_graph) quma_gfx11::enqueue_40L_layers(*this, N, true, two_slot ? 2 : 1);
+                else                  quma_gfx11::enqueue_40L_body(*this, N, true, true, two_slot ? 2 : 1);
                 if ((e = hipStreamEndCapture(stream, &g)) != hipSuccess) return quma_hip_err(e, "end cap tree", err_out);
-                e = hipGraphInstantiate(&tree_graph_exec[N], g, nullptr, nullptr, 0);
+                e = hipGraphInstantiate(&tg, g, nullptr, nullptr, 0);
                 (void) hipGraphDestroy(g);
                 if (e != hipSuccess) return quma_hip_err(e, "inst tree graph", err_out);
             }
-            if ((e = hipGraphLaunch(tree_graph_exec[N], stream)) != hipSuccess) return quma_hip_err(e, "launch tree graph", err_out);
+            if ((e = hipGraphLaunch(tg, stream)) != hipSuccess) return quma_hip_err(e, "launch tree graph", err_out);
+            if (split_tree_graph) {
+                quma_gfx11::enqueue_head_logits(*this, N, true, need_full_logits, !need_full_logits);
+            }
         } else {
-            quma_gfx11::enqueue_40L_body(*this, N, true, true);
+            quma_gfx11::enqueue_40L_body(*this, N, true, true, two_slot ? 2 : 1, need_full_logits, !need_full_logits);
         }
 
         if ((e = hipPeekAtLastError()) != hipSuccess) return quma_hip_err(e, "verify kernel launch", err_out);
@@ -982,16 +1015,18 @@ struct QumaEngineCore {
     QumaStatus forward_batch(const int32_t * tokens, int N, bool compute_logits,
                              int32_t * out_top1, float * out_logits_last,
                              bool allow_graph, std::string & err_out,
-                             quma_gfx11::GdnUpdates * updates = nullptr) {
+                             quma_gfx11::GdnUpdates * updates = nullptr,
+                             const int32_t * next_tokens = nullptr, int next_n = 0) {
         if (N < 1 || N > max_n) { err_out = "forward_batch: N out of [1..max_n]"; return QUMA_ERR_INTERNAL; }
         if (kv_len + N > max_ctx) { err_out = "forward_batch: KV overflow"; return QUMA_ERR_CONTEXT_OVERFLOW; }
 
+        prefetch_tok_embd_rows(tokens, N);
+        if (!ple_reader.read_batch_ple(hdr, tokens, N, last_tok[0], last_tok[1], h_ple_pin)) {
+            err_out = "PLE: row read failed"; return QUMA_ERR_IO;
+        }
         for (int t = 0; t < N; ++t) {
             h_pos_pin[t] = kv_len + t;
             read_tok_embd_row(tokens[t], h_embd_pin + (size_t) t * 2048);
-        }
-        if (!ple_reader.read_batch_ple(hdr, tokens, N, last_tok[0], last_tok[1], h_ple_pin)) {
-            err_out = "PLE: row read failed"; return QUMA_ERR_IO;
         }
 
         h_kv_pin[0] = kv_len;
@@ -1002,10 +1037,11 @@ struct QumaEngineCore {
         if ((e = hipMemcpyAsync(d_pos,     h_pos_pin,  (size_t) N * 4,        hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd pos", err_out);
         if ((e = hipMemcpyAsync(d_kv_len, h_kv_pin, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd kvlen", err_out);
 
+        const bool split_prefill_graph = use_graph && plan.rdna2_610m && compute_logits && (N == 16 || N == 64);
         hipGraphExec_t * g_slot = (N <= 16) ? &graph_exec[N]
-                                : (N == 64 && !compute_logits) ? &prefill64_graph_exec : nullptr;
-        bool can_use_graph = use_graph && allow_graph && (g_slot != nullptr) && plan.cache_forward(N, compute_logits);
-        if (can_use_graph && !compute_logits && *g_slot == nullptr) {
+                                : (N == 64 && (!compute_logits || split_prefill_graph)) ? &prefill64_graph_exec : nullptr;
+        bool can_use_graph = split_prefill_graph || (use_graph && allow_graph && (g_slot != nullptr) && plan.cache_forward(N, compute_logits));
+        if (can_use_graph && !compute_logits && *g_slot == nullptr && !plan.rdna2_610m) {
             size_t fb = 0, tb = 0;
             if (hipMemGetInfo(&fb, &tb) != hipSuccess || fb < 256ULL * 1024 * 1024) {
                 can_use_graph = false;
@@ -1015,13 +1051,15 @@ struct QumaEngineCore {
             if (*g_slot == nullptr) {
                 hipGraph_t g = nullptr;
                 if ((e = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal)) != hipSuccess) return quma_hip_err(e, "begin cap", err_out);
-                quma_gfx11::enqueue_40L_body(*this, N, compute_logits, false);
+                if (split_prefill_graph) quma_gfx11::enqueue_40L_layers(*this, N, false);
+                else                     quma_gfx11::enqueue_40L_body(*this, N, compute_logits, false);
                 if ((e = hipStreamEndCapture(stream, &g)) != hipSuccess) return quma_hip_err(e, "end cap", err_out);
                 e = hipGraphInstantiate(g_slot, g, nullptr, nullptr, 0);
                 (void) hipGraphDestroy(g);
                 if (e != hipSuccess) return quma_hip_err(e, "inst graph", err_out);
             }
             if ((e = hipGraphLaunch(*g_slot, stream)) != hipSuccess) return quma_hip_err(e, "graph launch", err_out);
+            if (split_prefill_graph) quma_gfx11::enqueue_head_logits(*this, N, false);
         } else {
             quma_gfx11::enqueue_40L_body(*this, N, compute_logits, false);
         }
@@ -1037,6 +1075,13 @@ struct QumaEngineCore {
                 if ((e = hipMemcpyAsync(out_logits_last, d_logits + loff, (size_t) hdr.vocab_size * 4, hipMemcpyDeviceToHost, stream)) != hipSuccess)
                     return quma_hip_err(e, "fwd logits", err_out);
             }
+        }
+        if (next_tokens && next_n > 0) {
+            (void) hipStreamQuery(stream);
+            prefetch_tok_embd_rows(next_tokens, next_n);
+            const int32_t next_p2 = (N >= 2) ? tokens[N - 2] : last_tok[1];
+            const int32_t next_p1 = tokens[N - 1];
+            ple_reader.prefetch_batch_async(hdr, next_tokens, next_n, next_p2, next_p1);
         }
         const bool defer_sync = compute_logits && (out_top1 == nullptr) && (out_logits_last == nullptr);
         if (!defer_sync) {
@@ -1057,6 +1102,9 @@ struct QumaEngineCore {
         for (int i = 0; i <= 16; ++i) {
             if (graph_exec[i])      { (void) hipGraphExecDestroy(graph_exec[i]);      graph_exec[i] = nullptr; }
             if (tree_graph_exec[i]) { (void) hipGraphExecDestroy(tree_graph_exec[i]); tree_graph_exec[i] = nullptr; }
+        }
+        for (int i = 0; i <= 8; ++i) {
+            if (tree_graph_exec_s2[i]) { (void) hipGraphExecDestroy(tree_graph_exec_s2[i]); tree_graph_exec_s2[i] = nullptr; }
         }
         if (prefill64_graph_exec) { (void) hipGraphExecDestroy(prefill64_graph_exec); prefill64_graph_exec = nullptr; }
         if (h_embd_pin)       { (void) hipHostFree(h_embd_pin);       h_embd_pin = nullptr; }
@@ -1101,6 +1149,8 @@ struct QumaEngineOpaque {
     int32_t draft_n         = 8;
     int32_t draft_vocab_opt = 0;
     int32_t cur_draft_vocab = 98304;
+    int32_t mid_vocab_hits  = 0;
+    int32_t hi_vocab_hits   = 0;
     float   tree_temp       = 2.0f;
 
     std::vector<int32_t>                   committed_tokens;
@@ -1121,11 +1171,20 @@ struct QumaEngineOpaque {
         return std::min((int32_t) eng.hdr.vocab_size, 98304);
     }
 
-    int32_t choose_vocab_for(int32_t cur_v, int32_t tk) const {
+    int32_t choose_vocab_for(int32_t cur_v, int32_t tk) {
         if (draft_vocab_opt > 0) return std::min((int32_t) eng.hdr.vocab_size, (draft_vocab_opt + 31) & ~31);
         if (tk >= 248000 || tk < 0) return cur_v;
-        if (tk >= 163840) return (int32_t) eng.hdr.vocab_size;
-        if (tk >= 98304 && cur_v < 163840) return std::min((int32_t) eng.hdr.vocab_size, 163840);
+        if (tk >= 163840) {
+            ++hi_vocab_hits;
+            ++mid_vocab_hits;
+            if (hi_vocab_hits >= 4) return (int32_t) eng.hdr.vocab_size;
+            if (mid_vocab_hits >= 2 && cur_v < 163840) return std::min((int32_t) eng.hdr.vocab_size, 163840);
+            return cur_v;
+        }
+        if (tk >= 98304) {
+            ++mid_vocab_hits;
+            if (mid_vocab_hits >= 2 && cur_v < 163840) return std::min((int32_t) eng.hdr.vocab_size, 163840);
+        }
         return cur_v;
     }
 
@@ -1138,6 +1197,8 @@ struct QumaEngineOpaque {
         if (has_draft) {
             df2.reset();
             cur_draft_vocab = initial_draft_vocab();
+            mid_vocab_hits  = 0;
+            hi_vocab_hits   = 0;
         }
         state_dirty = true;
         cached_committed_len.store(0, std::memory_order_release);
@@ -1159,6 +1220,8 @@ struct QumaEngineOpaque {
         if (has_draft) {
             df2.reset();
             cur_draft_vocab = initial_draft_vocab();
+            mid_vocab_hits  = 0;
+            hi_vocab_hits   = 0;
         }
         committed_tokens.clear();
         state_dirty = false;
@@ -1359,7 +1422,7 @@ QUMA_API QumaStatus QUMA_CALL quma_engine_create(
         }
 
         if (config->draft_path && config->draft_path[0] && config->spec_mode != QUMA_SPEC_DISABLED) {
-            st = eng->df2.init(config->draft_path, ctx_len, (int) eng->eng.hdr.vocab_size, eng->logger, err);
+            st = eng->df2.init(config->draft_path, ctx_len, (int) eng->eng.hdr.vocab_size, eng->logger, err, eng->eng.plan.rdna2_610m);
             if (st != QUMA_OK) {
                 eng->logger.logf(QUMA_LOG_ERROR, "[Quma] %s", err.c_str());
                 set_error_tls(err);
@@ -1797,13 +1860,15 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                 }
                 const int n = std::min(64, n_prompt - off);
                 const bool is_last = (off + n == n_prompt);
+                const int next_n = is_last ? 0 : std::min(64, n_prompt - (off + n));
                 const bool want_logits = is_last && (gp.max_new_tokens > 0);
                 int32_t top1[64] = {};
                 status = engine->eng.forward_batch(
                     prompt_ids + off, n, want_logits,
                     (want_logits && is_greedy) ? top1 : nullptr,
                     nullptr,
-                    !is_last, err);
+                    !is_last, err, nullptr,
+                    next_n > 0 ? (prompt_ids + off + n) : nullptr, next_n);
                 if (status != QUMA_OK) return fail_midflight(status, err);
 
                 if (want_logits) {
@@ -1903,15 +1968,16 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
 
             if (use_draft) {
                 // Alg-6 Zero-KV-Hole Adaptive N=1 Bypass (device-calibrated breakeven threshold!)
+                const bool is_rdna2   = engine->eng.plan.rdna2_610m;
                 float bypass_ema      = 0.0f;
-                float bypass_thresh   = (engine->eng.gpu_cu_count >= 32) ? 2.55f : 1.95f;
+                float bypass_thresh   = is_rdna2 ? 1.50f : ((engine->eng.gpu_cu_count >= 32) ? 2.55f : 1.95f);
                 float ema_spec_ms     = 0.0f;
                 float ema_b1_ms       = 0.0f;
                 int   bypass_spec_cnt = 0;
                 int   bypass_reprobe  = 0;
-                constexpr int   BYPASS_WARMUP  = 4;
-                constexpr int   BYPASS_STEPS   = 16;
-                constexpr int   BYPASS_REPROBE = 2;
+                const int BYPASS_WARMUP  = is_rdna2 ? 8 : 4;
+                const int BYPASS_STEPS   = is_rdna2 ? 8 : 16;
+                constexpr int BYPASS_REPROBE = 2;
 
                 while (st_out.n_generated < gp.max_new_tokens) {
                     if (engine->cancel_flag.load(std::memory_order_acquire)) {
@@ -2091,13 +2157,16 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                                 std::chrono::steady_clock::now() - t_spec_r0).count();
                             ema_spec_ms = (ema_spec_ms == 0.0f) ? r_ms : (ema_spec_ms * 0.75f + r_ms * 0.25f);
                             if (ema_b1_ms > 0.0f) {
-                                bypass_thresh = std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
+                                bypass_thresh = is_rdna2
+                                    ? std::min(2.20f, std::max(1.45f, 0.85f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))))
+                                    : std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
                             }
                         }
                         bypass_spec_cnt++;
                         bypass_ema = (bypass_spec_cnt == 1)
                             ? (float) n_acc
-                            : (bypass_ema * 0.75f + (float) n_acc * 0.25f);
+                            : (is_rdna2 ? (bypass_ema * 0.85f + (float) n_acc * 0.15f)
+                                        : (bypass_ema * 0.75f + (float) n_acc * 0.25f));
                         if (bypass_reprobe > 0) --bypass_reprobe;
                     }
                     if (!stop_loop) {
@@ -2177,7 +2246,9 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                                     std::chrono::steady_clock::now() - t_b1_0).count() / burst_steps);
                                 ema_b1_ms = (ema_b1_ms == 0.0f) ? step_ms : (ema_b1_ms * 0.5f + step_ms * 0.5f);
                                 if (ema_spec_ms > 0.0f) {
-                                    bypass_thresh = std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
+                                    bypass_thresh = is_rdna2
+                                        ? std::min(2.20f, std::max(1.45f, 0.85f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))))
+                                        : std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
                                 }
                             }
                             if (burst_stopped) break;
@@ -2217,7 +2288,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
                     }
 
                     if (engine->has_draft) {
-                        status = engine->eng.plan.strix_point
+                        status = (engine->eng.plan.strix_point || engine->eng.plan.rdna2_610m)
                             ? engine->df2.append_target_features(engine->eng.stream, engine->eng.d_tap_feats,
                                                                   pending_taps, err)
                             : engine->df2.inject_features(engine->eng.stream, engine->eng.d_tap_feats,

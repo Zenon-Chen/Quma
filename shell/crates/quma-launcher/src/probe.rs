@@ -139,6 +139,14 @@ fn classify_amd_description_fallback(description: &str) -> Option<QumaArchMatch>
         match_confidence: "name_fallback".to_string(),
     };
 
+    if has("610M") {
+        return Some(mk(
+            "gfx1036",
+            "AMD RDNA 2 APU (Adapter Name Fallback - Radeon 610M, 2 CU)",
+            "hip_gfx11",
+            "supported",
+        ));
+    }
     if has("780M") || has("760M") || has("740M") {
         return Some(mk(
             "gfx1103",
@@ -200,6 +208,28 @@ pub fn classify_gpu_with_description(
 
     match vendor_id {
         0x1002 => match device_id {
+            // Supported AMD RDNA 2 APUs (gfx1036, 2 CU, Wave32 — shares gfx11 .quma weights)
+            0x164E => mk(
+                "gfx1036",
+                "AMD RDNA 2 APU (Raphael / Dragon Range - Ryzen 7000 / 7045HX Radeon 610M)",
+                "hip_gfx11",
+                "supported",
+                "exact_pci_id",
+            ),
+            0x13C0 => mk(
+                "gfx1036",
+                "AMD RDNA 2 APU (Granite Ridge - Ryzen 9000 Radeon 610M)",
+                "hip_gfx11",
+                "supported",
+                "exact_pci_id",
+            ),
+            0x1506 => mk(
+                "gfx1036",
+                "AMD RDNA 2 APU (Mendocino - Ryzen 7020 Radeon 610M)",
+                "hip_gfx11",
+                "supported",
+                "exact_pci_id",
+            ),
             // Supported AMD RDNA 3 APUs (gfx1103) — cross-verified against Adrenalin U0206916.INF
             0x15BF => mk(
                 "gfx1103",
@@ -401,6 +431,13 @@ pub fn evaluate_preflight(
             ));
         }
 
+        if g.quma_arch.arch_id == "gfx1036" {
+            diagnostics.push(
+                "[RDNA2_610M_NOTE] Detected AMD Radeon 610M (RDNA 2, gfx1036, 2 CU): reuses standard gfx11 .quma weights without repacking; requires a gfx1036-enabled quma_engine.dll built via build.bat (2 CU throughput will be lower than 12-CU 780M). / 检测到 AMD Radeon 610M（RDNA 2, gfx1036, 2 CU）：可直接复用标准 gfx11 .quma 权重，需使用包含 gfx1036 目标编译的 quma_engine.dll。"
+                    .into(),
+            );
+        }
+
         match g.quma_arch.support_status.as_str() {
             "supported" => {
                 // Gate on combined WDDM GPU-accessible memory (Dedicated + Shared) >= 11.0 GiB (binary).
@@ -503,6 +540,11 @@ pub fn evaluate_preflight(
                 diagnostics.push(format!(
                     "[VCREDIST_MISSING] System32\\amdhip64_7.dll + amd_comgr_3.dll ARE present (Adrenalin HIP 7 installed), but failed to load because VC++ 2015-2022 Redistributable (msvcp140.dll / vcruntime140.dll / vcruntime140_1.dll) is missing. Install {} (0 MiB ROCm download needed once VC++ CRT is installed). / 系统已安装 Adrenalin HIP 7 驱动，但缺少 VC++ 运行库导致加载失败，请安装 {}。",
                     VCREDIST_DOWNLOAD_URL, VCREDIST_DOWNLOAD_URL
+                ));
+            } else if runtime.amdhip64_6_dll.present {
+                diagnostics.push(format!(
+                    "[HIP_DRIVER_TOO_OLD] System32 has HIP 6 runtime (amdhip64_6.dll v{}) instead of HIP 7 (amdhip64_7.dll + amd_comgr_3.dll): a locally compiled HIP 6 engine DLL can use System32 directly, while HIP 7 release DLLs require the 47.5 MiB TheRock fallback runtime or a newer Adrenalin driver. / 系统已内置 HIP 6 运行时（amdhip64_6.dll），本地用 HIP SDK 6.x 编译的引擎可直接运行；HIP 7 发布版 DLL 则需 47.5 MiB 隔离运行时或升级驱动。",
+                    runtime.amdhip64_6_dll.version
                 ));
             } else {
                 diagnostics.push(
@@ -1255,6 +1297,12 @@ mod tests {
 
     #[test]
     fn test_pci_arch_mapping_all_targets() {
+        assert_eq!(classify_gpu(0x1002, 0x164E).arch_id, "gfx1036");
+        assert_eq!(classify_gpu(0x1002, 0x164E).support_status, "supported");
+        assert_eq!(classify_gpu(0x1002, 0x13C0).arch_id, "gfx1036");
+        assert_eq!(classify_gpu(0x1002, 0x13C0).support_status, "supported");
+        assert_eq!(classify_gpu(0x1002, 0x1506).arch_id, "gfx1036");
+        assert_eq!(classify_gpu(0x1002, 0x1506).support_status, "supported");
         assert_eq!(classify_gpu(0x1002, 0x15BF).arch_id, "gfx1103");
         assert_eq!(classify_gpu(0x1002, 0x15BF).support_status, "supported");
         assert_eq!(classify_gpu(0x1002, 0x15C8).arch_id, "gfx1103");
@@ -1304,6 +1352,11 @@ mod tests {
         let m5 = classify_gpu_with_description(0x1002, 0x19FB, "AMD Radeon 890M Graphics");
         assert_eq!(m5.arch_id, "gfx1150");
         assert_eq!(m5.support_status, "supported");
+
+        let m6 = classify_gpu_with_description(0x1002, 0x19F9, "AMD Radeon(TM) 610M");
+        assert_eq!(m6.arch_id, "gfx1036");
+        assert_eq!(m6.support_status, "supported");
+        assert_eq!(m6.match_confidence, "name_fallback");
 
         // 820M (gfx1153) must NOT be classified as supported yet
         let k2e = classify_gpu_with_description(0x1002, 0x19FA, "AMD Radeon 820M Graphics");

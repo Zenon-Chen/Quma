@@ -29,10 +29,13 @@
       "profile_id": "amd-rdna3-35-apu-16g-combined",
       "status": "supported",
       "priority": 100,
-      "family": "AMD RDNA 3 / RDNA 3.5 APU (>= 16 GiB Combined GPU Memory)",
+      "family": "AMD RDNA 2 (610M) / RDNA 3 / RDNA 3.5 APU (>= 16 GiB Combined GPU Memory)",
       "match": {
         "vendor_id": "0x1002",
         "pci_device_ids": [
+          "0x164E",
+          "0x13C0",
+          "0x1506",
           "0x15BF",
           "0x15C8",
           "0x1900",
@@ -42,6 +45,7 @@
           "0x1114"
         ],
         "gfx_arches": [
+          "gfx1036",
           "gfx1103",
           "gfx1150",
           "gfx1151",
@@ -75,10 +79,13 @@
       "profile_id": "amd-rdna3-35-apu-11g-combined",
       "status": "supported",
       "priority": 90,
-      "family": "AMD RDNA 3 / RDNA 3.5 APU (>= 11 GiB Combined GPU Memory)",
+      "family": "AMD RDNA 2 (610M) / RDNA 3 / RDNA 3.5 APU (>= 11 GiB Combined GPU Memory)",
       "match": {
         "vendor_id": "0x1002",
         "pci_device_ids": [
+          "0x164E",
+          "0x13C0",
+          "0x1506",
           "0x15BF",
           "0x15C8",
           "0x1900",
@@ -88,12 +95,16 @@
           "0x1114"
         ],
         "gfx_arches": [
+          "gfx1036",
           "gfx1103",
           "gfx1150",
           "gfx1151",
           "gfx1152"
         ],
         "pci_id_labels": {
+          "0x164E": "AMD Radeon 610M (Raphael / Dragon Range, Ryzen 7000 / 7045HX, gfx1036)",
+          "0x13C0": "AMD Radeon 610M (Granite Ridge, Ryzen 9000, gfx1036)",
+          "0x1506": "AMD Radeon 610M (Mendocino, Ryzen 7020, gfx1036)",
           "0x15BF": "AMD Radeon 780M / 760M / 740M (Phoenix / Hawk Point, gfx1103)",
           "0x15C8": "AMD Radeon 740M (Phoenix 2, gfx1103)",
           "0x1900": "AMD Radeon 780M / 760M (Hawk Point / Ryzen 8040 & 200, gfx1103)",
@@ -163,10 +174,13 @@
       "profile_id": "amd-rdna3-35-apu-uma-too-low",
       "status": "blocked_remediable",
       "priority": 80,
-      "family": "AMD RDNA 3 / RDNA 3.5 APU (< 11 GiB Combined GPU Memory)",
+      "family": "AMD RDNA 2 (610M) / RDNA 3 / RDNA 3.5 APU (< 11 GiB Combined GPU Memory)",
       "match": {
         "vendor_id": "0x1002",
         "pci_device_ids": [
+          "0x164E",
+          "0x13C0",
+          "0x1506",
           "0x15BF",
           "0x15C8",
           "0x1900",
@@ -176,6 +190,7 @@
           "0x1114"
         ],
         "gfx_arches": [
+          "gfx1036",
           "gfx1103",
           "gfx1150",
           "gfx1151",

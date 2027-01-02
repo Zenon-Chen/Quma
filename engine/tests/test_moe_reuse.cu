@@ -26,6 +26,7 @@ static T * upload(const std::vector<T> & v) {
 int main() {
     const auto phoenix = QumaGfx11Plan::for_device("gfx1103:xnack-");
     const auto high_cu = QumaGfx11Plan::for_device("gfx1100");
+    const auto rdna2   = QumaGfx11Plan::for_device("gfx1036");
     std::mt19937 rng(1103);
     auto weights = [&](size_t size, size_t packed) {
         std::vector<uint8_t> w(256 * size);
@@ -78,7 +79,7 @@ int main() {
             for (int kind = 0; kind < 3; ++kind) { // 0=GU, 1=Base5 DN, 2=VQ4D-S10 DN
                 const size_t len = (size_t)(kind == 0 ? 512 : 2048) * 8 * n;
                 std::vector<float> a(len), b(len);
-                const auto & plan = (trial & 1) ? high_cu : phoenix;
+                const auto & plan = (trial % 3 == 0) ? rdna2 : ((trial % 3 == 1) ? high_cu : phoenix);
                 for (bool tuned : {false, true}) {
                     check(hipMemset(out, tuned ? 0xff : 0, len * sizeof(float)));
                     if (kind == 0) {

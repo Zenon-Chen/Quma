@@ -198,7 +198,8 @@ struct QumaEngine {
     bool tap_enabled = false;
     hipGraphExec_t graph_exec[17] = {};      // cached static hipGraph per N (1..16) for normal sequential forward!
     hipGraphExec_t prefill64_graph_exec = nullptr; // cached static hipGraph for N=64 causal prefill (logits=false)!
-    hipGraphExec_t tree_graph_exec[17] = {}; // cached static hipGraph per N (1..8) for Chain/Tree speculative verify!
+    hipGraphExec_t tree_graph_exec[17] = {}; // cached static hipGraph per N (1..8) for Chain/Tree verify (stack<=1)!
+    hipGraphExec_t tree_graph_exec_s2[9] = {}; // rare N>=7 trees with max_stack_used>=2!
 
     // Pinned host staging buffers (< 450 KiB total -> true async DMA H2D/D2H!)
     float    * h_embd_pin       = nullptr;
@@ -510,27 +511,44 @@ struct QumaEngine {
     inline void read_tok_embd_row(int32_t tok, float * dst_2048) {
         if (tok_embd_mmap) {
             const uint16_t * row_f16 = tok_embd_mmap + (size_t) tok * 2048ULL;
-            for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
+            quma_unpack_f16_to_f32(row_f16, dst_2048, 2048);
         } else {
             uint16_t row_f16[2048];
             quma_file_seek(fp_model, (int64_t)(tok_embd_file_off + (uint64_t) tok * 2048ULL * 2ULL), SEEK_SET);
             std::fread(row_f16, 2, 2048, fp_model);
-            for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
+            quma_unpack_f16_to_f32(row_f16, dst_2048, 2048);
         }
+    }
+
+    inline void prefetch_tok_embd_rows(const int32_t * tokens, int N) const {
+        if (!tok_embd_mmap || !tokens || N <= 0) return;
+        QumaVMemRange vmem[64];
+        size_t nv = 0;
+        const int n = (N < 64) ? N : 64;
+        for (int t = 0; t < n; ++t) {
+            const int32_t tok = tokens[t];
+            if (tok >= 0 && (uint32_t) tok < hdr.vocab_size) {
+                vmem[nv].addr = const_cast<uint16_t *>(tok_embd_mmap + (size_t) tok * 2048ULL);
+                vmem[nv].len  = 2048ULL * sizeof(uint16_t);
+                ++nv;
+            }
+        }
+        quma_prefetch_vmem(vmem, nv);
     }
 
     // Speculative Tree/Chain Verify (runs ONE 40L hipGraph without mutating PLE/GDN state!)
     void verify_tree(const QumaDraftTree & tree, int32_t * out_top1, double * out_io_ms = nullptr, double * out_gpu_ms = nullptr) {
         const int N = tree.N;
         auto tio0 = std::chrono::steady_clock::now();
+        prefetch_tok_embd_rows(tree.tokens, N);
+        if (!ple_reader.read_batch_ple(hdr, tree.tokens, N, last_tok[0], last_tok[1], h_ple_pin, tree.parent)) {
+            std::fprintf(stderr, "[Quma] PLE: row read failed\n"); std::exit(1);
+        }
         for (int t = 0; t < N; ++t) {
             h_pos_pin[t]   = kv_len + tree.depth[t];
             h_par_pin[t]   = tree.parent[t];
             h_tmask_pin[t] = tree.mask[t];
             read_tok_embd_row(tree.tokens[t], h_embd_pin + (size_t) t * 2048);
-        }
-        if (!ple_reader.read_batch_ple(hdr, tree.tokens, N, last_tok[0], last_tok[1], h_ple_pin, tree.parent)) {
-            std::fprintf(stderr, "[Quma] PLE: row read failed\n"); std::exit(1);
         }
         if (out_io_ms) *out_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
 
@@ -548,18 +566,26 @@ struct QumaEngine {
         quma_check(hipMemcpyAsync(d_dfs_n_ops, h_dfs_pin + 32, 4,                  hipMemcpyHostToDevice, stream), "dfsn");
         quma_check(hipMemcpyAsync(d_kv_len,    h_kv_pin,    4,                     hipMemcpyHostToDevice, stream), "kvlen");
 
+        const bool two_slot = (tree.max_stack_used >= 2);
+        const bool need_full_logits = (out_top1 == nullptr);
+        const bool split_tree_graph = use_graph && plan.rdna2_610m && N >= 1 && N <= 8;
         if (use_graph && N >= 1 && N <= 8) {
-            if (tree_graph_exec[N] == nullptr) {
+            hipGraphExec_t & tg = two_slot ? tree_graph_exec_s2[N] : tree_graph_exec[N];
+            if (tg == nullptr) {
                 hipGraph_t g = nullptr;
                 quma_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "begin cap tree");
-                quma_gfx11::enqueue_40L_body(*this, N, true, true);
+                if (split_tree_graph) quma_gfx11::enqueue_40L_layers(*this, N, true, two_slot ? 2 : 1);
+                else                  quma_gfx11::enqueue_40L_body(*this, N, true, true, two_slot ? 2 : 1);
                 quma_check(hipStreamEndCapture(stream, &g), "end cap tree");
-                quma_check(hipGraphInstantiate(&tree_graph_exec[N], g, nullptr, nullptr, 0), "inst tree graph");
+                quma_check(hipGraphInstantiate(&tg, g, nullptr, nullptr, 0), "inst tree graph");
                 (void) hipGraphDestroy(g);
             }
-            quma_check(hipGraphLaunch(tree_graph_exec[N], stream), "launch tree graph");
+            quma_check(hipGraphLaunch(tg, stream), "launch tree graph");
+            if (split_tree_graph) {
+                quma_gfx11::enqueue_head_logits(*this, N, true, need_full_logits, !need_full_logits);
+            }
         } else {
-            quma_gfx11::enqueue_40L_body(*this, N, true, true);
+            quma_gfx11::enqueue_40L_body(*this, N, true, true, two_slot ? 2 : 1, need_full_logits, !need_full_logits);
         }
 
         if (out_top1) {
@@ -725,14 +751,16 @@ struct QumaEngine {
 
     // Forward pass for N sequential tokens (N <= max_n), with automatic zero-rebuild hipGraph!
     void forward_batch(const int32_t * tokens, int N, bool compute_logits, int32_t * out_top1 = nullptr, float * out_logits_last = nullptr, double * out_io_ms = nullptr, bool allow_graph = true,
-                             quma_gfx11::GdnUpdates * updates = nullptr) {
+                             quma_gfx11::GdnUpdates * updates = nullptr,
+                             const int32_t * next_tokens = nullptr, int next_n = 0) {
         auto tio0 = std::chrono::steady_clock::now();
+        prefetch_tok_embd_rows(tokens, N);
+        if (!ple_reader.read_batch_ple(hdr, tokens, N, last_tok[0], last_tok[1], h_ple_pin)) {
+            std::fprintf(stderr, "[Quma] PLE: row read failed\n"); std::exit(1);
+        }
         for (int t = 0; t < N; ++t) {
             h_pos_pin[t] = kv_len + t;
             read_tok_embd_row(tokens[t], h_embd_pin + (size_t) t * 2048);
-        }
-        if (!ple_reader.read_batch_ple(hdr, tokens, N, last_tok[0], last_tok[1], h_ple_pin)) {
-            std::fprintf(stderr, "[Quma] PLE: row read failed\n"); std::exit(1);
         }
         for (int t = 0; t < N; ++t) { last_tok[0] = last_tok[1]; last_tok[1] = tokens[t]; }
         if (out_io_ms) *out_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
@@ -744,10 +772,11 @@ struct QumaEngine {
         quma_check(hipMemcpyAsync(d_pos, h_pos_pin, (size_t) N * 4, hipMemcpyHostToDevice, stream), "pos");
         quma_check(hipMemcpyAsync(d_kv_len, h_kv_pin, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream), "kvlen");
 
+        const bool split_prefill_graph = use_graph && plan.rdna2_610m && compute_logits && (N == 16 || N == 64);
         hipGraphExec_t * g_slot = (N <= 16) ? &graph_exec[N]
-                                : (N == 64 && !compute_logits) ? &prefill64_graph_exec : nullptr;
-        bool can_use_graph = use_graph && allow_graph && (g_slot != nullptr) && plan.cache_forward(N, compute_logits);
-        if (can_use_graph && !compute_logits && *g_slot == nullptr) {
+                                : (N == 64 && (!compute_logits || split_prefill_graph)) ? &prefill64_graph_exec : nullptr;
+        bool can_use_graph = split_prefill_graph || (use_graph && allow_graph && (g_slot != nullptr) && plan.cache_forward(N, compute_logits));
+        if (can_use_graph && !compute_logits && *g_slot == nullptr && !plan.rdna2_610m) {
             size_t fb = 0, tb = 0;
             if (hipMemGetInfo(&fb, &tb) != hipSuccess || fb < 256ULL * 1024 * 1024) can_use_graph = false;
         }
@@ -755,12 +784,14 @@ struct QumaEngine {
             if (*g_slot == nullptr) {
                 hipGraph_t g = nullptr;
                 quma_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "begin cap");
-                quma_gfx11::enqueue_40L_body(*this, N, compute_logits);
+                if (split_prefill_graph) quma_gfx11::enqueue_40L_layers(*this, N, false);
+                else                     quma_gfx11::enqueue_40L_body(*this, N, compute_logits);
                 quma_check(hipStreamEndCapture(stream, &g), "end cap");
                 quma_check(hipGraphInstantiate(g_slot, g, nullptr, nullptr, 0), "inst graph");
                 (void) hipGraphDestroy(g);
             }
             quma_check(hipGraphLaunch(*g_slot, stream), "graph launch");
+            if (split_prefill_graph) quma_gfx11::enqueue_head_logits(*this, N, false);
         } else {
             quma_gfx11::enqueue_40L_body(*this, N, compute_logits);
         }
@@ -775,6 +806,11 @@ struct QumaEngine {
                 quma_check(hipMemcpyAsync(out_logits_last, d_logits + loff,
                                          (size_t) hdr.vocab_size * 4, hipMemcpyDeviceToHost, stream), "logits");
             }
+        }
+        if (next_tokens && next_n > 0) {
+            (void) hipStreamQuery(stream);
+            prefetch_tok_embd_rows(next_tokens, next_n);
+            ple_reader.prefetch_batch_async(hdr, next_tokens, next_n, last_tok[0], last_tok[1]);
         }
         const bool defer_sync = compute_logits && (out_top1 == nullptr) && (out_logits_last == nullptr);
         if (!defer_sync) {
@@ -796,14 +832,16 @@ struct QumaEngine {
         };
         double t_hc = 0, t_gdn_mm = 0, t_gdn_rec = 0, t_qsa_mm = 0, t_qsa_att = 0;
         double t_router = 0, t_moe_gu = 0, t_moe_mid = 0, t_moe_dn = 0, t_shexp = 0, t_head = 0;
+        const bool gm = plan.rdna2_610m && N > 1;
+        const int gm_n = gm ? N : 0;
         for (int L = 0; L < 40; ++L) {
             const auto & lw = layers[L];
             t_hc += t_ms([&]{ quma_gfx11::run_hc_mix(*this, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject, N); });
             if (!lw.is_full_attn) {
                 const int gi = gdn_idx[L];
                 t_gdn_mm += t_ms([&]{
-                    k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
-                    plan.project(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N);
+                    k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048, gm_n);
+                    plan.project(stream, lw.gdn_qkvz.ptr, lw.gdn_qkvz.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 12288, 2048, N, gm);
                     plan.gate_ba(stream, lw.gdn_ba, d_mixed, lw.gdn_a, lw.gdn_dt_bias, d_ba, N);
                 });
                 t_gdn_rec += t_ms([&]{
@@ -812,22 +850,22 @@ struct QumaEngine {
                     k_quma_gdn_norm_gated<<<dim3(32, N), 128, 0, stream>>>(d_attn_tmp, d_qkvz, lw.gdn_norm, d_attn_o, hdr.rms_eps);
                 });
                 t_gdn_mm += t_ms([&]{
-                    k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                    plan.project(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
+                    k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096, gm_n);
+                    plan.project(stream, lw.gdn_out.ptr, lw.gdn_out.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, gm);
                 });
             } else {
                 const int ai = attn_idx[L];
                 t_qsa_mm += t_ms([&]{
-                    k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
-                    plan.project(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N);
+                    k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048, gm_n);
+                    plan.project(stream, lw.attn_qkv.ptr, lw.attn_qkv.sc_off, d_xlo4, d_xhi4, d_xds, d_qkvz, 9216, 2048, N, gm);
                 });
                 t_qsa_att += t_ms([&]{
                     k_quma_attn_prep_imrope_kv<<<dim3(18, N), 256, 0, stream>>>(d_qkvz, lw.attn_q_norm, lw.attn_k_norm, d_pos, d_kv_len, d_attn_tmp, d_kv_k[ai], d_kv_v[ai], hdr.rms_eps, hdr.rope_theta);
                     quma_launch_gqa_attn_gated(stream, d_attn_tmp, d_qkvz, d_kv_k[ai], d_kv_v[ai], nullptr, d_kv_len, d_attn_o, d_logits, N);
                 });
                 t_qsa_mm += t_ms([&]{
-                    k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096);
-                    plan.project(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N);
+                    k_quma_quant_split4_g32<<<dim3(16, N), 256, 0, stream>>>(d_attn_o, d_xlo4, d_xhi4, d_xds, 4096, gm_n);
+                    plan.project(stream, lw.attn_o.ptr, lw.attn_o.sc_off, d_xlo4, d_xhi4, d_xds, d_block_out, 2048, 4096, N, gm);
                 });
             }
             t_hc += t_ms([&]{
@@ -856,21 +894,24 @@ struct QumaEngine {
                 k_quma_moe_reduce_det<<<dim3(8, N), 256, 0, stream>>>(d_moe_pairs, d_tpid, d_block_out);
             });
             t_shexp += t_ms([&]{
-                k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
-                quma_launch_dense_w4a8_splitk<4>(stream, lw.shexp_gu.ptr, lw.shexp_gu.sc_off, d_xlo4, d_xhi4, d_xds, d_splitk_buf, 1024, 2048, N, false);
-                k_quma_shexp_reduce_swiglu_split4_g32<4><<<dim3(2, N), 256, 0, stream>>>(d_splitk_buf, d_xlo4, d_xhi4, d_xds, N);
-                quma_launch_dense_w4a8(stream, lw.shexp_dn.ptr, lw.shexp_dn.sc_off, d_xlo4, d_xhi4, d_xds, d_shexp_o, 2048, 512, N, false);
+                k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048, gm_n);
+                quma_launch_dense_w4a8_splitk<4>(stream, lw.shexp_gu.ptr, lw.shexp_gu.sc_off, d_xlo4, d_xhi4, d_xds, d_splitk_buf, 1024, 2048, N, plan.rdna2_610m, gm);
+                k_quma_shexp_reduce_swiglu_split4_g32<4><<<dim3(2, N), 256, 0, stream>>>(d_splitk_buf, d_xlo4, d_xhi4, d_xds, N, gm_n);
+                if (plan.rdna2_610m)
+                    plan.project(stream, lw.shexp_dn.ptr, lw.shexp_dn.sc_off, d_xlo4, d_xhi4, d_xds, d_shexp_o, 2048, 512, N, gm);
+                else
+                    quma_launch_dense_w4a8(stream, lw.shexp_dn.ptr, lw.shexp_dn.sc_off, d_xlo4, d_xhi4, d_xds, d_shexp_o, 2048, 512, N, false, false, plan.use_wmma());
                 k_quma_shexp_gate_add_hc_post<<<dim3(1, N), 256, 0, stream>>>(d_mixed, lw.shexp_gate, d_shexp_o, d_block_out, d_hc_inj, d_res_hc);
             });
         }
         t_head += t_ms([&]{
             quma_gfx11::run_hc_mix(*this, head_hc_norm, head_hc_down, head_hc_up, nullptr, N);
             if (lm_head_is_lm4) {
-                k_quma_quant_i8_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, (float *) d_xds, 2048);
-                quma_launch_lm4_g32(stream, lm_head.ptr, lm_head.sc_off, (const int32_t *) d_xlo4, (const float *) d_xds, d_logits, (int) hdr.vocab_size, 2048, N, true);
+                k_quma_quant_i8_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, (float *) d_xds, 2048, gm_n);
+                quma_launch_lm4_g32(stream, lm_head.ptr, lm_head.sc_off, (const int32_t *) d_xlo4, (const float *) d_xds, d_logits, (int) hdr.vocab_size, 2048, N, true, plan.rdna2_610m, gm);
             } else {
-                k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
-                quma_launch_dense_w4a8(stream, lm_head.ptr, lm_head.sc_off, d_xlo4, d_xhi4, d_xds, d_logits, (int) hdr.vocab_size, 2048, N, true);
+                k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048, gm_n);
+                plan.project(stream, lm_head.ptr, lm_head.sc_off, d_xlo4, d_xhi4, d_xds, d_logits, (int) hdr.vocab_size, 2048, N, gm);
             }
             plan.argmax(stream, d_logits, hdr.vocab_size, N, d_top1, d_top1_v, d_splitk_buf);
         });
@@ -935,8 +976,8 @@ struct QumaEngine {
                 std::string p = "L" + std::to_string(L) + ".";
                 if (lw.has_ple) {
                     k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_ple_emb, d_xlo4, d_xhi4, d_xds, 2048);
-                    quma_launch_dense_w4a8(stream, lw.ple_key.ptr, lw.ple_key.sc_off, d_xlo4, d_xhi4, d_xds, d_ple_key, 8192, 2048, N, false);
-                    quma_launch_dense_w4a8(stream, lw.ple_value.ptr, lw.ple_value.sc_off, d_xlo4, d_xhi4, d_xds, d_ple_val, 2048, 2048, N, false);
+                    quma_launch_dense_w4a8(stream, lw.ple_key.ptr, lw.ple_key.sc_off, d_xlo4, d_xhi4, d_xds, d_ple_key, 8192, 2048, N, false, false, plan.use_wmma());
+                    quma_launch_dense_w4a8(stream, lw.ple_value.ptr, lw.ple_value.sc_off, d_xlo4, d_xhi4, d_xds, d_ple_val, 2048, 2048, N, false, false, plan.use_wmma());
                     k_quma_ple_gate_norm<<<dim3(4, N), 256, 0, stream>>>(d_ple_key, d_ple_val, d_res_hc, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv, d_ple_gated, d_ple_cin, hdr.rms_eps);
                     k_quma_ple_conv_add<<<32, 256, 0, stream>>>(d_res_hc, d_ple_gated, d_ple_cin, lw.ple_conv1d, d_ple_conv, N, 1);
                     snap(p + "ple_res", d_res_hc, N * 8192);
@@ -992,7 +1033,7 @@ struct QumaEngine {
                 k_quma_quant_split4_g32<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_xlo4, d_xhi4, d_xds, 2048);
                 quma_launch_dense_w4a8_splitk<4>(stream, lw.shexp_gu.ptr, lw.shexp_gu.sc_off, d_xlo4, d_xhi4, d_xds, d_splitk_buf, 1024, 2048, N, false);
                 k_quma_shexp_reduce_swiglu_split4_g32<4><<<dim3(2, N), 256, 0, stream>>>(d_splitk_buf, d_xlo4, d_xhi4, d_xds, N);
-                quma_launch_dense_w4a8(stream, lw.shexp_dn.ptr, lw.shexp_dn.sc_off, d_xlo4, d_xhi4, d_xds, d_shexp_o, 2048, 512, N, false);
+                quma_launch_dense_w4a8(stream, lw.shexp_dn.ptr, lw.shexp_dn.sc_off, d_xlo4, d_xhi4, d_xds, d_shexp_o, 2048, 512, N, false, false, plan.use_wmma());
                 snap(p + "shexp_o", d_shexp_o, N * 2048);
                 k_quma_shexp_gate_add<<<dim3(1, N), 256, 0, stream>>>(d_mixed, lw.shexp_gate, d_shexp_o, d_block_out);
                 k_quma_hc_post_combine<<<dim3(8, N), 256, 0, stream>>>(d_res_hc, d_block_out, d_hc_inj);
@@ -1065,6 +1106,9 @@ struct QumaEngine {
         for (int i = 0; i <= 16; ++i) {
             if (graph_exec[i])      (void) hipGraphExecDestroy(graph_exec[i]);
             if (tree_graph_exec[i]) (void) hipGraphExecDestroy(tree_graph_exec[i]);
+        }
+        for (int i = 0; i <= 8; ++i) {
+            if (tree_graph_exec_s2[i]) (void) hipGraphExecDestroy(tree_graph_exec_s2[i]);
         }
         if (prefill64_graph_exec) (void) hipGraphExecDestroy(prefill64_graph_exec);
         if (h_embd_pin)  (void) hipHostFree(h_embd_pin);
@@ -1199,7 +1243,7 @@ int main(int argc, char ** argv) {
     QumaDFlash2 df2;
     bool has_draft = false;
     if (draft_path && draft_path[0]) {
-        if (!df2.init(draft_path, ctx_len)) return 1;
+        if (!df2.init(draft_path, ctx_len, eng.plan.rdna2_610m)) return 1;
         df2.adapt_enabled = use_adapt;
         df2.use_graph = do_graph;
         has_draft = true;
@@ -1232,10 +1276,12 @@ int main(int argc, char ** argv) {
         for (size_t off = 0; off < prompt.size(); ) {
             int n = (int) std::min<size_t>(64, prompt.size() - off);
             bool is_last = (off + n == prompt.size());
+            const int next_n = is_last ? 0 : (int) std::min<size_t>(64, prompt.size() - (off + n));
             int32_t top1[64] = {};
             eng.forward_batch(prompt.data() + off, n, is_last,
                               (is_last && scfg.is_greedy()) ? top1 : nullptr,
-                              (is_last && !dump_logits_path.empty()) ? last_logits.data() : nullptr, nullptr, !is_last);
+                              (is_last && !dump_logits_path.empty()) ? last_logits.data() : nullptr, nullptr, !is_last,
+                              nullptr, next_n > 0 ? (prompt.data() + off + n) : nullptr, next_n);
             if (is_last) {
                 if (scfg.is_greedy()) {
                     next_tok = top1[n - 1];
@@ -1314,9 +1360,11 @@ int main(int argc, char ** argv) {
         for (size_t off = 0; off < prompt.size(); ) {
             int n = (int) std::min<size_t>(64, prompt.size() - off);
             bool is_last = (off + n == prompt.size());
+            const int next_n = is_last ? 0 : (int) std::min<size_t>(64, prompt.size() - (off + n));
             int32_t top1[64] = {};
             eng.forward_batch(prompt.data() + off, n, is_last,
-                              (is_last && scfg.is_greedy()) ? top1 : nullptr, nullptr, nullptr, !is_last);
+                              (is_last && scfg.is_greedy()) ? top1 : nullptr, nullptr, nullptr, !is_last,
+                              nullptr, next_n > 0 ? (prompt.data() + off + n) : nullptr, next_n);
             if (is_last) {
                 if (scfg.is_greedy()) {
                     anchor_tok = top1[n - 1];
@@ -1333,11 +1381,22 @@ int main(int argc, char ** argv) {
                     prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), anchor_tok);
 
         // Choose initial adaptive zero-copy draft vocab prefix (Target ALWAYS evaluates full 248,320!)
+        // Hysteresis prevents a single stray rare token from permanently locking full 248K draft LM head.
+        int mid_vocab_hits = 0, hi_vocab_hits = 0;
         auto choose_vocab_for = [&](int cur_v, int32_t tk) -> int {
             if (draft_vocab_opt > 0) return std::min((int) eng.hdr.vocab_size, (draft_vocab_opt + 31) & ~31);
             if (tk >= 248000 || tk < 0) return cur_v; // special/control tokens don't force expansion
-            if (tk >= 163840) return (int) eng.hdr.vocab_size;
-            if (tk >= 98304 && cur_v < 163840) return 163840;
+            if (tk >= 163840) {
+                ++hi_vocab_hits;
+                ++mid_vocab_hits;
+                if (hi_vocab_hits >= 4) return (int) eng.hdr.vocab_size;
+                if (mid_vocab_hits >= 2 && cur_v < 163840) return 163840;
+                return cur_v;
+            }
+            if (tk >= 98304) {
+                ++mid_vocab_hits;
+                if (mid_vocab_hits >= 2 && cur_v < 163840) return 163840;
+            }
             return cur_v;
         };
         int cur_draft_vocab = (draft_vocab_opt > 0) ? std::min((int) eng.hdr.vocab_size, (draft_vocab_opt + 31) & ~31) : 98304;
@@ -1352,13 +1411,14 @@ int main(int argc, char ** argv) {
         int warm_toks = 0;
         double sum_draft_ms = 0, sum_io_ms = 0, sum_verify_ms = 0, sum_commit_ms = 0;
         int n_rounds = 0, n_emitted_timed = 0, n_bypass_steps = 0;
+        const bool is_rdna2 = eng.plan.rdna2_610m;
         float bypass_ema = 0.0f;
-        float bypass_thresh = (eng.wgp_count >= 16) ? 2.55f : 1.95f;
+        float bypass_thresh = is_rdna2 ? 1.50f : ((eng.wgp_count >= 16) ? 2.55f : 1.95f);
         float ema_spec_ms = 0.0f, ema_b1_ms = 0.0f;
         int bypass_spec_cnt = 0, bypass_reprobe = 0;
-        constexpr int   BYPASS_WARMUP  = 4;
-        constexpr int   BYPASS_STEPS   = 16;
-        constexpr int   BYPASS_REPROBE = 2;
+        const int BYPASS_WARMUP  = is_rdna2 ? 8 : 4;
+        const int BYPASS_STEPS   = is_rdna2 ? 8 : 16;
+        constexpr int BYPASS_REPROBE = 2;
         auto t_tg0 = std::chrono::steady_clock::now();
         bool timing_started = false;
 
@@ -1454,13 +1514,16 @@ int main(int argc, char ** argv) {
                     std::chrono::steady_clock::now() - t_spec_r0).count();
                 ema_spec_ms = (ema_spec_ms == 0.0f) ? r_ms : (ema_spec_ms * 0.75f + r_ms * 0.25f);
                 if (ema_b1_ms > 0.0f) {
-                    bypass_thresh = std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
+                    bypass_thresh = is_rdna2
+                        ? std::min(2.20f, std::max(1.45f, 0.85f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))))
+                        : std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
                 }
             }
             bypass_spec_cnt++;
             bypass_ema = (bypass_spec_cnt == 1)
                 ? (float) n_acc
-                : (bypass_ema * 0.75f + (float) n_acc * 0.25f);
+                : (is_rdna2 ? (bypass_ema * 0.85f + (float) n_acc * 0.15f)
+                            : (bypass_ema * 0.75f + (float) n_acc * 0.25f));
             if (bypass_reprobe > 0) --bypass_reprobe;
 
             if (!hit_eos && use_adapt && bypass_spec_cnt >= BYPASS_WARMUP &&
@@ -1493,7 +1556,9 @@ int main(int argc, char ** argv) {
                         std::chrono::steady_clock::now() - t_b1_0).count() / burst_steps);
                     ema_b1_ms = (ema_b1_ms == 0.0f) ? step_ms : (ema_b1_ms * 0.5f + step_ms * 0.5f);
                     if (ema_spec_ms > 0.0f) {
-                        bypass_thresh = std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
+                        bypass_thresh = is_rdna2
+                            ? std::min(2.20f, std::max(1.45f, 0.85f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))))
+                            : std::min(3.60f, std::max(1.85f, 1.04f * (ema_spec_ms / std::max(ema_b1_ms, 0.5f))));
                     }
                 }
                 bypass_reprobe = BYPASS_REPROBE;

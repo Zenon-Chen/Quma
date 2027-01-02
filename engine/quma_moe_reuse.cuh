@@ -24,13 +24,30 @@ static __device__ __forceinline__ void for_expert_tiles(int first, int count, Ru
 // pollute L2/Infinity Cache; hot experts (pcnt > 4, common in N=8 verify and
 // N=64 prefill) switch to cached loads so subsequent 4-token tiles reuse L1/L2/L3.
 static __device__ __forceinline__ uint4 moe_load_u4(const uint4 * ptr, bool use_nt) {
+#if QUMA_ARCH_RDNA2
+    (void) use_nt;
+    // 2-CU RDNA 2 has <= 512 KiB L2 (smaller than 1 MoE expert = 540-663 KiB), so
+    // unconditional non-temporal loads eliminate inner-loop branch diamonds and enable s_clause!
+    return quma_nt_load_u4(ptr);
+#else
     return use_nt ? quma_nt_load_u4(ptr) : *ptr;
+#endif
 }
 static __device__ __forceinline__ uint64_t moe_load_u64(const uint64_t * ptr, bool use_nt) {
+#if QUMA_ARCH_RDNA2
+    (void) use_nt;
+    return __builtin_nontemporal_load(ptr);
+#else
     return use_nt ? __builtin_nontemporal_load(ptr) : *ptr;
+#endif
 }
 static __device__ __forceinline__ uint32_t moe_load_u32(const uint32_t * ptr, bool use_nt) {
+#if QUMA_ARCH_RDNA2
+    (void) use_nt;
+    return __builtin_nontemporal_load(ptr);
+#else
     return use_nt ? __builtin_nontemporal_load(ptr) : *ptr;
+#endif
 }
 
 static __global__ void __launch_bounds__(64)
@@ -95,8 +112,9 @@ k_moe_gu_reuse(
                             su[t] = quma_sdot4(up, v, su[t]);
                         }
                     }
-                    __builtin_amdgcn_sched_barrier(0);
+                    if constexpr (T > 1) __builtin_amdgcn_sched_barrier(0);
                 }
+                if constexpr (T == 1) __builtin_amdgcn_sched_barrier(0);
             }
             #pragma unroll
             for (int t = 0; t < T; ++t) {
@@ -187,7 +205,39 @@ k_moe_down_reuse(
     });
 }
 
-// 4-token reuse + hot-expert cached loads for v2 VQ4D-S10(4+1) MoE Down (0 bit-diffs vs dedup!)
+template<int MaxT, class Run>
+static __device__ __forceinline__ void for_expert_tiles_r2(int first, int count, Run run) {
+    if constexpr (MaxT >= 12) {
+        while (count >= 12) {
+            run(std::integral_constant<int, 12>{}, first);
+            first += 12;
+            count -= 12;
+        }
+    }
+    if constexpr (MaxT >= 8) {
+        while (count >= 8) {
+            run(std::integral_constant<int, 8>{}, first);
+            first += 8;
+            count -= 8;
+        }
+        if (count == 7) { run(std::integral_constant<int, 7>{}, first); return; }
+        if (count == 6) { run(std::integral_constant<int, 6>{}, first); return; }
+        if (count == 5) { run(std::integral_constant<int, 5>{}, first); return; }
+    }
+    while (count >= 4) {
+        run(std::integral_constant<int, 4>{}, first);
+        first += 4;
+        count -= 4;
+    }
+    if (count == 3) run(std::integral_constant<int, 3>{}, first);
+    if (count == 2) run(std::integral_constant<int, 2>{}, first);
+    if (count == 1) run(std::integral_constant<int, 1>{}, first);
+}
+
+// Multi-token reuse + hot-expert cached loads for v2 VQ4D-S10(4+1) MoE Down (0 bit-diffs vs dedup!)
+// On RDNA 2 (gfx1036), unrolled wj=0..3 + uint4 scalar activation loads + MaxT=8 (N<=8) / MaxT=12 (N>8)
+// eliminates 2nd-pass DRAM expert re-reads (-19% on N=8 tree, -36% on N=64 prefill, 0 spills!).
+template<int MaxT = 4>
 static __global__ void __launch_bounds__(64)
 k_moe_down_vq4d_s10_reuse(
         const uint8_t  * __restrict__ W_dn,
@@ -202,11 +252,20 @@ k_moe_down_vq4d_s10_reuse(
     const int u_idx = blockIdx.y;
     if (u_idx >= d_n_uniq[0]) return;
 
-    __shared__ uint32_t s_lut[1024]; // 4 KiB LDS
+    alignas(16) __shared__ uint32_t s_lut[1024]; // 4 KiB LDS
+#if QUMA_ARCH_RDNA2
+    const uint4 * gl4 = reinterpret_cast<const uint4 *>(QUMA_VQ4D_S10_LUT1024.v);
+    uint4 * sl4 = reinterpret_cast<uint4 *>(s_lut);
+    #pragma unroll
+    for (int i = threadIdx.x; i < 256; i += 64) {
+        sl4[i] = gl4[i];
+    }
+#else
     #pragma unroll
     for (int i = threadIdx.x; i < 1024; i += 64) {
         s_lut[i] = quma_apply_sign4(QUMA_VQ4D_S10_SHAPES[i & 63], (uint32_t)(i >> 6));
     }
+#endif
     __syncthreads();
 
     const int blk  = blockIdx.x * 2 + (threadIdx.x >> 5); // 0..63
@@ -222,6 +281,74 @@ k_moe_down_vq4d_s10_reuse(
     const uint8_t * blk_qs = base + (size_t) blk * 8 * 640;
     const half    * sc     = (const half *)(base + QUMA_DN_SOA_QS_BYTES) + (size_t) blk * 2 * 32 + lane;
 
+#if QUMA_ARCH_RDNA2
+    for_expert_tiles_r2<MaxT>(p0, pcnt, [&](auto width, int p) __attribute__((always_inline)) {
+        constexpr int T = decltype(width)::value;
+        float acc[T] = {};
+        const uint4 * xp_base4 = reinterpret_cast<const uint4 *>(H_q8_flat + (size_t) p * 128);
+        const float * hsc_base = H_sc + (size_t) p * 2;
+        #pragma unroll 1
+        for (int grp = 0; grp < 2; ++grp) {
+            const float dw = __half2float(sc[grp * 32]);
+            int sums[T] = {};
+            const uint4 * xp_grp4 = xp_base4 + grp * 16;
+            auto do_word = [&](uint32_t lo_w, uint32_t hi_8b, const uint4 * xp_w) __attribute__((always_inline)) {
+                const uint32_t w0 = s_lut[((lo_w >>  0) & 0xFFu) | (((hi_8b >> 0) & 3u) << 8)];
+                const uint32_t w1 = s_lut[((lo_w >>  8) & 0xFFu) | (((hi_8b >> 2) & 3u) << 8)];
+                const uint32_t w2 = s_lut[((lo_w >> 16) & 0xFFu) | (((hi_8b >> 4) & 3u) << 8)];
+                const uint32_t w3 = s_lut[((lo_w >> 24) & 0xFFu) | (((hi_8b >> 6) & 3u) << 8)];
+                #pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const uint4 xv = xp_w[t * 32];
+                    sums[t] = quma_sdot4(w0, xv.x, sums[t]);
+                    sums[t] = quma_sdot4(w1, xv.y, sums[t]);
+                    sums[t] = quma_sdot4(w2, xv.z, sums[t]);
+                    sums[t] = quma_sdot4(w3, xv.w, sums[t]);
+                }
+            };
+            auto do_sb = [&](const uint4 & qlo, const uint32_t qhi, const uint4 * xp_sb) __attribute__((always_inline)) {
+                if constexpr (T <= 4) {
+                    do_word(qlo.x, qhi >>  0, xp_sb + 0);
+                    do_word(qlo.y, qhi >>  8, xp_sb + 1);
+                    do_word(qlo.z, qhi >> 16, xp_sb + 2);
+                    do_word(qlo.w, qhi >> 24, xp_sb + 3);
+                } else {
+                    // Keep wj=0..3 as a rolled loop for T >= 5 so LLVM does not hoist all 4*T
+                    // uint4 scalar loads simultaneously: drops 76V/107S (49-66 SGPR spills) to
+                    // 57V/89S (0 spills, 16 waves/SIMD) and cuts N=64 latency by another -13.4%!
+                    const uint32_t lo_a[4] = { qlo.x, qlo.y, qlo.z, qlo.w };
+                    #pragma unroll 1
+                    for (int wj = 0; wj < 4; ++wj) {
+                        do_word(lo_a[wj], qhi >> (wj * 8), xp_sb + wj);
+                    }
+                }
+            };
+            const uint8_t * sbp0 = blk_qs + (size_t)(grp * 4) * 640;
+            uint4    qlo_cur = moe_load_u4((const uint4 *) sbp0 + lane, use_nt);
+            uint32_t qhi_cur = moe_load_u32((const uint32_t *)(sbp0 + 512) + lane, use_nt);
+            #pragma unroll 1
+            for (int sb = 0; sb < 3; ++sb) {
+                const uint8_t * sbpn = blk_qs + (size_t)(grp * 4 + sb + 1) * 640;
+                const uint4    qlo_nxt = moe_load_u4((const uint4 *) sbpn + lane, use_nt);
+                const uint32_t qhi_nxt = moe_load_u32((const uint32_t *)(sbpn + 512) + lane, use_nt);
+                __builtin_amdgcn_sched_barrier(0);
+                do_sb(qlo_cur, qhi_cur, xp_grp4 + sb * 4);
+                qlo_cur = qlo_nxt;
+                qhi_cur = qhi_nxt;
+            }
+            do_sb(qlo_cur, qhi_cur, xp_grp4 + 12);
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                acc[t] = __fmaf_rn(__fmul_rn(dw, hsc_base[t * 2 + grp]), (float) sums[t], acc[t]);
+            }
+        }
+        float * y_base = Y_out + (size_t) p * 2048 + row;
+        const float * pw_base = pair_w + p;
+        #pragma unroll
+        for (int t = 0; t < T; ++t)
+            y_base[(size_t) t * 2048] = pw_base[t] * acc[t];
+    });
+#else
     for_expert_tiles(p0, pcnt, [&](auto width, int p) __attribute__((always_inline)) {
         constexpr int T = decltype(width)::value;
         float acc[T] = {};
@@ -270,6 +397,7 @@ k_moe_down_vq4d_s10_reuse(
         for (int t = 0; t < T; ++t)
             y_base[(size_t) t * 2048] = pw_base[t] * acc[t];
     });
+#endif
 }
 
 } // namespace quma_gfx11
