@@ -1,10 +1,10 @@
 {
   "schema_version": "quma.manifest.v1",
   "bundle_id": "qwen4-35b-a3b-gfx11-q8df2",
-  "bundle_version": "0.2.3",
+  "bundle_version": "0.3.0",
   "model_id": "qwen4-35b-a3b",
   "display_name": "Qwen4-35B-A3B (AMD RDNA 3 / 3.5 · DFlash2 Q8_0)",
-  "created_at": "2026-12-29T12:00:00Z",
+  "created_at": "2027-01-02T16:00:00Z",
   "target_hardware": {
     "vendor_id": "0x1002",
     "gfx_arches": [
@@ -31,7 +31,7 @@
   "components": {
     "engine": {
       "component_id": "quma-engine-hip-gfx11",
-      "version": "0.2.3",
+      "version": "0.3.0",
       "abi_version": "0x00010000",
       "abi_major": 1,
       "abi_minor": 0,
@@ -65,18 +65,18 @@
             "gfx1151",
             "gfx1152"
           ],
-          "size_bytes": 3476992,
-          "sha256": "38be55cdee9414d44eb56117ae10eec1ef88bd42008f6b355e1c6d88f8fb938a",
+          "size_bytes": 4704256,
+          "sha256": "17569297f4deb13c49bd667ee7b6288787ead78fa4804d037e70f863203fc0e5",
           "mirrors": [
             {
               "name": "github_releases",
               "region": "global",
-              "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.3/quma_engine-win-x64-gfx11.dll"
+              "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.3.0/quma_engine-win-x64-gfx11.dll"
             },
             {
               "name": "modelscope_release_mirror",
               "region": "cn",
-              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/releases/v0.2.3/quma_engine-win-x64-gfx11.dll"
+              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/releases/v0.3.0/quma_engine-win-x64-gfx11.dll"
             }
           ]
         }
@@ -129,7 +129,7 @@
           {
             "name": "github_releases",
             "region": "global",
-            "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.3/runtime-therock-10.2.0-win-x64-min3.zip"
+            "url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.3.0/runtime-therock-10.2.0-win-x64-min3.zip"
           }
         ]
       },
@@ -356,12 +356,12 @@
     }
   },
   "totals": {
-    "required_download_bytes": 23301689288,
+    "required_download_bytes": 23302916552,
     "required_download_gib": 21.7,
     "runtime_fast_path_bytes": 0,
     "runtime_fallback_zip_bytes_approx": 49802846,
     "runtime_fallback_raw_bytes": 145548048,
-    "engine_hot_update_bytes": 3476992,
+    "engine_hot_update_bytes": 4704256,
     "shared_dedup_bytes": 11956217288
   }
 }

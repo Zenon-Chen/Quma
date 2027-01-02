@@ -1,7 +1,7 @@
 {
   "schema_version": "quma.manifest.v1",
   "bundle_id": "qwen4-35b-a3b-xelp-uhd770-int3",
-  "bundle_version": "0.2.4",
+  "bundle_version": "0.3.0",
   "model_id": "qwen4-35b-a3b",
   "display_name": "Qwen4-35B-A3B (Intel Gen12.2 Xe-LP / UHD 770 · 0-SLM INT3 Compact + DFlash2 Q8_0)",
   "created_at": "2027-01-02T05:30:00Z",
@@ -27,7 +27,7 @@
   "components": {
     "engine": {
       "component_id": "quma-engine-xelp-cli",
-      "version": "0.2.4",
+      "version": "0.3.0",
       "abi_version": "cli",
       "abi_major": 0,
       "abi_minor": 0,

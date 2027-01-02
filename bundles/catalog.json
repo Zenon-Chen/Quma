@@ -1,7 +1,7 @@
 {
   "schema_version": "quma.catalog.v1",
-  "catalog_revision": "2027.01.02-2",
-  "min_launcher_version": "0.2.3",
+  "catalog_revision": "2027.01.02-3",
+  "min_launcher_version": "0.3.0",
   "mirrors": {
     "github_releases": {
       "base_url": "https://github.com/Zenon-Chen/Quma/releases/download",
@@ -64,7 +64,7 @@
           "role": "default",
           "display_name": "Qwen4-35B-A3B · DFlash2 Q8_0 (RDNA 3 / 3.5)",
           "manifest_path": "manifests/qwen4-35b-a3b-gfx11.json",
-          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.3/manifest-qwen4-35b-a3b-gfx11-q8df2.json",
+          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.3.0/manifest-qwen4-35b-a3b-gfx11-q8df2.json",
           "hip_gpu_alloc_gib": 10.04,
           "disk_footprint_gib": 21.7,
           "notes": "Reuses identical .quma/PLE/DFlash2/tokenizer blobs; >= 16 GiB combined GPU memory (e.g. 32 GiB RAM with 512M/4G/16G UMA) provides ample headroom and supports larger --ctx presets without re-downloading weights."
@@ -121,7 +121,7 @@
           "role": "default",
           "display_name": "Qwen4-35B-A3B · DFlash2 Q8_0 (Recommended)",
           "manifest_path": "manifests/qwen4-35b-a3b-gfx11.json",
-          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.3/manifest-qwen4-35b-a3b-gfx11-q8df2.json",
+          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.3.0/manifest-qwen4-35b-a3b-gfx11-q8df2.json",
           "hip_gpu_alloc_gib": 10.04,
           "disk_footprint_gib": 21.7,
           "expected_perf_780m_28w": {
@@ -135,7 +135,7 @@
           "bundle_id": "qwen4-35b-a3b-gfx11-q4df2",
           "role": "optional_code_fast",
           "display_name": "Qwen4-35B-A3B · DFlash2 Q4_0 (Code / Tight VRAM)",
-          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.3/manifest-qwen4-35b-a3b-gfx11-q4df2.json",
+          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.3.0/manifest-qwen4-35b-a3b-gfx11-q4df2.json",
           "hip_gpu_alloc_gib": 9.91,
           "disk_footprint_gib": 21.5,
           "expected_perf_780m_28w": {
@@ -149,7 +149,7 @@
           "bundle_id": "qwen4-35b-a3b-gfx11-nodraft",
           "role": "fallback_minimal_vram",
           "display_name": "Qwen4-35B-A3B · Pure Batch-1 (No Drafter)",
-          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.2.3/manifest-qwen4-35b-a3b-gfx11-nodraft.json",
+          "manifest_url": "https://github.com/Zenon-Chen/Quma/releases/download/v0.3.0/manifest-qwen4-35b-a3b-gfx11-nodraft.json",
           "hip_gpu_alloc_gib": 9.75,
           "disk_footprint_gib": 21.3,
           "expected_perf_780m_28w": {
@@ -418,8 +418,8 @@
       "severity": "block",
       "title_zh": "检测到即将支持的 Windows 核显平台：{family}",
       "title_en": "Upcoming Windows Platform Detected: {family}",
-      "message_zh": "你的设备核显（{gpu_name}，PCI {vendor_id}:{device_id}）属于 Quma Windows 启动器路线图中即将支持的 {family} 平台，目前 v0.2.3 Windows 预编译包仅面向 AMD RDNA 3 / 3.5（gfx1103 / 1150 / 1151 / 1152；AMD Vega gfx90c 已提供 Linux /dev/kfd 引擎）。",
-      "message_en": "Your iGPU ({gpu_name}, PCI {vendor_id}:{device_id}) belongs to the planned {family} target on Quma's Windows roadmap. v0.2.3 Windows pre-built bundles currently ship for AMD RDNA 3 / 3.5 (gfx1103 / 1150 / 1151 / 1152; AMD Vega gfx90c is supported on Linux via /dev/kfd).",
+      "message_zh": "你的设备核显（{gpu_name}，PCI {vendor_id}:{device_id}）属于 Quma Windows 启动器路线图中即将支持的 {family} 平台，目前 v0.3.0 Windows 预编译包仅面向 AMD RDNA 3 / 3.5（gfx1103 / 1150 / 1151 / 1152；AMD Vega gfx90c 已提供 Linux /dev/kfd 与 Windows 动态 HIP 引擎）。",
+      "message_en": "Your iGPU ({gpu_name}, PCI {vendor_id}:{device_id}) belongs to the planned {family} target on Quma's Windows roadmap. v0.3.0 Windows pre-built bundles currently ship for AMD RDNA 3 / 3.5 (gfx1103 / 1150 / 1151 / 1152; AMD Vega gfx90c is supported on Linux /dev/kfd and Windows dynamic HIP).",
       "docs_url": "https://github.com/Zenon-Chen/Quma"
     },
     "GPU_UNSUPPORTED": {

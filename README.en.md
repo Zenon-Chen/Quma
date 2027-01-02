@@ -11,7 +11,8 @@
   <a href="#hardware">Hardware</a> · <a href="#versions">Versions</a> ·
   <a href="#compatible-clients">Clients</a> · <a href="#quick-deploy"><b>Quick Deploy</b></a> ·
   <a href="#quick-start">Quick Start</a> · <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#cli-reference">CLI</a> · <a href="#acknowledgments">Acknowledgments</a>
+  <a href="#cli-reference">CLI</a> · <a href="#community--feedback">Community</a> ·
+  <a href="#acknowledgments">Acknowledgments</a>
 </p>
 
 <p align="center">
@@ -29,16 +30,17 @@
 ## Key Features
 
 - **Tuned specifically for iGPUs**: the optimal memory layout and quantization strategy are baked into a custom `.quma` weight format. No time-consuming testing or tuning is needed on the user's side: the same out-of-the-box high performance on matching hardware.
-- **One architecture, one strategy**: inference kernels are written by hand for this hardware, squeezing the most out of it instead of wasting memory bandwidth.
-- **3-layer out-of-the-box distribution**: a zero-dependency Launcher (`quma.exe`), a full OpenAI-compatible Service Shell (`quma-server.exe`), and a pure bare-metal Engine (`quma_engine.dll`) cleanly separated — **zero external GPU compute SDK required** (no bulky ROCm / oneAPI toolchains to install).
+- **One architecture, one strategy**: inference kernels are written by hand for each hardware family, squeezing the most out of memory bandwidth; all four backends support exact lossless deterministic-tree speculative sampling (`temperature > 0`) and request-scoped repetition/presence/frequency penalties.
+- **3-layer out-of-the-box distribution**: a zero-dependency Launcher (`quma.exe`), a full OpenAI-compatible Service Shell (`quma-server`), and a pure bare-metal Engine (`quma_engine.dll` / `libquma_engine.so`) cleanly separated — **zero external GPU compute SDK required on Windows** (no bulky ROCm / oneAPI toolchains to install).
 
 ## Hardware
 
 | Architecture | Representative CPUs / iGPUs | Status |
 | :--- | :--- | :---: |
-| **AMD RDNA 3 / 3.5 (`GFX11xx`)** | Ryzen 7040 / 8040 / 200 / AI 300 / AI Max (Phoenix Point, Hawk Point, Strix Point, Strix Halo, Krackan Point) | ✅ Supported |
+| **AMD RDNA 3 / 3.5 (`GFX11xx`)** | Ryzen 7040 / 8040 / 200 / AI 300 / AI Max (Phoenix Point, Hawk Point, Strix Point, Strix Halo, Krackan Point; Windows 11 out-of-the-box & native Linux HIP) | ✅ Supported |
+| **Intel Xe2-LPG (Arc 140V / 130V)** | Core Ultra 200V (Lunar Lake, e.g., Ultra 7 258V, Windows native Level Zero CLI) | ✅ Supported |
 | **Intel Xe-LP (Gen12.2)** | 12th / 13th / 14th-gen Core UHD 770 / Iris Xe (e.g., i7-12700, Windows native Level Zero CLI) | ✅ Supported |
-| **AMD GCN 5.1 (Vega, `GFX90C`)** | Ryzen 4000 / 5000 H45 platforms (e.g., R7-5800H, Linux `/dev/kfd`) | ✅ Supported |
+| **AMD GCN 5.1 (Vega, `GFX90C`)** | Ryzen 4000 / 5000 H45 / U platforms (e.g., R7-5800H / 5700U, Linux `/dev/kfd` & Windows dynamic `amdhip64.dll` CLI) | ✅ Supported |
 
 > Not sure which iGPU architecture your machine has? Download and run `quma.exe probe` for a 3-second hardware and driver check that automatically matches the optimal build for your platform. We are continuously expanding architecture and model coverage — issues and PRs are welcome.
 
@@ -56,7 +58,7 @@
 
 | Folder | File | Size | What it is |
 | :--- | :--- | ---: | :--- |
-| `Qwen4-35B-A3B-gfx11/` | `qwen4-35b-a3b-gfx11.quma` | 10.56 GiB | Target model, `.quma` format |
+| `Qwen4-35B-A3B-gfx11/` | `qwen4-35b-a3b-gfx11.quma` | 10.56 GiB | Target model, `.quma` v2 (`VQ4D-S10 + LM4_i8`, +0 B size; engine stays backward-compatible with v1 Base-5) |
 | `Qwen4-35B-A3B-DFlash2/` | `dflash-Qwen4-35B-A3B-Q8_0.gguf` | 411 MiB | Speculative-decoding drafter, `Q8_0` GGUF |
 | `Qwen4-35B-A3B-DFlash2/` | `model.safetensors` | 754 MiB | The same drafter in native BF16 |
 | `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE (n-gram embedding) table |
@@ -71,7 +73,7 @@ The PLE table is reproduced from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingfac
 </details>
 
 <details>
-<summary><b>GFX90C</b> (GCN 5.1 / Vega iGPU platforms, e.g., R7-5800H, Linux <code>/dev/kfd</code>)</summary>
+<summary><b>GFX90C</b> (GCN 5.1 / Vega iGPU platforms, e.g., R7-5800H / 5700U, Linux <code>/dev/kfd</code> &amp; Windows dynamic <code>amdhip64.dll</code>)</summary>
 
 <blockquote>
 
@@ -80,11 +82,33 @@ The PLE table is reproduced from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingfac
 
 | Folder | File | Size | What it is |
 | :--- | :--- | ---: | :--- |
-| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-sens_w4.quma` | 10.36 GiB | Target model Medium balanced, `.quma` (`<= 10.0 GiB` peak) |
-| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium-4a_bm.quma` | 9.94 GiB | Target model Medium fast, `.quma` (`<= 9.5 GiB` peak) |
-| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w4g32.qdf` | 402 MiB | DFlash2 drafter, `W4G32` (`181 MiB` VRAM, recommended) |
-| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w8g32.qdf` | 524 MiB | DFlash2 drafter, `W8G32` (`304 MiB` VRAM) |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-medium.quma` | 10.38 GiB | Unified Medium target model (138-kernel `VQ4D-S8/S10 + W4im + LM4_i8`, `<= 10.0 GiB` peak) |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w4g32.qdf` | 402 MiB | DFlash2 drafter, `W4G32` (`171 MiB` VRAM, recommended) |
+| `Qwen4-35B-A3B-gfx90c/` | `qwen4-35b-a3b-gfx90c-dflash2-w8g32.qdf` | 524 MiB | DFlash2 drafter, `W8G32` (`294 MiB` VRAM) |
 | `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE (n-gram embedding) table (reused; `Q5_1` also supported) |
+
+</details>
+
+</blockquote>
+
+</details>
+
+<details>
+<summary><b>Intel Xe2-LPG</b> (Lunar Lake iGPU platforms, e.g., Core Ultra 7 258V / Arc 140V · 130V, Windows native Level Zero CLI)</summary>
+
+<blockquote>
+
+<details>
+<summary><b>Qwen4-35B-A3B</b></summary>
+
+| Folder | File | Size | What it is |
+| :--- | :--- | ---: | :--- |
+| `Qwen4-35B-A3B-xe2/` | `qwen4-35b-a3b-xe2-p2-deep14.quma` | 11.00 GiB | `P2-Deep14-Strict11` target model (`.qz4` v2: `W4imA8 + LM4_i8 + VQ4D-S8/S10`, strict `<= 11.00 GiB` incl. driver; currently hosted on Hugging Face) |
+| `Qwen4-35B-A3B-DFlash2/` | `dflash-Qwen4-35B-A3B-Q8_0.gguf` | 411 MiB | DFlash2 drafter, `Q8_0` GGUF (reused) |
+| `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE (n-gram embedding) table (reused, NVMe QD=16 async prefetch) |
+| *(tokenizer)* | `tiktoken.model` | 4.83 MiB | Canonical Qwen4 BPE vocab |
+
+See `bundles/manifests/qwen4-35b-a3b-xe2.json` and [`engine/xe2/README.md`](engine/xe2/README.md).
 
 </details>
 
@@ -102,8 +126,8 @@ The PLE table is reproduced from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingfac
 
 | Folder | File | Size | What it is |
 | :--- | :--- | ---: | :--- |
-| `Qwen4-35B-A3B-xelp/` | `qwen4-35b-a3b-uhd770-w4s.quma` | 17.44 GiB | Champion target model (`.quma` v3: 0-SLM `W4_SYM_G256` MoE + `W4_SYM_G32` Dense/`lm_head`, `17.19 GiB` PeakWS) |
-| `Qwen4-35B-A3B-xelp/` | `qwen4-35b-a3b-uhd770-int3.quma` | 13.69 GiB | Compact target model (`.quma` v3: 0-SLM `INT3_2P1_G256` MoE + `W4_SYM_G32` Dense/`lm_head`, `13.44 GiB` PeakWS) |
+| `Qwen4-35B-A3B-xelp/` | `qwen4-35b-a3b-uhd770-w4s.quma` | 17.44 GiB | Champion target model (`.quma` v3: 0-SLM `W4_SYM_G256` MoE + `W4_SYM_G32` Dense/`lm_head`, `17.19 GiB` PeakWS; currently hosted on ModelScope) |
+| `Qwen4-35B-A3B-xelp/` | `qwen4-35b-a3b-uhd770-int3.quma` | 13.69 GiB | Compact target model (`.quma` v3: 0-SLM `INT3_2P1_G256` MoE + `W4_SYM_G32` Dense/`lm_head`, `13.44 GiB` PeakWS; currently hosted on ModelScope) |
 | `Qwen4-35B-A3B-DFlash2/` | `dflash-Qwen4-35B-A3B-Q8_0.gguf` | 411 MiB | DFlash2 drafter, `Q8_0` GGUF (reused; native BF16 `model.safetensors` also supported) |
 | `Qwen4-35B-A3B-engram-IQ4_NL/` | `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` | 10.73 GiB | PLE (n-gram embedding) table (reused, zero-`MapViewOfFile` `QD=16 OVERLAPPED` async reads) |
 | *(tokenizer)* | `tiktoken.model` | 4.83 MiB | Canonical Qwen4 BPE vocab (loaded directly by built-in tokenizer) |
@@ -118,7 +142,7 @@ See `bundles/manifests/qwen4-35b-a3b-xelp.json`, `bundles/manifests/qwen4-35b-a3
 
 <!-- Add upcoming architectures as sibling collapsible sections below -->
 
-Weight repository (either one, same content):
+Weight repositories (`GFX11xx`, `GFX90C`, `DFlash2`, and `PLE` are mirrored identically on both platforms; `Intel Xe2-LPG` is currently hosted on Hugging Face and `Intel Xe-LP` on ModelScope):
 
 - Hugging Face: https://huggingface.co/TurmpC/Quma
 - ModelScope: https://www.modelscope.cn/models/ZenonChen/Quma
@@ -142,7 +166,7 @@ Copy the prompt below and hand it to your agent. It takes care of the whole loca
 Please deploy the latest release of Quma on this machine and verify one successful end-to-end inference run. Quma is an out-of-the-box AI service engine for desktop UMA platforms.
 
 Repository & Releases: https://github.com/Zenon-Chen/Quma (latest pre-built binaries: https://github.com/Zenon-Chen/Quma/releases/latest)
-Weight repository (either one, identical contents):
+Weight repositories:
   - Hugging Face: https://huggingface.co/TurmpC/Quma
   - ModelScope: https://www.modelscope.cn/models/ZenonChen/Quma
 Install directory: pick it yourself (see step 2)
@@ -204,10 +228,10 @@ curl http://127.0.0.1:8080/v1/chat/completions ^
 <a id="build-from-source"></a>
 
 <details>
-<summary><b>Build From Source</b></summary>
+<summary><b>Build From Source (Windows / Linux)</b></summary>
 
 ```cmd
-REM 1. Build pure bare-metal engine (AMD GFX11xx backend): produces 4-arch engine\quma-cli.exe and engine\quma_engine.dll
+REM 1. Windows AMD GFX11xx: produces 4-arch engine\quma-cli.exe and engine\quma_engine.dll
 set ROCM_PATH=C:\path\to\rocm
 build.bat
 
@@ -217,18 +241,37 @@ cargo build --release
 REM Outputs: shell\target\release\quma.exe and shell\target\release\quma-server.exe
 ```
 
-`build.bat` locates ROCm in this order: `ROCM_PATH`, `ROCM_ROOT`, then the script default, and auto-detects the installed Windows SDK version.
-
-On Radeon 890M (`gfx1150`), the CLI and DLL automatically select the optimized Qwen4 kernels. See [GFX11 correctness checks and pure B=1 benchmarks](engine/tests/README.md).
+`build.bat` locates ROCm in this order: `ROCM_PATH`, `ROCM_ROOT`, then the script default, and auto-detects the installed Windows SDK version. On Radeon 890M (`gfx1150`) and high-CU RDNA 3 / 3.5 GPUs, the CLI and DLL automatically select the matching optimized dispatch plan. See [GFX11 correctness checks and pure B=1 benchmarks](engine/tests/README.md).
 
 ```bash
-# Linux AMD GFX90C (GCN 5.1 / Vega 8) zero-dependency /dev/kfd engine (no ROCm / Vulkan runtime required)
+# Linux AMD GFX11xx native HIP engine + OpenAI-compatible server (requires ROCm; set ROCM_PATH or HIPCXX if needed)
+./build.sh
+# Outputs: engine/build-linux/quma-cli and engine/build-linux/libquma_engine.so
+
+cd shell
+cargo build --release -p quma-server
+# Launch Linux OpenAI server (add --hip-conservative if your ROCm/kernel hits MES queue resets)
+./target/release/quma-server \
+  --engine ../engine/build-linux/libquma_engine.so \
+  --model /path/to/qwen4-35b-a3b-gfx11.quma \
+  --ple /path/to/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file \
+  --draft /path/to/dflash-Qwen4-35B-A3B-Q8_0.gguf \
+  --tokenizer /path/to/tiktoken.model \
+  --port 8080
+```
+
+```bash
+# Linux / Windows AMD GFX90C (GCN 5.1 / Vega 8) zero-SDK engine (/dev/kfd on Linux, dynamic amdhip64.dll on Windows)
 cmake -S engine/gfx90c -B engine/gfx90c/build -DCMAKE_BUILD_TYPE=Release
 cmake --build engine/gfx90c/build -j
-# Output: engine/gfx90c/build/quma-cli (embeds 107 zero-spill gfx90c HSACO kernels)
+# Output: engine/gfx90c/build/quma-cli (embeds 138 zero-spill gfx90c HSACO kernels)
 ```
 
 ```cmd
+REM Windows Intel Xe2-LPG (Lunar Lake / Arc 140V · 130V) zero-SDK Level Zero engine (MSVC or MinGW-w64 only, no oneAPI)
+engine\xe2\build.bat
+REM Output: engine\xe2\build\quma_xe2.exe (static KERNEL32.dll only, 159/159 zero-spill kernels)
+
 REM Windows Intel Gen12.2 Xe-LP (UHD Graphics 770) zero-SDK Level Zero engine (MSVC or MinGW-w64 only, no oneAPI)
 engine\xelp\build.bat
 REM Output: engine\xelp\build\quma_xelp.exe (static KERNEL32.dll only, 93/93 zero-spill kernels)
@@ -243,10 +286,10 @@ REM Output: engine\xelp\build\quma_xelp.exe (static KERNEL32.dll only, 93/93 zer
 REM Pure batch-1 decoding
 engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file -n 256
 
-REM Adaptive tree speculative decoding with a DFlash2 drafter (Q4_0 GGUF, Q8_0 GGUF, or BF16 .safetensors)
+REM Adaptive tree speculative decoding with DFlash2 (supports both greedy and lossless --temp > 0 speculative sampling)
 engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf -n 300
 
-REM Check that speculative output is bit-identical to batch-1 decoding
+REM Verify bit-exact parity vs batch-1 decoding (works for greedy as well as --temp / penalty sampling)
 engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --ple weights\Qwen4-35B-A3B-engram-IQ4_NL\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --draft weights\Qwen4-35B-A3B-DFlash2\dflash-Qwen4-35B-A3B-Q8_0.gguf --verify-spec -n 200
 ```
 
@@ -256,15 +299,16 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 
 ### General Requirements (Pre-built Release Binaries — Recommended)
 
-- Windows 11 x64
+- Windows 11 x64 (Linux is distributed as a source-build bundle via `./build.sh` or `cmake`)
 - A supported desktop/mobile UMA iGPU platform (see [Hardware](#hardware) above)
 - `>= 16 GB` physical RAM; NVMe SSD with at least 30 GB free space recommended
-- **Zero GPU compute SDK required**: no ROCm / oneAPI installation needed
+- **Zero GPU compute SDK required on Windows**: no ROCm / oneAPI installation needed
 
 ### Platform-Specific Notes
 
-- **AMD `GFX11xx` (RDNA 3 / 3.5 — `gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`)**: Combined GPU-accessible memory (BIOS dedicated UMA + WDDM shared memory) of **11 GiB or more** (24 GB / 32 GB+ RAM laptops work out of the box even with Auto / 512M / 4G UMA; 16 GB RAM machines still require 8 GiB BIOS UMA to reach ~11.74 GiB combined); modern AMD Adrenalin drivers already include WHQL HIP 7 in `System32` (0 MiB extra runtime download), and older drivers work out of the box with the ~48 MiB Fallback HIP Runtime ZIP attached to GitHub Releases.
-- **AMD `GFX90C` (GCN 5.1 / Vega 8, Linux `/dev/kfd`)**: Linux 6.12+ with read/write access to `/dev/kfd` and `/dev/dri/renderD*`, 32 GiB RAM and 16 GiB BIOS UMA recommended; zero ROCm / HIP / Vulkan runtime dependency.
+- **AMD `GFX11xx` (RDNA 3 / 3.5 — `gfx1103` / `gfx1150` / `gfx1151` / `gfx1152`)**: Combined GPU-accessible memory (BIOS dedicated UMA + WDDM shared memory) of **11 GiB or more** (24 GB / 32 GB+ RAM laptops work out of the box even with Auto / 512M / 4G UMA; 16 GB RAM machines still require 8 GiB BIOS UMA to reach ~11.74 GiB combined); modern AMD Adrenalin drivers already include WHQL HIP 7 in `System32` (0 MiB extra runtime download), and older drivers work out of the box with the ~48 MiB Fallback HIP Runtime ZIP attached to GitHub Releases. On Linux, requires ROCm HIP runtime (tested with ROCm 7.2.3) and `/dev/kfd` access.
+- **AMD `GFX90C` (GCN 5.1 / Vega 8)**: On Linux, requires Linux 6.12+ with read/write access to `/dev/kfd` and `/dev/dri/renderD*` (zero ROCm / HIP / Vulkan dependency), 32 GiB RAM and 16 GiB BIOS UMA recommended; on Windows, dynamically loads system `amdhip64.dll` with automatic COv5→COv4 fallback (`<= 10.0 GiB` total footprint).
+- **Intel `Xe2-LPG` (Lunar Lake / Arc 140V · 130V, Windows native Level Zero CLI)**: Windows 11 x64 with Intel Graphics Driver (dynamically loads `System32\ze_loader.dll` and lazily loads `OpenCL.dll` only on ZEBin cache miss, zero oneAPI SDK dependency); `>= 32 GB` RAM recommended (strict `<= 11.00 GiB` GPU footprint).
 - **Intel `Xe-LP` (Gen12.2 / UHD Graphics 770, Windows native Level Zero CLI)**: Windows 11 x64 with Intel Graphics Driver (dynamically loads `System32\ze_loader.dll` and isolated-child lazy `OpenCL.dll`, zero oneAPI SDK dependency); `>= 32 GB` RAM recommended (`17.19 GiB` PeakWS for `uhd-w4s`, `13.44 GiB` for compact `uhd-int3`).
 
 <!-- Add platform-specific notes for upcoming backends here -->
@@ -273,11 +317,11 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 <summary><b>Build From Source (Developers)</b></summary>
 
 - Hardware and OS above
-- Windows 10/11 SDK + MSVC Build Tools
+- Windows 10/11 SDK + MSVC Build Tools (Windows) or GCC 14+ / Clang + CMake 3.20+ (Linux)
 - Rust stable toolchain (`cargo` / `rustc`, required only when building `shell/`)
-- **AMD `GFX11xx` engine backend**: ROCm for Windows with HIP and `clang++` (tested with ROCm 10.2.0 and AMD clang 24.0.0)
-- **AMD `GFX90C` engine backend (Linux)**: GCC 14+ / Clang (C++20) and CMake 3.20+ (107-kernel HSACO is pre-embedded; ROCm Clang is only needed to rebuild `.hip` kernels)
-- **Intel `Xe-LP` engine backend (Windows)**: MSVC Build Tools or MinGW-w64 GCC (C++17) only — zero Intel oneAPI / OpenCL SDK required
+- **AMD `GFX11xx` engine backend**: ROCm for Windows (tested with ROCm 10.2.0 / AMD clang 24.0.0) or Linux ROCm (tested with ROCm 7.2.3)
+- **AMD `GFX90C` engine backend**: GCC / Clang / MSVC (C++20) and CMake 3.20+ (138-kernel HSACO is pre-embedded; ROCm Clang is only needed to rebuild `.hip` kernels)
+- **Intel `Xe2-LPG` / `Xe-LP` engine backends (Windows)**: MSVC Build Tools or MinGW-w64 GCC (C++17) only — zero Intel oneAPI / OpenCL SDK required
 
 </details>
 
@@ -285,7 +329,7 @@ engine\quma-cli.exe -m weights\Qwen4-35B-A3B-gfx11\qwen4-35b-a3b-gfx11.quma --pl
 
 ### GFX11xx · Radeon 780M (Qwen4-35B-A3B)
 
-Test platform: Ryzen 7 PRO 7840U / Radeon 780M 12 CU / 16 GB LPDDR5X / 8G UMA / 28W. All measurements are full end-to-end greedy generation on identical Qwen4 prompts, never run concurrently.
+Test platform: Ryzen 7 PRO 7840U / Radeon 780M 12 CU / 16 GB LPDDR5X / 8G UMA / 28W. All measurements are full end-to-end greedy generation on identical Qwen4 prompts, never run concurrently (in `v0.3.0` with `VQ4D-S10 + LM4_i8` v2 weights, `N=64` prefill, INT8 WMMA, and high-CU scheduling, 780M reaches **`276.81 tok/s`** at `3,603t` prefill and **`83.93 tok/s`** on `CODE_QS`; RX 7900 XT reaches **`1,130.42 tok/s`** at `2,048t` prefill).
 
 | Task | `llama.cpp` GPU B=1 (`IQ2_XXS`) | `llama.cpp` GPU + `Q8_0` DF2 (`phoenix_turbo`) | `Quma` Pure B=1 | **`Quma` + `Q4_0` Tree (`N=8`)** | **`Quma` + `Q8_0` Tree (`N=8`)** | **`Quma` + Native `BF16` Tree (`N=8`)** | Speedup vs `llama.cpp` GPU + DF2 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -293,15 +337,30 @@ Test platform: Ryzen 7 PRO 7840U / Radeon 780M 12 CU / 16 GB LPDDR5X / 8G UMA / 
 | **MergeSort + BinarySearch (300t)** | 31.89 tok/s | 46.76 tok/s (`acc=4.11`) | 33.63 tok/s | **94.30 tok/s** E2E / **102.54 tok/s** decode | 89.99–94.17 tok/s (`acc=6.36`) | 86.30 tok/s (`acc=5.88`) | **`+92% ~ +119%` (`2.0×–2.2×`)** |
 | **Chinese RDNA3 Tech Q&A (180t)** | 31.84 tok/s | 18.83 tok/s (`acc=1.65`) | 33.85 tok/s | **40.61 tok/s** (`acc=2.19`) | 39.38 tok/s | 40.01 tok/s (`acc=2.30`) | **`+109% ~ +116%` (`2.16×`)** |
 
-### GFX90C · Radeon Vega 8 (Qwen4-35B-A3B, Linux `/dev/kfd`)
+### GFX90C · Radeon Vega 8 (Qwen4-35B-A3B, 138-Kernel Unified Medium, Linux `/dev/kfd`)
 
-Test platform: Ryzen 7 5800H / Radeon Vega 8 (`gfx90c`, 8 CU) / 32 GB DDR4-3200 / 16G UMA / Debian 13 Linux 6.12, bare-metal `/dev/kfd` with zero ROCm/Vulkan dependencies. All measurements are full end-to-end greedy generation on identical prompts (`-n 128`, total footprint `<= 10.0 GiB`, bit-exact under `--verify-spec`), never run concurrently.
+Test platform: Ryzen 7 5800H / Radeon Vega 8 (`gfx90c`, 8 CU) / 32 GB DDR4-3200 / 16G UMA / Debian 13 Linux 6.12, bare-metal `/dev/kfd` with zero ROCm/Vulkan dependencies, unified `qwen4-35b-a3b-gfx90c-medium.quma` (`PPL = 3.5395`, peak footprint `<= 10.0 GiB`, `78/78` passing & bit-exact under `--verify-spec`).
 
-| Task | `llama.cpp` Vulkan B=1 (`APEX-I-Mini`) | `llama.cpp` Vulkan + `MTP1` | `Quma` Pure B=1 | **`Quma` `4a_bm` + `W4` Tree** | **`Quma` `4a_exact` + `W4` Tree** | **`Quma` `sens_w4` + `W4` Tree** | Speedup vs `llama.cpp` Vulkan B=1 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **English Code (128t)** | 14.60 tok/s | 16.9 tok/s | 22.5–22.8 tok/s | **56.62 tok/s** (`K=6`, `acc=5.52`) | **52.76 tok/s** (`K=6`, `acc=5.29`) | 46.24 tok/s (`K=6`, `acc=4.70`) | **`3.17×–3.88×`** |
-| **Algorithm (128t)** | 14.60 tok/s | 16.2 tok/s | 22.5–22.8 tok/s | 33.48 tok/s (`K=4`, `acc=2.82`) | 30.08 tok/s (`K=4`, `acc=2.57`) | **39.14 tok/s** (`K=4`, `acc=3.41`) | **`2.06×–2.68×`** |
-| **Chinese Q&A (128t)** | 14.60 tok/s | 16.3 tok/s | 22.5–22.8 tok/s | **25.91 tok/s** (`Chain K=2`, `acc=1.76`) | 25.28 tok/s (`K=4`, `acc=2.12`) | 24.55 tok/s (`K=4`, `acc=2.10`) | **`1.68×–1.77×`** |
+| Benchmark | Measured Result | Peak Footprint | Notes / Lift |
+| :--- | :--- | :---: | :--- |
+| **Pure B=1 Decode (`-n 128`)** | **`22.54 tok/s`** | `9.695 GiB` | `1.54×` `llama.cpp` Vulkan B=1 (`14.60 tok/s`) |
+| **English Code (`K=6`, `W4` DF2)** | **`55.78 tok/s`** (`acc=5.52`) | `9.869 GiB` | **`3.82×`** Vulkan B=1 (`W8` DF2 `54.26 tok/s`, `9.989 GiB`) |
+| **Algorithm (`K=4`, `W4` DF2)** | **`31.01 tok/s`** (`acc=3.06`) | `9.869 GiB` | **`2.12×`** Vulkan B=1 |
+| **ZH-Prose (`K=4`, `W4` + B=1 Bypass)** | **`23.85 tok/s`** (`+18.4%`) | `9.869 GiB` | Zero-hole unbiased EMA adaptive bypass |
+| **Batch Prefill `PF512` / `PF2048`** | **`163.10`** / **`143.45 tok/s`** | `<= 9.87 GiB` | `1.60–1.71×` vs `PF8` (`+0.0 MiB` VRAM) |
+
+### Intel Xe2-LPG · Arc 140V (Qwen4-35B-A3B, Windows Native Level Zero)
+
+Test platform: Intel Core Ultra 7 258V / Arc 140V (Lunar Lake, Xe2-LPG) / 32 GB LPDDR5X-8533 / Windows 11 (driver `32.0.101.9261`, `ctx=4096`, `IQ4_NL` PLE ON, strictly serial; full-throttle `SCR=0` and matched-state `SCR=1` labeled).
+
+| Workload / Metric | `llama.cpp b13801` Vulkan (`UD-IQ1_S/M`, `SCR=1`) | `Quma-Xe2` Pure `N=1` | `Quma-Xe2` `P1` + `Q8_0` Tree | **`Quma-Xe2` `P2-Deep14` + `Q8_0` Tree** | Lift / Quality |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Prefill `1,927t` (`c=128`)** | `320.5 tok/s` | — | `560.2` (`SCR=1`) / `557.2` (`SCR=0`) | **`579.1 tok/s`** (`SCR=0`) | **`1.75×`** (`SCR=1`) / **`3.15×`** vs `N=16` |
+| **Prefill `3,819t` (`c=128`)** | — | — | `408.4` (`SCR=1`) / `501.9` (`SCR=0`) | **`526.6 tok/s`** (`SCR=0`) | `P2` `+4.9%` (`SCR=0`) |
+| **Pure `N=1` Decode** | `24.3–25.2 tok/s` | `36.8–37.9` (`SCR=1`) / **`39.5–40.2`** (`SCR=0`) | — | — | **`1.51×`** Vk / **`3.35×`** CPU (`SCR=1`) |
+| **EN Code `LRUCache`** | `37.0–44.4 tok/s` (`O(1)` FAIL) | `39.6–40.2` (`SCR=0`) | `109.5` (`SCR=1`) / **`121.7`** (`SCR=0`) | **`101.9 tok/s`** (`SCR=0`, `O(1)` **PASS**) | **`2.46×`** length-matched / `2.96×` raw (`SCR=1`) |
+| **Algorithm `LIS`** | `10.1 tok/s` (FAIL) | `37.9` (`SCR=1`) | **`64.3 tok/s`** (`SCR=1`) | Exact LIS **PASS** | **`6.39×`** (`SCR=1`) |
+| **ZH Tech Q&A** | `13.1 tok/s` | `37.9` (`SCR=1`) | **`51.5 tok/s`** (`SCR=1`) | **`+16.2%`** speed / **`+45.7%`** acc vs `P1` | **`3.93×`** (`SCR=1`) |
 
 ### Intel Xe-LP · UHD Graphics 770 (Qwen4-35B-A3B, Windows Native Level Zero)
 
@@ -320,20 +379,21 @@ Test platform: Intel Core i7-12700 / UHD Graphics 770 (`PCI 0x8086:0x4680`, Gen1
 ## CLI Reference
 
 <details open>
-<summary><b>Launcher (<code>quma.exe</code>) &amp; Service Shell (<code>quma-server.exe</code>)</b></summary>
+<summary><b>Launcher (<code>quma.exe</code>) &amp; Service Shell (<code>quma-server</code>)</b></summary>
 
 | Command / Flag | Description |
 | :--- | :--- |
 | `quma.exe probe [--json] [--dir <path>]` | Probe PCI GPU ID, iGPU architecture, 64-bit DXGI UMA, physical RAM, NVMe seek penalty, and runtime status. |
 | `quma.exe doctor --catalog <path> [--weights-root <dir>]` | Match hardware against `catalog.json` and verify engine DLL, weights, and runtime integrity. |
 | `quma.exe install --catalog <path> [--dir <path>] [--mirror auto\|modelscope\|hf] [--dry-run]` | Race mirrors and perform resumable chunked SHA-256 download into the content-addressed store. |
-| `quma.exe serve [--dir <path>] [--host 127.0.0.1] [--port 8080] [--device-id -1] [--no-draft] [--no-prewarm]` | Precheck port availability, auto-wire isolated runtime dir if needed, and supervise `quma-server.exe` in a Win32 Job Object. |
-| `quma-server.exe` HTTP Endpoints | `POST /v1/chat/completions` (SSE / JSON), `GET /v1/models`, `GET /v1/models/:id`, `GET /health`, `POST /v1/quma/reset`. |
+| `quma.exe serve [--dir <path>] [--host 127.0.0.1] [--port 8080] [--ctx 2048] [--default-thinking high] [--greedy-lock] [--no-draft] [--no-prewarm]` | Precheck port availability, auto-wire isolated runtime dir if needed, and supervise `quma-server` in a Win32 Job Object (unlocks lossless speculative sampling by default with official Qwen4 defaults; `--greedy-lock` locks deterministic greedy mode). |
+| `quma-server` Linux-only Flag | `--hip-conservative`: single hardware queue, disables hipGraph, prewarming, SDMA, and pageable USERPTR to avoid MES queue resets on affected ROCm/kernel combos. |
+| `quma-server` HTTP Endpoints | `POST /v1/chat/completions` (SSE / JSON, with `presence_penalty` / `frequency_penalty` / `repetition_penalty`), `GET /v1/models`, `GET /v1/models/:id`, `GET /health`, `POST /v1/quma/reset`. |
 
 </details>
 
 <details>
-<summary><b>Pure Engine CLI (<code>engine\quma-cli.exe</code>)</b></summary>
+<summary><b>Pure Engine CLI (<code>engine\quma-cli.exe</code> / <code>quma-cli</code>)</b></summary>
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -342,19 +402,23 @@ Test platform: Intel Core i7-12700 / UHD Graphics 770 (`PCI 0x8086:0x4680`, Gen1
 | `--draft <path>` | none | DFlash2 drafter weights: `Q4_0` GGUF, `Q8_0` GGUF, or BF16 `.safetensors`. Without it, decoding is plain batch 1. |
 | `-n <count>` | `64` | Number of tokens to generate. |
 | `--ctx <length>` | `2048` | Context length. |
+| `--temp <t>` | `0.0` | Sampling temperature; `0` runs pure greedy, `> 0` runs exact lossless deterministic-tree speculative sampling. |
+| `--top-p <p>` / `--top-k <k>` | `1.0` / `0` | Nucleus sampling threshold and Top-K cutoff (`0` = full vocabulary). |
+| `--presence-penalty` / `--frequency-penalty` / `--repeat-penalty` | `0.0` / `0.0` / `1.0` | Request-scoped generated-token penalties (prompt tokens are never penalized). |
+| `--seed <u64>` | `0` | Deterministic SplitMix64 sampling seed. |
 | `--draft-n <n>` | `8` | Tree nodes verified per speculative round (clamped to 2–8). |
 | `--draft-vocab <size>` | `0` (auto) | Drafter vocabulary size; `0` adapts it to the prompt and the tokens being generated. |
 | `--tree-temp <t>` | `2.0` | Temperature used when building the draft tree. |
 | `--spec-mode <mode>` | `tree` | `tree` or `chain` drafting. |
 | `--adapt` / `--no-adapt` | adapt on | Turn the adaptive verify-budget and draft-depth scheduler on or off. |
-| `--verify-spec` | off | Check that speculative output is bit-identical to batch-1 decoding. |
+| `--verify-spec` | off | Check that speculative output is bit-identical to batch-1 decoding (works for both greedy and sampled/penalized modes). |
 | `--no-graph` | off | Disable `hipGraph` capture and replay. |
 | `--profile` | off | Print a per-module timing breakdown for batch sizes 1, 5, 6, and 8. |
 | `--bench-steps` | off | Benchmark 40-layer step times for batch sizes 1, 5, 6, and 8. |
 | `--debug-det` | off | Run the determinism check and exit. |
 | `--debug-draft` | off | Print drafter diagnostics for the first rounds. |
 | `--moe-gu-scale <s>` | `1.063` | Runtime scale for the MoE `gate_up` output. |
-| `--moe-dn-scale <s>` | `1.042` | Runtime scale for the MoE `down` output. |
+| `--moe-dn-scale <s>` | auto (`1.0` v2 / `1.042` v1) | Runtime scale for the MoE `down` output. |
 | `--dump-logits <path>` | none | Write the logits after the prompt to a file (raw float32) and print the top 5. |
 | `--tokens <ids>` | built-in prompt | Prompt as comma-separated token IDs. |
 
@@ -362,10 +426,10 @@ Test platform: Intel Core i7-12700 / UHD Graphics 770 (`PCI 0x8086:0x4680`, Gen1
 
 ## Known Limitations
 
-- **`GFX11xx` (RDNA 3 / 3.5)**: The APU must expose at least **11 GiB** of combined GPU-accessible memory (`DedicatedVideoMemory + SharedSystemMemory`, with `>= 16 GB` physical RAM recommended; 24 GB / 32 GB+ RAM machines work even with 4 GiB or Auto/512M UMA, whereas 16 GB RAM machines still require 8 GiB BIOS UMA to reach ~11.74 GiB combined). Inference runs strictly single-flight — avoid running other heavy GPU workloads concurrently.
-- **`GFX90C` (GCN 5.1 / Vega 8)**: `0.2.1` provides the Linux `/dev/kfd` source-built CLI engine and converters (`engine/gfx90c/`); the Windows launcher, OpenAI service shell, and pre-built bundles remain `GFX11xx`-only.
-- **`Intel Xe-LP` (Gen12.2 / UHD Graphics 770)**: Currently provides the zero-SDK native Windows Level Zero CLI engine and offline converter (`engine/xelp/`) plus weight manifests (`bundles/manifests/qwen4-35b-a3b-xelp.json` and `qwen4-35b-a3b-xelp-int3.json`); Windows launcher and OpenAI service shell (`quma_engine.dll`) integration is planned.
-- **Speculative decoding**: DFlash2 tree speculative decoding applies to greedy decoding (`temperature = 0`); `temperature > 0` falls back to pure batch-1 sampling.
+- **`GFX11xx` (RDNA 3 / 3.5)**: The APU must expose at least **11 GiB** of combined GPU-accessible memory (`DedicatedVideoMemory + SharedSystemMemory`, with `>= 16 GB` physical RAM recommended; 24 GB / 32 GB+ RAM machines work even with 4 GiB or Auto/512M UMA, whereas 16 GB RAM machines still require 8 GiB BIOS UMA to reach ~11.74 GiB combined). Inference runs strictly single-flight — avoid running other heavy GPU workloads concurrently. On Linux, `quma-server` and `quma-cli` are built and launched directly from source.
+- **`GFX90C` (GCN 5.1 / Vega 8)**: Provides the Linux `/dev/kfd` and zero-SDK Windows dynamic `amdhip64.dll` source-built CLI engine and converters (`engine/gfx90c/`, 138-kernel HSACO); the Windows launcher and OpenAI service shell remain `GFX11xx`-only.
+- **`Intel Xe2-LPG` (Arc 140V / 130V) & `Intel Xe-LP` (UHD Graphics 770)**: Currently provide zero-SDK native Windows Level Zero CLI engines, offline converters (`engine/xe2/`, `engine/xelp/`), and weight manifests; Windows launcher and OpenAI service shell integration is planned.
+- **Speculative sampling & defaults**: All four architectures support exact lossless deterministic-tree speculative sampling (`temperature > 0`) and repetition penalties. `quma-server` / `quma serve` unlocks sampling by default using official Qwen4 Thinking/Non-thinking defaults; pass `--greedy-lock` or send `temperature: 0` for deterministic greedy benchmarks.
 
 ## Directory Layout
 
@@ -379,30 +443,35 @@ Quma/
 ├── CHANGELOG.md                          Release history
 ├── LICENSE                               MITNC-1.0 license
 ├── .gitignore                            Files kept out of version control
-├── build.bat                             Builds both engine\quma-cli.exe and engine\quma_engine.dll
-├── engine/                               Pure bare-metal C++/HIP engine (zero tokenizer / zero HTTP)
-│   ├── quma_capi.h                       Pure token-ID C ABI v1.0 header (extern "C")
-│   ├── quma_engine_dll.cu                Hardened DLL exports, graph prewarm, and error-safe lifecycle
+├── build.bat                             Windows build script for engine\quma-cli.exe and engine\quma_engine.dll
+├── build.sh                              Linux build script for engine/build-linux/quma-cli and libquma_engine.so
+├── docs/assets/qq-group-2151071903.jpg   Quma Developer QQ Group (2151071903) QR code
+├── engine/                               Pure bare-metal C++/HIP & Level Zero engines (zero tokenizer / zero HTTP)
+│   ├── quma_capi.h                       Pure token-ID C ABI v1.1 header (v1.0 backward-compatible, extern "C")
+│   ├── quma_engine_dll.cu                Hardened library exports, graph prewarm, and error-safe lifecycle
 │   ├── quma_dflash2_lib.cuh              Library-mode DFlash2 (4-tier draft graph cache, zero exit())
-│   ├── quma_format.h                     .quma weight format definition
-│   ├── quma_kernels.cuh                  HIP kernels for the target model and speculative verify path
+│   ├── quma_format.h                     .quma weight format definition (dual v1 Base-5 + v2 VQ4D-S10/LM4_i8)
+│   ├── quma_host.h / quma_ple.h          Cross-platform (Windows/Linux) file mapping and validated PLE reader
+│   ├── quma_kernels.cuh                  HIP kernels for target model, INT8 WMMA prefill, and lossless sampling/penalties
 │   ├── quma_dflash2.cuh                  CLI DFlash2 drafter and adaptive tree scheduler
 │   ├── quma_engine.cu                    CLI entry point, PLE reader, and hipGraph orchestration
-│   ├── gfx90c/                           AMD GCN 5.1 (Vega 8) zero-dep Linux /dev/kfd engine, 107-kernel HSACO, converters & tests
+│   ├── gfx90c/                           AMD GCN 5.1 (Vega 8) Linux /dev/kfd + Windows dynamic HIP engine, 138-kernel HSACO, converters & tests
+│   ├── xe2/                              Intel Xe2-LPG (Arc 140V) zero-SDK Windows Level Zero engine, 159 zero-spill OpenCL 3.0 kernels & converters
 │   └── xelp/                             Intel Gen12.2 Xe-LP (UHD 770) zero-SDK Windows Level Zero engine, 93 zero-spill OpenCL 3.0 kernels & converter
 ├── shell/                                Zero-dependency Rust Launcher & Service Shell (+crt-static)
 │   ├── Cargo.toml                        Cargo workspace manifest
 │   ├── .cargo/config.toml                Windows MSVC static CRT config
 │   └── crates/
-│       ├── quma-core/                    Shared schemas, SHA-256, content-addressed BlobStore, C ABI types
-│       ├── quma-server/                  OpenAI HTTP/SSE Service Shell (tiktoken, UTF-8 FSM, DLL host)
-│       └── quma-launcher/                Launcher (DXGI probe, mirror racer, resumable downloader, Job Object)
+│       ├── quma-core/                    Shared schemas, SHA-256, content-addressed BlobStore, C ABI v1.1 types
+│       ├── quma-server/                  OpenAI HTTP/SSE Service Shell (Windows/Linux, tiktoken, UTF-8 FSM, tool-arg order)
+│       └── quma-launcher/                Windows Launcher (DXGI probe, mirror racer, resumable downloader, Job Object)
 └── bundles/                              Logical inference bundle catalog, manifests, and locked presets
     ├── catalog.json                      Hardware PCI/UMA match rules and bilingual BIOS UMA diagnostics
     ├── manifests/qwen4-35b-a3b-gfx11.jsonContent-addressed bundle manifest (engine/runtime/weights/shared)
+    ├── manifests/qwen4-35b-a3b-xe2.json  Intel Xe2-LPG (Arc 140V `P2-Deep14`) bundle manifest
     ├── manifests/qwen4-35b-a3b-xelp.json Intel Gen12.2 Xe-LP champion 4-bit (`uhd-w4s`) bundle manifest
     ├── manifests/qwen4-35b-a3b-xelp-int3.json Intel Gen12.2 Xe-LP compact 3-bit (`uhd-int3`) bundle manifest
-    └── presets/qwen4-35b-a3b-gfx11.json  Hardware-locked optimal parameters for RDNA 3 / 3.5 8G UMA
+    └── presets/qwen4-35b-a3b-gfx11.json  Hardware-locked optimal parameters for RDNA 3 / 3.5 (with Qwen4 sampling defaults)
 ```
 
 </details>
@@ -419,16 +488,26 @@ Quma/
 | [版本](README.md#版本) | [Versions](#versions) | Platform editions, weight repository links, file list, and license |
 | [兼容客户端](README.md#兼容客户端) | [Compatible Clients](#compatible-clients) | OpenAI-compatible ecosystem apps and tools |
 | [快速部署](README.md#快速部署) | [Quick Deploy](#quick-deploy) | Hand one prompt to an agent and finish local deployment in one go |
-| [快速开始](README.md#快速开始) | [Quick Start](#quick-start) | Pre-built release quick start, source build, and CLI examples |
+| [快速开始](README.md#快速开始) | [Quick Start](#quick-start) | Pre-built release quick start, Windows/Linux source build, and CLI examples |
 | [环境要求](README.md#环境要求) | [Prerequisites](#prerequisites) | General and platform prerequisites plus source-build toolchain |
 | [性能基准](README.md#性能基准) | [Benchmarks](#benchmarks) | Per-platform comparison benchmarks |
 | [CLI 参数](README.md#cli-参数) | [CLI Reference](#cli-reference) | Launcher, Service Shell, and engine CLI flags |
 | [已知限制](README.md#已知限制) | [Known Limitations](#known-limitations) | Known limitations |
 | [目录结构](README.md#目录结构) | [Directory Layout](#directory-layout) | Repository layout and module map |
+| [开发交流与反馈](README.md#开发交流与反馈) | [Community & Feedback](#community--feedback) | Quma Developer QQ Group (`2151071903`) and GitHub Issues |
 | [许可协议](README.md#许可协议) | [License](#license) | Code under MITNC-1.0, weights under Apache 2.0 |
 | [更新日志](CHANGELOG.md) | [Changelog](CHANGELOG.md) | Release history and change details |
 
 </details>
+
+## Community & Feedback
+
+Join the **Quma Developer QQ Group: `2151071903`** to discuss iGPU architecture support, benchmark results, weight deployment, and contributions — or open an issue on [GitHub Issues](https://github.com/Zenon-Chen/Quma/issues).
+
+<p align="center">
+  <img src="docs/assets/qq-group-2151071903.jpg" alt="Quma Developer QQ Group 2151071903" width="260"><br>
+  <sub>Scan to join Quma Developer QQ Group: <b>2151071903</b></sub>
+</p>
 
 ## License
 
@@ -441,5 +520,7 @@ Thanks to [llama.cpp](https://github.com/ggml-org/llama.cpp) and [Unsloth](https
 Our very special thanks go to BeatSeat, who provided tremendous help to this project.
 
 Thanks to frankandleaf and emikeliu for the inspiration and unstinting support.
+
+Thanks to all community contributors — especially our `v0.3.0` first-time contributors **[@kamilikk](https://github.com/kamilikk)** (PR #7), **[@CloverIris](https://github.com/CloverIris)** (PR #6), **[@philippe-granet](https://github.com/philippe-granet)** (PR #13), and **[@lyongji](https://github.com/lyongji)** (PR #16), as well as earlier contributor **[@yuunnn-w](https://github.com/yuunnn-w)** (PR #5).
 
 <sub><a href="LICENSE">MITNC-1.0 License</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="README.md">简体中文</a></sub>
