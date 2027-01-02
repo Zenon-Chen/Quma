@@ -96,11 +96,32 @@ struct QumaMtpRefs {
     QumaLayerRefs layer{}; // Full-attention QSA + MoE + ShExp (blk.40)
 };
 
+struct QumaArenaSlab {
+    uint64_t     arena_off = 0; // Byte offset in [0, hdr.gpu_arena_bytes)
+    uint64_t     nbytes    = 0;
+    DeviceBuffer buf{};
+};
+
 class QumaModel {
 public:
-    QumaHeader    hdr{};
-    DeviceBuffer  uma_buf{};
-    DeviceBuffer  gtt_buf{};
+    QumaHeader                 hdr{};
+    DeviceBuffer               uma_buf{};
+    DeviceBuffer               gtt_buf{};
+    std::vector<QumaArenaSlab> uma_slabs;
+    std::vector<QumaArenaSlab> gtt_slabs;
+
+    uint64_t total_uma_bytes() const {
+        if (uma_buf.gpu_va) return uma_buf.size;
+        uint64_t sum = 0;
+        for (const auto & s : uma_slabs) if (s.buf.is_vram) sum += s.buf.size;
+        return sum;
+    }
+    uint64_t total_gtt_bytes() const {
+        uint64_t sum = gtt_buf.gpu_va ? gtt_buf.size : 0;
+        for (const auto & s : uma_slabs) if (!s.buf.is_vram) sum += s.buf.size;
+        for (const auto & s : gtt_slabs) sum += s.buf.size;
+        return sum;
+    }
 
     // Global GPU tensors
     uint64_t      head_hc_norm = 0;
@@ -238,6 +259,14 @@ public:
         if (embd_fd_ >= 0) { ::close(embd_fd_); embd_fd_ = -1; }
 #endif
         if (backend_) {
+            for (auto & s : gtt_slabs) {
+                if (s.buf.gpu_va) backend_->free_buf(s.buf);
+            }
+            for (auto & s : uma_slabs) {
+                if (s.buf.gpu_va) backend_->free_buf(s.buf);
+            }
+            gtt_slabs.clear();
+            uma_slabs.clear();
             if (gtt_buf.gpu_va) backend_->free_buf(gtt_buf);
             if (uma_buf.gpu_va) backend_->free_buf(uma_buf);
             backend_ = nullptr;
@@ -286,18 +315,117 @@ public:
             dmap[std::string(d.name, nlen)] = d;
         }
 
-        // Allocate dual-heap GPU arenas (UMA fast VRAM + optional GTT spillover)
+        // Helper: multi-slab tensor-boundary allocation fallback when a single monolithic
+        // allocation exceeds OS/driver single-buffer caps (e.g. Windows WDDM ~5 GiB hipMalloc cap).
+        auto alloc_multi_slab = [&](bool is_gtt_region, std::vector<QumaArenaSlab> & out_slabs) -> bool {
+            struct Span { uint64_t start, end; };
+            std::vector<Span> raw;
+            for (const auto & d : descs) {
+                if ((d.flags & QUMA_FLAG_ON_CPU) != 0 || d.nbytes == 0) continue;
+                const bool d_gtt = ((d.flags & QUMA_FLAG_GTT_OK) != 0);
+                if (d_gtt != is_gtt_region) continue;
+                raw.push_back({ d.offset, d.offset + d.nbytes });
+            }
+            if (raw.empty()) return true;
+            std::sort(raw.begin(), raw.end(), [](const Span & a, const Span & b) {
+                return a.start < b.start || (a.start == b.start && a.end < b.end);
+            });
+            // Merge strictly-overlapping intervals into atomic non-splittable spans
+            // (keep adjacent disjoint tensors separate so slabs split cleanly at tensor boundaries!)
+            std::vector<Span> spans;
+            for (const auto & r : raw) {
+                if (spans.empty() || r.start >= spans.back().end) {
+                    spans.push_back(r);
+                } else if (r.end > spans.back().end) {
+                    spans.back().end = r.end;
+                }
+            }
+
+            uint64_t slab_cap = 2ULL * 1024ULL * 1024ULL * 1024ULL; // Start at 2 GiB per slab
+            bool vram_exhausted = is_gtt_region;
+            size_t idx = 0;
+            while (idx < spans.size()) {
+                // Greedily group spans up to current slab_cap
+                size_t end_idx = idx + 1;
+                const uint64_t base_off = spans[idx].start;
+                while (end_idx < spans.size()) {
+                    const uint64_t cand_bytes = spans[end_idx].end - base_off;
+                    if (cand_bytes > slab_cap) break;
+                    ++end_idx;
+                }
+
+                // Attempt allocation; if multi-span slab fails, halve group until single span,
+                // then fall back to GTT (hipHostMalloc) if VRAM heap is full.
+                DeviceBuffer db{};
+                uint64_t slab_bytes = 0;
+                while (true) {
+                    slab_bytes = spans[end_idx - 1].end - base_off;
+                    if (!vram_exhausted) {
+                        db = backend_->alloc_vram((size_t) slab_bytes, false);
+                    } else {
+                        db = backend_->alloc_gtt((size_t) slab_bytes, true);
+                    }
+                    if (db.gpu_va) break;
+                    if (end_idx > idx + 1) {
+                        end_idx = idx + (end_idx - idx) / 2;
+                        slab_cap = std::min(slab_cap, spans[end_idx - 1].end - base_off);
+                        continue;
+                    }
+                    // Single atomic span failed alloc_vram -> spill this and subsequent slabs to GTT
+                    if (!vram_exhausted) {
+                        vram_exhausted = true;
+                        db = backend_->alloc_gtt((size_t) slab_bytes, true);
+                        if (db.gpu_va) break;
+                    }
+                    return false;
+                }
+
+                if (!stream_file_to_gpu(fp, hdr.gpu_arena_off + base_off, db.gpu_va, slab_bytes)) {
+                    backend_->free_buf(db);
+                    return false;
+                }
+                out_slabs.push_back({ base_off, slab_bytes, db });
+                idx = end_idx;
+            }
+            return true;
+        };
+
+        // Allocate dual-heap GPU arenas (fast monolithic path first; automatic multi-slab fallback)
         if (hdr.uma_arena_bytes > 0) {
             uma_buf = backend_->alloc_vram((size_t) hdr.uma_arena_bytes, false);
-            if (!uma_buf.gpu_va || !stream_file_to_gpu(fp, hdr.gpu_arena_off, uma_buf.gpu_va, hdr.uma_arena_bytes)) {
-                std::fclose(fp); unload(); return false;
+            if (uma_buf.gpu_va) {
+                if (!stream_file_to_gpu(fp, hdr.gpu_arena_off, uma_buf.gpu_va, hdr.uma_arena_bytes)) {
+                    std::fclose(fp); unload(); return false;
+                }
+            } else {
+                if (!alloc_multi_slab(false, uma_slabs)) {
+                    std::fclose(fp); unload(); return false;
+                }
+                uint64_t v_b = 0, g_b = 0;
+                for (const auto & s : uma_slabs) {
+                    if (s.buf.is_vram) v_b += s.buf.size; else g_b += s.buf.size;
+                }
+                std::fprintf(stderr,
+                             "[QumaModel] Monolithic UMA alloc (%.1f MiB) failed; loaded via %zu slabs "
+                             "(VRAM=%.1f MiB, GTT_spill=%.1f MiB).\n",
+                             (double) hdr.uma_arena_bytes / 1048576.0, uma_slabs.size(),
+                             (double) v_b / 1048576.0, (double) g_b / 1048576.0);
             }
         }
         const uint64_t gtt_bytes = hdr.gpu_arena_bytes - hdr.uma_arena_bytes;
         if (gtt_bytes > 0) {
             gtt_buf = backend_->alloc_gtt((size_t) gtt_bytes, true);
-            if (!gtt_buf.gpu_va || !stream_file_to_gpu(fp, hdr.gpu_arena_off + hdr.uma_arena_bytes, gtt_buf.gpu_va, gtt_bytes)) {
-                std::fclose(fp); unload(); return false;
+            if (gtt_buf.gpu_va) {
+                if (!stream_file_to_gpu(fp, hdr.gpu_arena_off + hdr.uma_arena_bytes, gtt_buf.gpu_va, gtt_bytes)) {
+                    std::fclose(fp); unload(); return false;
+                }
+            } else {
+                if (!alloc_multi_slab(true, gtt_slabs)) {
+                    std::fclose(fp); unload(); return false;
+                }
+                std::fprintf(stderr,
+                             "[QumaModel] Monolithic GTT alloc (%.1f MiB) failed; loaded via %zu slabs.\n",
+                             (double) gtt_bytes / 1048576.0, gtt_slabs.size());
             }
         }
         std::fclose(fp);
@@ -315,9 +443,23 @@ public:
             unload(); return false;
         }
 
+        auto resolve_slab_va = [](const std::vector<QumaArenaSlab> & slabs, const QumaTensorDesc & d) -> uint64_t {
+            for (const auto & s : slabs) {
+                if (d.offset >= s.arena_off && d.offset - s.arena_off <= s.nbytes &&
+                    d.nbytes <= s.nbytes - (d.offset - s.arena_off)) {
+                    return s.buf.gpu_va + (d.offset - s.arena_off);
+                }
+            }
+            return 0;
+        };
         auto resolve_va = [&](const QumaTensorDesc & d) -> uint64_t {
-            return (d.flags & QUMA_FLAG_GTT_OK)
-                ? (gtt_buf.gpu_va + (d.offset - hdr.uma_arena_bytes))
+            if (d.flags & QUMA_FLAG_GTT_OK) {
+                return !gtt_slabs.empty()
+                    ? resolve_slab_va(gtt_slabs, d)
+                    : (gtt_buf.gpu_va + (d.offset - hdr.uma_arena_bytes));
+            }
+            return !uma_slabs.empty()
+                ? resolve_slab_va(uma_slabs, d)
                 : (uma_buf.gpu_va + d.offset);
         };
         auto get_va = [&](const std::string & nm, bool required = true) -> uint64_t {

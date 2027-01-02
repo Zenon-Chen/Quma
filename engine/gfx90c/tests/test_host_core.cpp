@@ -614,6 +614,89 @@ int main(int argc, char ** argv) {
         std::printf("[PASS] QumaModel negative security checks: straddle & GTT-below-boundary rejected with 0 allocs\n");
     }
 
+    // 4d: Multi-slab fallback test (simulates Windows WDDM single-buffer hipMalloc cap < uma_arena_bytes)
+    {
+        class CappedSlabMock final : public QumaBackend {
+        public:
+            struct Buf { uint64_t va; std::vector<uint8_t> data; bool is_vram; };
+            std::vector<Buf> bufs;
+            uint64_t next_va = 0x500000000ULL;
+            size_t max_single_vram = 2560; // Forces 4096 B UMA arena (off=0..512 + off=1024..3072) into 2 slabs!
+            int allocs = 0, frees = 0;
+
+            std::string device_name() const override { return "CappedSlabMock"; }
+            bool mem_info(MemInfo & out) const override { out = {1<<30,1<<30,1<<30,1<<30}; return true; }
+            DeviceBuffer alloc_vram(size_t bytes, bool) override {
+                if (bytes > max_single_vram) return {};
+                DeviceBuffer d{ next_va, nullptr, bytes, (uint64_t) bufs.size() + 1, true };
+                bufs.push_back({ next_va, std::vector<uint8_t>(bytes, 0), true });
+                next_va += ((bytes + 4095) & ~size_t(4095));
+                ++allocs;
+                return d;
+            }
+            DeviceBuffer alloc_gtt(size_t bytes, bool) override {
+                DeviceBuffer d{ next_va, nullptr, bytes, (uint64_t) bufs.size() + 1, false };
+                bufs.push_back({ next_va, std::vector<uint8_t>(bytes, 0), false });
+                next_va += ((bytes + 4095) & ~size_t(4095));
+                ++allocs;
+                return d;
+            }
+            void free_buf(DeviceBuffer & b) override {
+                if (b.gpu_va) ++frees;
+                b = {};
+            }
+            bool copy_h2d(uint64_t dst_va, const void * src, size_t n) override {
+                for (auto & b : bufs) {
+                    if (dst_va >= b.va && dst_va + n <= b.va + b.data.size()) {
+                        std::memcpy(b.data.data() + (dst_va - b.va), src, n);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            bool copy_d2h(void * dst, uint64_t src_va, size_t n) override {
+                for (auto & b : bufs) {
+                    if (src_va >= b.va && src_va + n <= b.va + b.data.size()) {
+                        std::memcpy(dst, b.data.data() + (src_va - b.va), n);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            bool memset_async(uint64_t, uint8_t, size_t) override { return true; }
+            bool load_module(const void *, size_t) override { return true; }
+            KernelHandle get_kernel(const char *) override { return {1}; }
+            bool dispatch(KernelHandle, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                          const void *, size_t, uint32_t) override { return true; }
+            GraphHandle graph_begin() override { return {1}; }
+            bool graph_dispatch(GraphHandle, KernelHandle, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                const void *, size_t, uint32_t) override { return true; }
+            bool graph_end(GraphHandle) override { return true; }
+            bool graph_submit_sync(GraphHandle) override { return true; }
+            void graph_destroy(GraphHandle) override {}
+            bool sync() override { return true; }
+        };
+
+        CappedSlabMock mock;
+        {
+            QumaModel model;
+            CHECK(model.load(mock, tmp_ok, false), "Multi-slab fallback load MUST succeed");
+            CHECK(model.uma_buf.gpu_va == 0 && model.uma_slabs.size() == 2, "Expected 2 UMA slabs");
+            CHECK(model.head_hc_norm != 0 && model.head_hc_down.qs_va != 0, "Slab tensor VAs must resolve");
+            CHECK(model.head_hc_down.sc_va == model.head_hc_down.qs_va + 1536, "Slab W4 scales_off mismatch");
+            std::vector<uint8_t> got1(512), got2(2048);
+            CHECK(mock.copy_d2h(got1.data(), model.head_hc_norm, 512), "D2H slab tensor 1 failed");
+            CHECK(mock.copy_d2h(got2.data(), model.head_hc_down.qs_va, 2048), "D2H slab tensor 2 failed");
+            bool m1 = true, m2 = true;
+            for (size_t i = 0; i < 512 && m1; ++i)  m1 = (got1[i] == (uint8_t)((i * 7 + 3) & 0xFF));
+            for (size_t i = 0; i < 2048 && m2; ++i) m2 = (got2[i] == (uint8_t)(((1024 + i) * 7 + 3) & 0xFF));
+            CHECK(m1 && m2, "Multi-slab H2D payload mismatch");
+        }
+        CHECK(mock.allocs == 3 && mock.allocs == mock.frees, "Multi-slab unload leaked GPU buffers");
+        std::printf("[PASS] QumaModel multi-slab fallback: %d buffers allocated/freed cleanly, 0 straddle, 0 leaks\n",
+                    mock.allocs);
+    }
+
     std::remove(tmp_ok);
     std::remove(tmp_bad1);
     std::remove(tmp_bad2);
