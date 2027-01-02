@@ -1,0 +1,219 @@
+{
+  "schema_version": "quma.manifest.v1",
+  "bundle_id": "qwen4-35b-a3b-xelp-uhd770-int3",
+  "bundle_version": "0.2.4",
+  "model_id": "qwen4-35b-a3b",
+  "display_name": "Qwen4-35B-A3B (Intel Gen12.2 Xe-LP / UHD 770 · 0-SLM INT3 Compact + DFlash2 Q8_0)",
+  "created_at": "2027-01-02T05:30:00Z",
+  "target_hardware": {
+    "vendor_id": "0x8086",
+    "gfx_arches": [
+      "xelp_gen12"
+    ],
+    "min_combined_gpu_mem_gib": 14.5,
+    "min_combined_gpu_mem_bytes": 15569256448,
+    "min_uma_gib": 0.0,
+    "min_physical_ram_gib": 24.0,
+    "recommended_physical_ram_gib": 32.0,
+    "os": "windows-x64"
+  },
+  "storage_policy": {
+    "blob_store_layout": "sha256_fanout_2",
+    "blob_path_template": "blobs/sha256/{sha256[0:2]}/{sha256}",
+    "deduplicate_shared_assets": true,
+    "verify_sha256_on_download": true,
+    "verify_size_on_launch": true
+  },
+  "components": {
+    "engine": {
+      "component_id": "quma-engine-xelp-cli",
+      "version": "0.2.4",
+      "abi_version": "cli",
+      "abi_major": 0,
+      "abi_minor": 0,
+      "license": "MITNC-1.0",
+      "license_url": "https://github.com/Zenon-Chen/Quma/blob/main/LICENSE",
+      "independent_update": false,
+      "entry_dll": "",
+      "expected_exports": [],
+      "files": [],
+      "notes": "Zero-SDK source-built Windows Level Zero CLI engine (build via engine\\xelp\\build.bat -> engine\\xelp\\build\\quma_xelp.exe). Static PE imports: KERNEL32.dll ONLY. 93/93 kernels verified 0 B spill, GRF<=128, DPAS=0."
+    },
+    "runtime": {
+      "component_id": "intel-l0-ocl-system32",
+      "version": "32.0.101",
+      "resolution_strategy": "system32_driver_only",
+      "probe_order": [
+        "system32_intel_ze_loader",
+        "system32_intel_opencl_lazy"
+      ],
+      "system32_whql_fast_path": {
+        "probe_method": "LoadLibraryA(\"ze_loader.dll\") at startup; isolated child LoadLibraryA(\"OpenCL.dll\") lazily only on ZEBin cache miss",
+        "required_system32_files": [
+          "ze_loader.dll",
+          "OpenCL.dll"
+        ],
+        "download_bytes": 0
+      },
+      "files": []
+    },
+    "weights": {
+      "component_id": "qwen4-35b-a3b-xelp-uhd770-int3-quma",
+      "version": "3.0.0",
+      "license": "Apache-2.0",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "format": "quma-v3",
+      "quma_magic": "QZEN4V1\\0",
+      "moe_mode": "QUMA_MOE_UHD_INT3",
+      "arch_specific": true,
+      "arch_scope": [
+        "xelp_gen12"
+      ],
+      "files": [
+        {
+          "role": "target_model",
+          "filename": "qwen4-35b-a3b-uhd770-int3.quma",
+          "repo_relpath": "Qwen4-35B-A3B-xelp/qwen4-35b-a3b-uhd770-int3.quma",
+          "size_bytes": 14697438208,
+          "sha256": "2d53c1cdcf61a1da69fe6a380b9b80a415e0fed60b21b7106acfe7d1a0b48359",
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/Qwen4-35B-A3B-xelp/qwen4-35b-a3b-uhd770-int3.quma"
+            }
+          ]
+        }
+      ]
+    },
+    "shared_assets": {
+      "deduplication_scope": "global_content_addressed",
+      "arch_specific": false,
+      "license": "Apache-2.0",
+      "assets": [
+        {
+          "asset_id": "qwen4-35b-a3b-ple-iq4_nl",
+          "role": "ple_table",
+          "required": true,
+          "filename": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+          "repo_relpath": "Qwen4-35B-A3B-engram-IQ4_NL/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "io_profile": "random_read_qd16_nvme_preferred",
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/Qwen4-35B-A3B-engram-IQ4_NL/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/TurmpC/Quma/resolve/main/Qwen4-35B-A3B-engram-IQ4_NL/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+            },
+            {
+              "name": "huggingface_upstream_unsloth",
+              "region": "global",
+              "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+            }
+          ]
+        },
+        {
+          "asset_id": "qwen4-35b-a3b-dflash2-q8_0",
+          "role": "draft_model",
+          "required": true,
+          "filename": "dflash-Qwen4-35B-A3B-Q8_0.gguf",
+          "repo_relpath": "Qwen4-35B-A3B-DFlash2/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+          "size_bytes": 431124256,
+          "sha256": "7c20e98735f923ba7b9f2457a3057f93f1c31bc8186bc017d05b5c40978322e7",
+          "vram_footprint_mib": 288,
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/ZenonChen/Quma/resolve/master/Qwen4-35B-A3B-DFlash2/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/TurmpC/Quma/resolve/main/Qwen4-35B-A3B-DFlash2/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+            },
+            {
+              "name": "modelscope_upstream_incoai",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/incoai/Qwen4-35B-A3B-DFlash2/resolve/master/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+            }
+          ]
+        },
+        {
+          "asset_id": "qwen4-tokenizer-tiktoken-canonical",
+          "role": "tokenizer_vocab",
+          "required": true,
+          "filename": "tiktoken.model",
+          "size_bytes": 4827458,
+          "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B/resolve/master/tiktoken.model"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/tiktoken.model"
+            }
+          ]
+        },
+        {
+          "asset_id": "qwen4-tokenizer-config",
+          "role": "tokenizer_config",
+          "required": true,
+          "filename": "tokenizer_config.json",
+          "size_bytes": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+          "mirrors": [
+            {
+              "name": "modelscope",
+              "region": "cn",
+              "url": "https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B/resolve/master/tokenizer_config.json"
+            },
+            {
+              "name": "huggingface",
+              "region": "global",
+              "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/tokenizer_config.json"
+            }
+          ]
+        }
+      ]
+    },
+    "preset": {
+      "preset_id": "qwen4-35b-a3b-xelp-uhd770-int3",
+      "file": "",
+      "locked": true,
+      "inline_summary": {
+        "ctx_len": 4096,
+        "prefill_chunk": 64,
+        "draft_n": 8,
+        "tree_temp": 1.0,
+        "adapt": true,
+        "gdn_defer": true,
+        "out_sk": 2,
+        "shexp_gu_sk": 4,
+        "shexp_dn_sk": 2,
+        "hc_down_sk": 8,
+        "explicit_gpu_vram_gib": 13.54,
+        "peak_working_set_gib": 13.44
+      }
+    }
+  },
+  "totals": {
+    "required_download_bytes": 26653655496,
+    "required_download_gib": 24.82,
+    "runtime_fast_path_bytes": 0,
+    "runtime_fallback_zip_bytes_approx": 0,
+    "runtime_fallback_raw_bytes": 0,
+    "engine_hot_update_bytes": 0,
+    "shared_dedup_bytes": 11956217288
+  }
+}

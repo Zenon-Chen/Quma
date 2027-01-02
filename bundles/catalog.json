@@ -1,6 +1,6 @@
 {
   "schema_version": "quma.catalog.v1",
-  "catalog_revision": "2026.12.29-2",
+  "catalog_revision": "2027.01.02-1",
   "min_launcher_version": "0.2.3",
   "mirrors": {
     "github_releases": {
@@ -187,27 +187,67 @@
       "recommended_bundles": []
     },
     {
-      "profile_id": "intel-xelp-h45",
-      "status": "planned",
-      "priority": 50,
-      "family": "Intel Xe-LP (11th / 12th / 13th Gen Core H45)",
+      "profile_id": "intel-xelp-gen12-cli",
+      "status": "cli_supported",
+      "priority": 55,
+      "family": "Intel Gen12.2 Xe-LP (UHD Graphics 770 / Iris Xe — Windows Level Zero CLI supported, Launcher/Server planned)",
       "match": {
         "vendor_id": "0x8086",
         "pci_device_ids": [
-          "0x9A60",
+          "0x4680",
+          "0x4682",
+          "0x4688",
+          "0x4690",
           "0x46A6",
-          "0xA7A0"
+          "0xA780",
+          "0xA7A0",
+          "0x9A60"
+        ],
+        "gfx_arches": [
+          "xelp_gen12"
         ],
         "pci_id_labels": {
-          "0x9A60": "Intel UHD Graphics (Tiger Lake-H 11th Gen H45)",
+          "0x4680": "Intel UHD Graphics 770 (Alder Lake-S 12th Gen, 32 EU)",
+          "0x4682": "Intel UHD Graphics 730 (Alder Lake-S 12th Gen, 24 EU)",
+          "0x4688": "Intel UHD Graphics 770 (Alder Lake-HX 12th Gen, 32 EU)",
+          "0x4690": "Intel UHD Graphics 770 (Alder Lake-S Refresh, 32 EU)",
           "0x46A6": "Intel Iris Xe Graphics (Alder Lake-P/H 12th Gen)",
-          "0xA7A0": "Intel Iris Xe Graphics (Raptor Lake-P/H 13th/14th Gen)"
+          "0xA780": "Intel UHD Graphics 770 (Raptor Lake-S 13th/14th Gen, 32 EU)",
+          "0xA7A0": "Intel Iris Xe Graphics (Raptor Lake-P/H 13th/14th Gen)",
+          "0x9A60": "Intel UHD Graphics (Tiger Lake-H 11th Gen H45)"
         },
         "memory_gate_mode": "shared_system_memory",
-        "notes_intel": "Intel iGPUs report ~128 MiB DedicatedVideoMemory and rely on SharedSystemMemory; future Intel bundles gate on shared_system_memory_gib."
+        "min_combined_gpu_mem_gib": 14.5,
+        "min_combined_gpu_mem_bytes": 15569256448,
+        "min_physical_ram_gib": 24.0,
+        "recommended_physical_ram_gib": 32.0,
+        "min_disk_free_gib": 35.0,
+        "prefer_ssd_nvme": true,
+        "os_min_build": 22621,
+        "os_recommended_build": 22621,
+        "notes_intel": "Verified on Intel Core i7-12700 / UHD Graphics 770 (0x8086:0x4680, 32 EU, fixed 128-GRF, zero XMX/DPAS, 64 GiB DDR4-3200, Windows 11). Uses pure System32 ze_loader.dll + isolated-child lazy OpenCL.dll with zero external SDKs; 93/93 kernels 0 B spill."
       },
-      "diagnostic_code": "GPU_UNSUPPORTED_PLANNED",
-      "recommended_bundles": []
+      "diagnostic_code": "INTEL_XELP_CLI_ONLY",
+      "recommended_bundles": [
+        {
+          "bundle_id": "qwen4-35b-a3b-xelp-uhd770-w4s",
+          "role": "default",
+          "display_name": "Qwen4-35B-A3B · 0-SLM W4_SYM + DFlash2 Q8_0 (Intel Gen12.2 Xe-LP CLI, Recommended)",
+          "manifest_path": "manifests/qwen4-35b-a3b-xelp.json",
+          "hip_gpu_alloc_gib": 17.01,
+          "disk_footprint_gib": 28.57,
+          "notes": "Champion 0-SLM pure-bitwise SIMD8 DP4A 4-bit bundle (17.44 GiB .quma v3, 19.66 dB MoE SQNR, 17.19 GiB PeakWS, 43.7 tok/s EN code / 40.1 tok/s 2K long-ctx / 110.3 tok/s prefill on UHD 770). 100% bit-exact (--verify-spec)."
+        },
+        {
+          "bundle_id": "qwen4-35b-a3b-xelp-uhd770-int3",
+          "role": "optional_compact",
+          "display_name": "Qwen4-35B-A3B · 0-SLM INT3 Compact + DFlash2 Q8_0 (Intel Gen12.2 Xe-LP CLI)",
+          "manifest_path": "manifests/qwen4-35b-a3b-xelp-int3.json",
+          "hip_gpu_alloc_gib": 13.54,
+          "disk_footprint_gib": 24.82,
+          "notes": "Compact 0-SLM 3-bit 2+1 split-plane DP4A bundle (13.69 GiB .quma v3, 13.44 GiB PeakWS; saves 3.75 GiB RAM/VRAM vs W4_SYM)."
+        }
+      ]
     },
     {
       "profile_id": "amd-rdna35-krackan2e-gfx1153",
@@ -313,6 +353,14 @@
       "title_en": "Unsupported Windows Version",
       "message_zh": "检测到 Windows Build {os_build}，低于最低要求（Build 19041 / Windows 10 2004）。请更新系统至 Windows 11 x64。",
       "message_en": "Detected Windows Build {os_build}, below the hard floor (Build 19041). Please upgrade to Windows 11 x64."
+    },
+    "INTEL_XELP_CLI_ONLY": {
+      "severity": "info",
+      "title_zh": "检测到已支持 CLI 引擎的 Intel Gen12.2 Xe-LP 核显（UHD 770 / Iris Xe）",
+      "title_en": "Intel Gen12.2 Xe-LP iGPU Detected (Windows CLI Engine Supported)",
+      "message_zh": "检测到受支持的 Intel Gen12.2 Xe-LP 核显（{gpu_name}，PCI {vendor_id}:{device_id}）。当前仓库已提供零 SDK 依赖的 Windows 原生 Level Zero CLI 引擎（engine/xelp/，单二进制仅静态链接 KERNEL32.dll，93/93 内核零溢出），请运行 engine\\xelp\\build.bat 构建并配合 bundles/manifests/qwen4-35b-a3b-xelp.json（推荐 4-bit）或 qwen4-35b-a3b-xelp-int3.json（紧凑 3-bit）使用；Windows 启动器与 OpenAI 服务壳层集成在规划中。",
+      "message_en": "Supported Intel Gen12.2 Xe-LP iGPU ({gpu_name}, PCI {vendor_id}:{device_id}) detected. Quma provides a zero-SDK native Windows Level Zero CLI engine under engine/xelp/ (single binary linking KERNEL32.dll only, 93/93 zero-spill kernels); build with engine\\xelp\\build.bat and use bundles/manifests/qwen4-35b-a3b-xelp.json (recommended 4-bit) or qwen4-35b-a3b-xelp-int3.json (compact 3-bit). Windows Launcher / OpenAI server DLL integration is planned.",
+      "docs_url": "https://github.com/Zenon-Chen/Quma/tree/main/engine/xelp"
     },
     "GPU_UNSUPPORTED_PLANNED": {
       "severity": "block",
